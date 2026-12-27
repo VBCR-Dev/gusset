@@ -52,7 +52,10 @@ compile_error!(
     any(panic = "unwind", kani)
 ))]
 pub mod alloc;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(panic = "unwind", kani)
+))]
 pub mod continuation;
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
@@ -79,7 +82,10 @@ pub use alloc::{
     ALLOCATOR_API, AllocStats, BUFFER_ALIGN, BufferAlloc, Counting, ExternalMemoryStats,
     get_alloc_stats, host_live_bytes, set_external_memory_hook,
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(panic = "unwind", kani)
+))]
 pub use continuation::{
     Continuation, ContinuationStore, TurnOutput, component_opcode, dispatch_framed,
     encode_turn_output,

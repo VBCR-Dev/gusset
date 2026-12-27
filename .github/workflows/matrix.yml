@@ -924,6 +924,7 @@ jobs:
           # waiting for a deep engine to overflow 128 KiB in production.
           go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
           cargo test --locked -p gusset --test rust_unwind_reclaim
+          cargo test --locked -p gusset --test rust_c_unwind_boundary
           EOF
 
   # Rust 1.102 enables static-pie by default on all *-linux-musl targets. Verify
@@ -992,6 +993,7 @@ jobs:
           fi
           go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
           cargo test --locked -p gusset --test rust_unwind_reclaim
+          cargo test --locked -p gusset --test rust_c_unwind_boundary
           GOWORK=off go test -count=1 -v ./tools/gussetseal | tee beta_static_pie_seal.txt
           if grep -q -- '--- SKIP' beta_static_pie_seal.txt; then
             echo "::error::a gussetseal test skipped under beta static-pie"; exit 1
@@ -1013,6 +1015,7 @@ jobs:
           fi
           go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
           cargo test --locked -p gusset --test rust_unwind_reclaim
+          cargo test --locked -p gusset --test rust_c_unwind_boundary
           EOF
 
   cross:
