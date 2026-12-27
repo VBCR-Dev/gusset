@@ -41,7 +41,7 @@ import (
 const (
 	defaultGoVersion   = "1.27.5"
 	defaultGoToolchain = "go1.27.5"
-	defaultRustRelease = "1.100.1"
+	defaultRustRelease = "1.101.0"
 	// rustFloorRelease is the first release of the rust-version floor
 	// (Cargo.toml rust-version = "1.100"). The allocator-api leg pins it
 	// exactly, because it is the lane that proves the floor still builds;
