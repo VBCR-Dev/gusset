@@ -131,3 +131,91 @@ func TestPlantedLeadingEdgeRustMuslViolationsAreCaught(t *testing.T) {
 		}
 	}
 }
+
+// goMuslLeadingEdgeViolations checks that go-rc-musl and go-tip-musl both run
+// across ubuntu-latest and ubuntu-24.04-arm via host checkout + docker run (no
+// job-level Alpine container), propagate GUSSET_* env vars via --env-file,
+// verify both x86_64 and aarch64 rustup-init checksums, and that go-rc-musl
+// selects both amd64 and arm64 Go RC archives.
+func goMuslLeadingEdgeViolations(lines []string) []string {
+	var out []string
+	for _, id := range []string{"go-rc-musl", "go-tip-musl"} {
+		job := findWorkflowJob(lines, id)
+		if job == "" {
+			out = append(out, "leading-edge.yml: missing "+id+" job")
+			continue
+		}
+		if strings.Contains(job, "\n    container:") {
+			out = append(out, "leading-edge.yml "+id+": must not use a job-level container (use docker run from the host runner)")
+		}
+		for _, want := range []string{
+			"ubuntu-latest",
+			"ubuntu-24.04-arm",
+			"docker run",
+			"--env-file",
+			"RUSTUP_INIT_SHA256_X86_64_MUSL",
+			"RUSTUP_INIT_SHA256_AARCH64_MUSL",
+		} {
+			if !strings.Contains(job, want) {
+				out = append(out, "leading-edge.yml "+id+": missing "+want)
+			}
+		}
+		if id == "go-rc-musl" {
+			for _, arch := range []string{"amd64", "arm64"} {
+				if !strings.Contains(job, arch) {
+					out = append(out, "leading-edge.yml go-rc-musl: missing Go archive arch "+arch)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func TestLeadingEdgeGoMuslCoversArm64WithDockerRun(t *testing.T) {
+	lines := workflows(t)["leading-edge.yml"]
+	for _, v := range goMuslLeadingEdgeViolations(lines) {
+		t.Error(v)
+	}
+}
+
+func TestPlantedLeadingEdgeGoMuslViolationsAreCaught(t *testing.T) {
+	const good = `jobs:
+  go-rc-musl:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - run: |
+          docker run --rm -i --env-file /tmp/gusset.env img sh <<'EOF'
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL"
+          GO_ARCH=amd64
+          echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL"
+          GO_ARCH=arm64
+          EOF
+  go-tip-musl:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - run: |
+          docker run --rm -i --env-file /tmp/gusset.env img sh <<'EOF'
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL"
+          echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL"
+          EOF
+`
+	if v := goMuslLeadingEdgeViolations(strings.Split(good, "\n")); len(v) != 0 {
+		t.Errorf("compliant fixture flagged: %v", v)
+	}
+	for name, bad := range map[string]string{
+		"go-rc-musl missing arm64":            strings.Replace(good, "os: [ubuntu-latest, ubuntu-24.04-arm]", "os: [ubuntu-latest]", 1),
+		"go-rc-musl missing arm64 go archive": strings.Replace(good, "GO_ARCH=arm64", "GO_ARCH=amd64", 1),
+		"go-rc-musl job-level container":      strings.Replace(good, "    strategy:\n", "    container: golang:1.27-alpine\n    strategy:\n", 1),
+		"go-tip-musl missing aarch64 sha256":  strings.Replace(good, "  go-tip-musl:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest, ubuntu-24.04-arm]\n    steps:\n      - run: |\n          docker run --rm -i --env-file /tmp/gusset.env img sh <<'EOF'\n          echo \"$RUSTUP_INIT_SHA256_X86_64_MUSL\"\n          echo \"$RUSTUP_INIT_SHA256_AARCH64_MUSL\"", "  go-tip-musl:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest, ubuntu-24.04-arm]\n    steps:\n      - run: |\n          docker run --rm -i --env-file /tmp/gusset.env img sh <<'EOF'\n          echo \"$RUSTUP_INIT_SHA256_X86_64_MUSL\"", 1),
+	} {
+		if v := goMuslLeadingEdgeViolations(strings.Split(bad, "\n")); len(v) == 0 {
+			t.Errorf("%s: planted violation was not caught", name)
+		}
+	}
+}
