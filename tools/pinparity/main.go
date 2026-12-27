@@ -10,8 +10,9 @@
 //     CI legs select their toolchain with `rustup default`, which a
 //     rust-toolchain.toml would override);
 //   - every toolchain a workflow names (go-version, toolchain,
-//     --default-toolchain, cargo +X, rustup toolchain install/default,
-//     RUSTUP_TOOLCHAIN, GOTOOLCHAIN) is on an allow list: the expected Go
+//     rust-toolchain, --default-toolchain, cargo +X, rustup toolchain
+//     install/default, rustup target add --toolchain, RUSTUP_TOOLCHAIN,
+//     GOTOOLCHAIN) is on an allow list: the expected Go
 //     and Rust releases, the Rust floor's first release (rustFloorRelease),
 //     the listed two-part Rust versions, a dated RUST_NIGHTLY/RUST_BETA the
 //     same workflow defines (a Go release candidate needs its own entry,
@@ -94,11 +95,12 @@ var (
 	// that is not recognised fails, so a new spelling of "float" (beta, bare
 	// nightly, '1.27', ^1.27, a matrix expression) is refused, not missed.
 	reGoVersionField   = regexp.MustCompile(`(?m)^[ \t-]*go-version:[ \t]*(.*?)[ \t]*$`)
-	reToolchainField   = regexp.MustCompile(`(?m)^[ \t-]*toolchain:[ \t]*(.*?)[ \t]*$`)
+	reToolchainField   = regexp.MustCompile(`(?m)^[ \t-]*(?:rust-)?toolchain:[ \t]*(.*?)[ \t]*$`)
 	reDefaultTC        = regexp.MustCompile(`--default-toolchain[ \t]+(\S+)`)
 	reCargoPlus        = regexp.MustCompile(`\bcargo[ \t]+\+(\$\{\{[^}]*\}\}|\S+)`)
 	reRustupTCEnv      = regexp.MustCompile(`\bRUSTUP_TOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
 	reRustupInstall    = regexp.MustCompile(`\brustup[ \t]+(?:toolchain[ \t]+install|default|override[ \t]+set)[ \t]+(\S+)`)
+	reRustupTargetAdd  = regexp.MustCompile(`\brustup[ \t]+target[ \t]+add(?:[ \t]+[^\n&|;]*?)?[ \t]+--toolchain(?:[ \t]+|=)(\S+)`)
 	reGoToolchainEnv   = regexp.MustCompile(`\bGOTOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
 	reDatedEnvDef      = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY|RUST_BETA):[ \t]*(\S+)[ \t]*$`)
 	reDatedEnvInputDef = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY|RUST_BETA):[ \t]*\$\{\{\s*inputs\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}[ \t]*$`)
@@ -536,7 +538,7 @@ func workflowPinProblems(rel, text string, allWorkflows map[string]string, expec
 	for _, m := range reToolchainField.FindAllStringSubmatch(text, -1) {
 		rust(toolchainValue(m[1]))
 	}
-	for _, re := range []*regexp.Regexp{reDefaultTC, reCargoPlus, reRustupInstall} {
+	for _, re := range []*regexp.Regexp{reDefaultTC, reCargoPlus, reRustupInstall, reRustupTargetAdd} {
 		for _, m := range re.FindAllStringSubmatch(text, -1) {
 			rust(toolchainValue(m[1]))
 		}

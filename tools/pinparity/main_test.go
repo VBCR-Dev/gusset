@@ -10,6 +10,8 @@ import (
 const validWorkflow = "env:\n  RUST_NIGHTLY: nightly-2026-12-18\njobs:\n" +
 	"          toolchain: '1.100.1'\n          go-version: '1.27.5'\n" +
 	"          toolchain: '1.100'\n          toolchain: '1.97'\n          toolchain: ${{ env.RUST_NIGHTLY }}\n" +
+	"      rust-toolchain: '1.100.1'\n" +
+	"          rustup target add --toolchain 1.97 x86_64-apple-darwin\n" +
 	"          /tmp/rustup-init -y --default-toolchain 1.100.1 --profile minimal\n"
 
 // makeFixture writes files (path -> body) under a fresh directory. It is not a
@@ -122,6 +124,12 @@ func TestGussetParity_UnlistedToolchainSpellingsAreRefused(t *testing.T) {
 		{"rustup-init from a variable", "          /tmp/rustup-init -y --default-toolchain \"$RUST_CHANNEL\"\n", "Rust toolchain $RUST_CHANNEL,"},
 		{"GOTOOLCHAIN auto", "          GOTOOLCHAIN=auto go build\n", "GOTOOLCHAIN auto, expected local or go1.27.5"},
 		{"unlisted two-part rust", "          toolchain: '1.98'\n", "Rust toolchain 1.98,"},
+		{"drifted rust-toolchain input", "      rust-toolchain: '1.99.0'\n", "Rust toolchain 1.99.0, expected 1.100.1"},
+		{"floating rust-toolchain input", "      rust-toolchain: stable\n", "Rust toolchain stable, expected 1.100.1"},
+		{"unlisted rustup target add toolchain", "          rustup target add --toolchain 1.98 x86_64-apple-darwin\n", "Rust toolchain 1.98, expected 1.100.1"},
+		{"floating rustup target add toolchain", "          rustup target add --toolchain stable x86_64-apple-darwin\n", "Rust toolchain stable, expected 1.100.1"},
+		{"equals-form rustup target add toolchain", "          rustup target add --toolchain=1.98 x86_64-apple-darwin\n", "Rust toolchain 1.98, expected 1.100.1"},
+		{"trailing-flag rustup target add toolchain", "          rustup target add x86_64-apple-darwin --toolchain 1.98\n", "Rust toolchain 1.98, expected 1.100.1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := baseFixture()
