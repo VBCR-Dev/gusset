@@ -451,7 +451,7 @@ jobs:
     needs: [go-rc, go-rc-musl, go-tip, go-tip-musl, rust-leading-edge, rust-leading-edge-musl]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
-      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -459,11 +459,13 @@ jobs:
     steps:
       - name: File or update tracking issue on main
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
         with:
           script: |
             const title = 'Leading-edge CI failed on Gusset';
             const byResult = {};
-            for (const [name, job] of Object.entries(${{ toJSON(needs) }})) {
+            for (const [name, job] of Object.entries(JSON.parse(process.env.NEEDS_JSON))) {
               if (job.result !== 'success') {
                 (byResult[job.result] ??= []).push(name);
               }
