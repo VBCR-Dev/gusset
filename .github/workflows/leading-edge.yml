@@ -89,88 +89,83 @@ jobs:
         run: go vet ./...
 
   go-rc-musl:
-    name: Go RC (Linux musl)
-    runs-on: ubuntu-latest
+    name: Go RC (Linux musl, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
-      # Without git, checkout unpacks a tarball with no .git; the tests run git
-      # and bash. The workspace belongs to the host user, so git and go build
-      # refuse it until it is marked safe.
-      - name: Install git and bash
-        run: |
-          set -euo pipefail
-          apk add --no-cache bash git
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install toolchain and Go RC
+      - name: Run Go RC musl suite in Alpine container
         run: |
           set -euo pipefail
+          env | grep '^GUSSET_' > /tmp/gusset.env
+          # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
+          docker run --rm -i \
+            --env-file /tmp/gusset.env \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa \
+            sh -euo pipefail <<'EOF'
           . tools/ci/versions.env
-          apk add --no-cache bash build-base musl-dev binutils curl python3
+          apk add --no-cache bash git build-base musl-dev binutils curl python3
+          git config --global --add safe.directory /work
           apk info -v | sort
-          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
-          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          case "$(uname -m)" in
+            x86_64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              GO_ARCH=amd64
+              ;;
+            aarch64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/aarch64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              GO_ARCH=arm64
+              ;;
+            *)
+              echo "::error::unsupported musl architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain 1.101.0 --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
 
           eval "$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all' | python3 -c '
           import json, sys
+          arch = sys.argv[1]
           releases = json.load(sys.stdin)
           rc = next((r for r in releases if "rc" in r["version"]), releases[0])
-          f = next(x for x in rc["files"] if x["os"] == "linux" and x["arch"] == "amd64" and x["kind"] == "archive")
+          f = next(x for x in rc["files"] if x["os"] == "linux" and x["arch"] == arch and x["kind"] == "archive")
           print("GO_RC_FILE=" + f["filename"])
           print("GO_RC_SHA256=" + f["sha256"])
-          ')"
+          ' "$GO_ARCH")"
           curl -fsSL "https://go.dev/dl/$GO_RC_FILE" -o "/tmp/$GO_RC_FILE"
           echo "$GO_RC_SHA256  /tmp/$GO_RC_FILE" | sha256sum -c -
           mkdir -p "$HOME/go-rc"
           tar -xzf "/tmp/$GO_RC_FILE" -C "$HOME/go-rc" --strip-components=1
-          echo "$HOME/go-rc/bin" >> "$GITHUB_PATH"
-          echo "GOROOT=$HOME/go-rc" >> "$GITHUB_ENV"
-          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+          export GOROOT="$HOME/go-rc"
+          export GOTOOLCHAIN=local
+          export PATH="$HOME/go-rc/bin:$PATH"
 
-      - name: Build Rust release and stage archive
-        run: |
-          set -euo pipefail
           cargo build --locked --release
           go generate ./internal/ffi
 
-      - name: Musl deep recursion and thread cap on Go RC
-        run: |
-          set -euo pipefail
           go version
           go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
-
-      - name: Run Go test suite on Go RC (musl)
-        if: success() || failure()
-        run: go test -timeout 20m ./...
-
-      - name: Go vet on Go RC (musl)
-        if: success() || failure()
-        run: go vet ./...
-
-      - name: Go suite under GOEXPERIMENT=cgobindings (musl)
-        if: success() || failure()
-        env:
-          GOEXPERIMENT: cgobindings
-        run: |
-          set -euo pipefail
-          go version
           go test -timeout 20m ./...
+          go vet ./...
 
-      - name: Go vet under GOEXPERIMENT=cgobindings (musl)
-        if: success() || failure()
-        env:
-          GOEXPERIMENT: cgobindings
-        run: go vet ./...
+          GOEXPERIMENT=cgobindings go test -timeout 20m ./...
+          GOEXPERIMENT=cgobindings go vet ./...
+          EOF
 
   go-tip:
     name: Go Tip (${{ matrix.os }})
@@ -266,47 +261,59 @@ jobs:
         run: go vet ./...
 
   go-tip-musl:
-    name: Go Tip (Linux musl)
-    runs-on: ubuntu-latest
+    name: Go Tip (Linux musl, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
-      # Without git, checkout unpacks a tarball with no .git; the tests run git
-      # and bash. The workspace belongs to the host user, so git and go build
-      # refuse it until it is marked safe.
-      - name: Install git and bash
-        run: |
-          set -euo pipefail
-          apk add --no-cache bash git
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install toolchain and build Go Tip
+      - name: Run Go Tip musl suite in Alpine container
         run: |
           set -euo pipefail
+          env | grep '^GUSSET_' > /tmp/gusset.env
+          # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
+          docker run --rm -i \
+            --env-file /tmp/gusset.env \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa \
+            sh -euo pipefail <<'EOF'
           . tools/ci/versions.env
           apk add --no-cache bash git build-base musl-dev binutils
+          git config --global --add safe.directory /work
           apk info -v | sort
-          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
-          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          case "$(uname -m)" in
+            x86_64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            aarch64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/aarch64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            *)
+              echo "::error::unsupported musl architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain 1.101.0 --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
 
           bootstrap="$(go env GOROOT)"
           echo "bootstrap $(go env GOVERSION) at ${bootstrap}"
           git clone --depth=1 https://go.googlesource.com/go "$HOME/gotip"
           (cd "$HOME/gotip/src" && GOROOT_BOOTSTRAP="$bootstrap" ./make.bash)
-          echo "$HOME/gotip/bin" >> "$GITHUB_PATH"
-          echo "GOROOT=$HOME/gotip" >> "$GITHUB_ENV"
-          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+          export GOROOT="$HOME/gotip"
+          export GOTOOLCHAIN=local
+          export PATH="$HOME/gotip/bin:$PATH"
 
-      - name: Build Rust release and stage archive
-        run: |
-          set -euo pipefail
           go version
           case "$(go version)" in
             *devel*) ;;
@@ -318,32 +325,15 @@ jobs:
           cargo build --locked --release
           go generate ./internal/ffi
 
-      - name: Musl deep recursion and thread cap on Go Tip
-        run: |
-          set -euo pipefail
           go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
+          go test -timeout 20m ./...
+          go vet ./...
 
-      - name: Run Go test suite on Go Tip (musl)
-        if: success() || failure()
-        run: go test -timeout 20m ./...
-
-      - name: Go vet on Go Tip (musl)
-        if: success() || failure()
-        run: go vet ./...
-
-      - name: Go suite under GOEXPERIMENT=cgobindings (musl)
-        if: success() || failure()
-        env:
-          GOEXPERIMENT: cgobindings
-        run: go test -timeout 20m ./...
-
-      - name: Go vet under GOEXPERIMENT=cgobindings (musl)
-        if: success() || failure()
-        env:
-          GOEXPERIMENT: cgobindings
-        run: go vet ./...
+          GOEXPERIMENT=cgobindings go test -timeout 20m ./...
+          GOEXPERIMENT=cgobindings go vet ./...
+          EOF
 
   rust-leading-edge:
     name: Rust ${{ matrix.channel }} (${{ matrix.os }})
@@ -352,7 +342,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
         channel: [beta, nightly]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -457,62 +447,68 @@ jobs:
           if-no-files-found: ignore
 
   rust-leading-edge-musl:
-    name: Rust ${{ matrix.channel }} (Linux musl)
-    runs-on: ubuntu-latest
+    name: Rust ${{ matrix.channel }} (Linux musl, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
         channel: [beta, nightly]
     steps:
-      # Without git, checkout unpacks a tarball with no .git; the tests run git
-      # and bash. The workspace belongs to the host user, so git and go build
-      # refuse it until it is marked safe.
-      - name: Install git and bash
-        run: |
-          set -euo pipefail
-          apk add --no-cache bash git
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install toolchain (Rust ${{ matrix.channel }})
+      - name: Run Rust ${{ matrix.channel }} static-pie and -crt-static checks in Alpine container
         env:
           RUST_CHANNEL: ${{ matrix.channel }}
         run: |
           set -euo pipefail
+          env | grep '^GUSSET_' > /tmp/gusset.env
+          # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
+          docker run --rm -i \
+            --env-file /tmp/gusset.env \
+            -e RUST_CHANNEL="$RUST_CHANNEL" \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa \
+            sh -euo pipefail <<'EOF'
           . tools/ci/versions.env
-          apk add --no-cache build-base musl-dev binutils
+          apk add --no-cache bash git build-base musl-dev binutils
+          git config --global --add safe.directory /work
           apk info -v | sort
-          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
-          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          case "$(uname -m)" in
+            x86_64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            aarch64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/aarch64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            *)
+              echo "::error::unsupported musl architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain "$RUST_CHANNEL" --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustc -vV
 
-      - name: Build Rust release and stage archive
-        run: |
-          set -euo pipefail
-          rustc --version
+          # Default static-pie musl linkage
           cargo build --locked --release
           go generate ./internal/ffi
-
-      - name: Worker stack sizing and musl deep recursion
-        run: |
-          set -euo pipefail
           go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
           cargo test --locked -p gusset --test rust_unwind_reclaim
           cargo test --locked -p gusset --test rust_c_unwind_boundary
           go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
+          go test -timeout 20m ./...
 
-      - name: Refuse panic=abort profile overrides (R2)
-        run: |
-          set -euo pipefail
+          # Refuse panic=abort profile overrides (R2)
           if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
             echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
             exit 1
@@ -534,23 +530,27 @@ jobs:
           rm -f err.txt
           echo "panic=abort profile overrides correctly refused with R2 error"
 
-      - name: Run Go test suite (musl)
-        if: success() || failure()
-        run: go test -timeout 20m ./...
+          # R14 sealed staticlibs harness; this leg does not run ASan
+          R14_NO_ASAN='leading-edge musl leg does not run ASan' bench/r14/run.sh
 
-      - name: R14 sealed staticlibs harness (musl)
-        if: success() || failure()
-        env:
-          R14_NO_ASAN: 'leading-edge musl leg does not run ASan'
-        run: |
-          set -euo pipefail
-          bench/r14/run.sh
+          # Explicit -C target-feature=-crt-static (dynamic musl) linkage
+          export RUSTFLAGS="-C force-frame-pointers=yes -C target-feature=-crt-static"
+          cargo build --locked --release
+          go generate ./internal/ffi
+          go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+          cargo test --locked -p gusset --test rust_unwind_reclaim
+          cargo test --locked -p gusset --test rust_c_unwind_boundary
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
+            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
+            ./tests/pitfalls/
+          go test -timeout 20m ./...
+          EOF
 
       - name: Keep the R14 harness stderr
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: r14-leading-edge-musl-stderr-${{ matrix.channel }}
+          name: r14-leading-edge-musl-stderr-${{ matrix.os }}-${{ matrix.channel }}
           path: bench/r14/target/**/*.stderr
           if-no-files-found: ignore
 
