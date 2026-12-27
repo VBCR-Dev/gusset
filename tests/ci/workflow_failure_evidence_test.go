@@ -185,11 +185,12 @@ func TestPlantedFuzzJobWithoutAnArtifactIsCaught(t *testing.T) {
 	}
 }
 
-// nightlyReportViolations checks the job that files the nightly issue. It must
-// list every other job in needs, run whenever one of them did not succeed
-// (cancelled and timed out included), and name every result other than success.
-// The Miri job must be time-bounded at 4 h, well under GitHub's 6 h default.
-func nightlyReportViolations(lines []string) []string {
+// reportJobViolations checks a workflow's report job. It must list every other
+// job in needs, run whenever one of them did not succeed (failure, cancelled,
+// and skipped included), and name every result other than success. When
+// requireMiri is true (nightly.yml), the Miri job must also be time-bounded at
+// 4 h, well under GitHub's 6 h default.
+func reportJobViolations(lines []string, requireMiri bool) []string {
 	var out []string
 	var report []string
 	var others []string
@@ -200,26 +201,28 @@ func nightlyReportViolations(lines []string) []string {
 		case "report":
 			report = jl
 		case "miri":
-			if _, reusable := jobKey(jl, "uses"); reusable {
-				v, ok := jobWithKey(jl, "timeout_minutes")
-				n, err := strconv.Atoi(v)
-				if !ok || err != nil || n <= 0 || n > 240 {
-					out = append(out, "miri: with.timeout_minutes is "+strconv.Quote(v)+"; want 1..240")
+			if requireMiri {
+				if _, reusable := jobKey(jl, "uses"); reusable {
+					v, ok := jobWithKey(jl, "timeout_minutes")
+					n, err := strconv.Atoi(v)
+					if !ok || err != nil || n <= 0 || n > 240 {
+						out = append(out, "miri: with.timeout_minutes is "+strconv.Quote(v)+"; want 1..240")
+					}
+				} else {
+					v, ok := jobKey(jl, "timeout-minutes")
+					n, err := strconv.Atoi(v)
+					if !ok || err != nil || n <= 0 || n > 240 {
+						out = append(out, "miri: timeout-minutes is "+strconv.Quote(v)+"; want 1..240")
+					}
 				}
-			} else {
-				v, ok := jobKey(jl, "timeout-minutes")
-				n, err := strconv.Atoi(v)
-				if !ok || err != nil || n <= 0 || n > 240 {
-					out = append(out, "miri: timeout-minutes is "+strconv.Quote(v)+"; want 1..240")
-				}
+				miriBound = true
 			}
-			miriBound = true
 			others = append(others, name)
 		default:
 			others = append(others, name)
 		}
 	}
-	if !miriBound {
+	if requireMiri && !miriBound {
 		out = append(out, "no miri job")
 	}
 	if report == nil {
@@ -239,6 +242,9 @@ func nightlyReportViolations(lines []string) []string {
 	if !strings.Contains(guard, "always()") || !strings.Contains(guard, "'cancelled'") || !strings.Contains(guard, "'failure'") {
 		out = append(out, "report: if: "+strconv.Quote(guard)+" does not run on a cancelled or timed-out job; want always() and both 'failure' and 'cancelled' results")
 	}
+	if !strings.Contains(guard, "'skipped'") {
+		out = append(out, "report: if: "+strconv.Quote(guard)+" does not run on a skipped job; want 'skipped' result")
+	}
 	script := strings.Join(report, "\n")
 	if strings.Contains(script, "=== 'failure'") || !strings.Contains(script, "!== 'success'") {
 		out = append(out, "report: the issue body lists only failed jobs; want every result other than success")
@@ -246,11 +252,37 @@ func nightlyReportViolations(lines []string) []string {
 	if !strings.Contains(script, "cancelled:") {
 		out = append(out, "report: the issue body does not name cancelled jobs")
 	}
+	if !strings.Contains(script, "skipped:") {
+		out = append(out, "report: the issue body does not name skipped jobs")
+	}
 	return out
+}
+
+// nightlyReportViolations checks the job that files the nightly issue. It must
+// list every other job in needs, run whenever one of them did not succeed
+// (cancelled, timed out, and skipped included), and name every result other
+// than success. The Miri job must be time-bounded at 4 h, well under GitHub's
+// 6 h default.
+func nightlyReportViolations(lines []string) []string {
+	return reportJobViolations(lines, true)
+}
+
+// leadingEdgeReportViolations checks the job that files the leading-edge issue.
+// It must list every other job in needs, run on failure, cancelled, or skipped,
+// and name every result other than success. Unlike nightly.yml, leading-edge
+// has no miri job.
+func leadingEdgeReportViolations(lines []string) []string {
+	return reportJobViolations(lines, false)
 }
 
 func TestNightlyReportNamesEveryUnsuccessfulJob(t *testing.T) {
 	for _, v := range nightlyReportViolations(workflows(t)["nightly.yml"]) {
+		t.Error(v)
+	}
+}
+
+func TestLeadingEdgeReportNamesEveryUnsuccessfulJob(t *testing.T) {
+	for _, v := range leadingEdgeReportViolations(workflows(t)["leading-edge.yml"]) {
 		t.Error(v)
 	}
 }
@@ -312,6 +344,59 @@ func TestPlantedNightlyReportGapsAreCaught(t *testing.T) {
 		"    uses: ./.github/workflows/miri-reusable.yml", 1)
 	if got := strings.Join(nightlyReportViolations(strings.Split(reusableMissing, "\n")), "\n"); !strings.Contains(got, `with.timeout_minutes is ""`) {
 		t.Errorf("a reusable Miri call without timeout_minutes was not reported; got:\n%s", got)
+	}
+}
+
+func TestPlantedLeadingEdgeReportGapsAreCaught(t *testing.T) {
+	planted := `jobs:
+  go-rc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - run: true
+  rust-leading-edge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - run: true
+  report:
+    name: Open or update leading-edge tracking issue
+    needs: [go-rc, rust-leading-edge]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const byResult = {};
+            for (const [name, job] of Object.entries(JSON.parse(process.env.NEEDS_JSON))) {
+              if (job.result !== 'success') {
+                (byResult[job.result] ??= []).push(name);
+              }
+            }
+            const label = { failure: 'Failed', cancelled: 'Cancelled or timed out', skipped: 'Skipped' };
+`
+	got := leadingEdgeReportViolations(strings.Split(planted, "\n"))
+	if len(got) != 1 || !strings.Contains(got[0], "does not run on a skipped job") {
+		t.Errorf("leading-edge report omitting 'skipped': got %v, want 1 skipped-job violation", got)
+	}
+
+	dropped := strings.Replace(planted, "needs: [go-rc, rust-leading-edge]", "needs: [go-rc]", 1)
+	if joined := strings.Join(leadingEdgeReportViolations(strings.Split(dropped, "\n")), "\n"); !strings.Contains(joined, "does not list rust-leading-edge") {
+		t.Errorf("leading-edge job missing from needs was not reported; got:\n%s", joined)
+	}
+
+	compliant := strings.Replace(
+		planted,
+		"(contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))",
+		"(contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped'))",
+		1,
+	)
+	if got := leadingEdgeReportViolations(strings.Split(compliant, "\n")); len(got) != 0 {
+		t.Errorf("compliant leading-edge report without miri job was flagged: %v", got)
 	}
 }
 
