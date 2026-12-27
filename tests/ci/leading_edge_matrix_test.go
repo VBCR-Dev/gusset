@@ -60,3 +60,74 @@ func TestPlantedLeadingEdgeRustGlibcArm64ViolationIsCaught(t *testing.T) {
 		t.Error("missing ubuntu-24.04-arm was not caught")
 	}
 }
+
+// rustLeadingEdgeMuslViolations checks that rust-leading-edge-musl runs across
+// ubuntu-latest and ubuntu-24.04-arm for beta and nightly via host checkout +
+// docker run (no job-level Alpine container), propagates GUSSET_* env vars via
+// --env-file, verifies both x86_64 and aarch64 rustup-init checksums, and runs
+// a dynamic musl pass with -C target-feature=-crt-static.
+func rustLeadingEdgeMuslViolations(lines []string) []string {
+	job := findWorkflowJob(lines, "rust-leading-edge-musl")
+	if job == "" {
+		return []string{"leading-edge.yml: missing rust-leading-edge-musl job"}
+	}
+	var out []string
+	if strings.Contains(job, "\n    container:") {
+		out = append(out, "leading-edge.yml rust-leading-edge-musl: must not use a job-level container (use docker run from the host runner)")
+	}
+	for _, want := range []string{
+		"ubuntu-latest",
+		"ubuntu-24.04-arm",
+		"beta",
+		"nightly",
+		"docker run",
+		"--env-file",
+		"RUSTUP_INIT_SHA256_X86_64_MUSL",
+		"RUSTUP_INIT_SHA256_AARCH64_MUSL",
+		"-C target-feature=-crt-static",
+	} {
+		if !strings.Contains(job, want) {
+			out = append(out, "leading-edge.yml rust-leading-edge-musl: missing "+want)
+		}
+	}
+	return out
+}
+
+func TestLeadingEdgeRustMuslCoversArm64AndDynamicLinkage(t *testing.T) {
+	lines := workflows(t)["leading-edge.yml"]
+	for _, v := range rustLeadingEdgeMuslViolations(lines) {
+		t.Error(v)
+	}
+}
+
+func TestPlantedLeadingEdgeRustMuslViolationsAreCaught(t *testing.T) {
+	const good = `jobs:
+  rust-leading-edge-musl:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        channel: [beta, nightly]
+    steps:
+      - run: |
+          docker run --rm -i --env-file /tmp/gusset.env img sh <<'EOF'
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL"
+          echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL"
+          export RUSTFLAGS="-C force-frame-pointers=yes -C target-feature=-crt-static"
+          EOF
+`
+	if v := rustLeadingEdgeMuslViolations(strings.Split(good, "\n")); len(v) != 0 {
+		t.Errorf("compliant fixture flagged: %v", v)
+	}
+	for name, bad := range map[string]string{
+		"missing arm64":          strings.Replace(good, ", ubuntu-24.04-arm", "", 1),
+		"missing -crt-static":    strings.Replace(good, " -C target-feature=-crt-static", "", 1),
+		"missing aarch64 sha256": strings.Replace(good, "RUSTUP_INIT_SHA256_AARCH64_MUSL", "OTHER", 1),
+		"missing --env-file":     strings.Replace(good, "--env-file /tmp/gusset.env ", "", 1),
+		"job-level container":    strings.Replace(good, "    strategy:\n", "    container: golang:1.27-alpine\n    strategy:\n", 1),
+	} {
+		if v := rustLeadingEdgeMuslViolations(strings.Split(bad, "\n")); len(v) == 0 {
+			t.Errorf("%s: planted violation was not caught", name)
+		}
+	}
+}
