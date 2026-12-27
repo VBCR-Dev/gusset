@@ -102,6 +102,7 @@ var (
 	reGoToolchainEnv   = regexp.MustCompile(`\bGOTOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
 	reDatedEnvDef      = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY|RUST_BETA):[ \t]*(\S+)[ \t]*$`)
 	reDatedEnvInputDef = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY|RUST_BETA):[ \t]*\$\{\{\s*inputs\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}[ \t]*$`)
+	reGoRCEnvInputDef  = regexp.MustCompile(`(?m)^[ \t]+(GO_RC_VERSION):[ \t]*\$\{\{\s*inputs\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}[ \t]*$`)
 	reWorkflowCall     = regexp.MustCompile(`(?m)^[ \t]+workflow_call[ \t]*:`)
 	reEnvExpr          = regexp.MustCompile(`^\$\{\{\s*env\.([A-Z_]+)\s*\}\}$`)
 	reShellVar         = regexp.MustCompile(`^\$\{?([A-Z_]+)\}?$`)
@@ -506,6 +507,66 @@ func workflowPinProblems(rel, text string, allWorkflows map[string]string, expec
 			defined[envName] = "inputs." + inputName
 		}
 	}
+	seenGoRCInput := map[string]bool{}
+	for _, m := range reGoRCEnvInputDef.FindAllStringSubmatch(text, -1) {
+		envName, inputName := m[1], m[2]
+		key := envName + "\x00" + inputName
+		if seenGoRCInput[key] {
+			continue
+		}
+		seenGoRCInput[key] = true
+		if !reWorkflowCall.MatchString(text) {
+			problems = append(problems, fmt.Sprintf("%s: %s references inputs.%s, but workflow has no workflow_call trigger", rel, envName, inputName))
+			continue
+		}
+		callers := reusableCallerInputs(allWorkflows, rel, inputName)
+		if len(callers) == 0 {
+			problems = append(problems, fmt.Sprintf("%s: %s references inputs.%s, but no workflow calls ./%s", rel, envName, inputName, rel))
+			continue
+		}
+		modeByCaller := map[string]string{}
+		for _, mc := range reusableCallerInputs(allWorkflows, rel, "mode") {
+			if mc.present {
+				modeByCaller[mc.callerRel+"\x00"+mc.job] = mc.value
+			}
+		}
+		allValid := true
+		rcPins := map[string]string{}
+		for _, c := range callers {
+			mode := modeByCaller[c.callerRel+"\x00"+c.job]
+			if !c.present {
+				if mode == "rc" {
+					allValid = false
+					problems = append(problems, fmt.Sprintf("%s: caller %s (job %s) sets mode=rc but omits %s for ./%s", rel, c.callerRel, c.job, inputName, rel))
+				}
+				continue
+			}
+			if !reGoReleaseCandidate.MatchString(c.value) {
+				allValid = false
+				problems = append(problems, fmt.Sprintf("%s: caller %s (job %s) passes %s=%q to ./%s, which is not a Go release candidate (%s)", rel, c.callerRel, c.job, inputName, c.value, rel, reGoReleaseCandidate))
+				continue
+			}
+			if _, seen := rcPins[c.value]; !seen {
+				rcPins[c.value] = fmt.Sprintf("%s (job %s)", c.callerRel, c.job)
+			}
+		}
+		if len(rcPins) == 0 && allValid {
+			allValid = false
+			problems = append(problems, fmt.Sprintf("%s: %s references inputs.%s, but no caller passes a pinned Go RC version to ./%s", rel, envName, inputName, rel))
+		}
+		if len(rcPins) > 1 {
+			allValid = false
+			var parts []string
+			for v, where := range rcPins {
+				parts = append(parts, fmt.Sprintf("%s=%q", where, v))
+			}
+			sort.Strings(parts)
+			problems = append(problems, fmt.Sprintf("%s: callers of ./%s drifted on %s: %s", rel, rel, inputName, strings.Join(parts, "; ")))
+		}
+		if allValid {
+			defined[envName] = "inputs." + inputName
+		}
+	}
 
 	allowedRust := func(v string) bool {
 		if v == expectedRust || v == rustFloorRelease || rustTwoPartAllowed[v] {
@@ -556,6 +617,11 @@ func workflowPinProblems(rel, text string, allWorkflows map[string]string, expec
 		}
 		if rel == leadingEdgeWorkflow && reGoReleaseCandidate.MatchString(v) {
 			continue
+		}
+		if name := envRef(v); name == "GO_RC_VERSION" {
+			if _, def := defined[name]; def {
+				continue
+			}
 		}
 		problems = append(problems, fmt.Sprintf("%s: go-version %s, expected %s", rel, v, expectedGo))
 	}

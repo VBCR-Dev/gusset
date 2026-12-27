@@ -1,0 +1,306 @@
+name: Go Leading-Edge Reusable Check
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: 'Go toolchain mode: rc or tip'
+        required: true
+        type: string
+      target:
+        description: 'Execution target: all, linux, a runner OS name, or musl'
+        required: true
+        type: string
+      go-rc-version:
+        description: 'Pinned Go RC version (e.g. 1.28.0-rc.1); required when mode is rc'
+        required: false
+        default: ''
+        type: string
+      timeout_minutes:
+        description: 'Job timeout in minutes (bounded by caller)'
+        required: true
+        type: number
+
+# Read-only token; callers keep their own schedules and report jobs.
+permissions:
+  contents: read
+
+# Every job: host-load skips and Go 1.27/1.28 profile probes fail closed so a
+# missing profile or skipped probe can never read as a pass.
+env:
+  GUSSET_REQUIRE_PROBES: '1'
+  GUSSET_REQUIRE_PROCMEM_PROFILE: '1'
+  GUSSET_REQUIRE_LEAK_PROFILE: '1'
+
+jobs:
+  go-host:
+    name: Go Leading-Edge (${{ matrix.os }})
+    if: inputs.target != 'musl' && (inputs.target == 'all' || inputs.target == matrix.os || (inputs.target == 'linux' && matrix.os != 'macos-latest'))
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    env:
+      GO_RC_VERSION: ${{ inputs.go-rc-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.100.1'
+          components: llvm-tools
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Set up Go RC
+        if: inputs.mode == 'rc'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_RC_VERSION }}
+          cache: false
+
+      - name: Confirm Go RC toolchain
+        if: inputs.mode == 'rc'
+        run: |
+          set -euo pipefail
+          go version
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+
+      # Go tip (1.28) requires a bootstrap >= Go 1.26.0: src/make.bash sets
+      # bootgo=1.26.0, and src/cmd/dist/notgo126.go is //go:build !go1.26.
+      # The pin matches the matrix (1.27.5), which is ahead of that floor.
+      - name: Set up Go bootstrap
+        if: inputs.mode == 'tip'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Set up Go Tip
+        if: inputs.mode == 'tip'
+        run: |
+          set -euo pipefail
+          gov="$(go env GOVERSION)"
+          bootstrap="$(go env GOROOT)"
+          echo "bootstrap ${gov} at ${bootstrap}"
+          ver="${gov#go}"
+          major="${ver%%.*}"
+          minor="${ver#*.}"
+          minor="${minor%%.*}"
+          minor="${minor%%[^0-9]*}"
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; }; then
+            echo "bootstrap ${gov} is older than Go 1.26.0; src/cmd/dist/notgo126.go will refuse it" >&2
+            exit 1
+          fi
+          git clone --depth=1 https://go.googlesource.com/go "$HOME/gotip"
+          cd "$HOME/gotip/src" && GOROOT_BOOTSTRAP="$bootstrap" ./make.bash
+          echo "$HOME/gotip/bin" >> "$GITHUB_PATH"
+          echo "GOROOT=$HOME/gotip" >> "$GITHUB_ENV"
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+
+      - name: Confirm the test steps run on tip
+        if: inputs.mode == 'tip'
+        run: |
+          set -euo pipefail
+          go version
+          case "$(go version)" in
+            *devel*) ;;
+            *)
+              echo "expected a devel toolchain built from tip; got: $(go version)" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${GOROOT:-}" != "$HOME/gotip" ]; then
+            echo "GOROOT=${GOROOT:-<unset>} is not the tip tree at $HOME/gotip" >&2
+            exit 1
+          fi
+
+      # Stages the archive ffi.go links from, with its LTO sections removed: the
+      # go command refuses them in a local -L directory (GO-2026-6853).
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      - name: Run Go test suite
+        run: |
+          set -euo pipefail
+          go version
+          go test -v -timeout 30m ./...
+
+      - name: Soak on Go leading-edge
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
+            -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
+            ./tests/pitfalls/
+
+      # Vet and gussetvet run after tests so a new upstream vet finding or
+      # export-data change (Go 1.28) does not hide the test suite result.
+      - name: Go vet and gussetvet
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          go vet ./...
+          GOWORK=off go -C tools/gussetvet test -count=1 ./...
+          go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+          GUSSETVET_DIR="$(mktemp -d)"
+          trap 'rm -rf "$GUSSETVET_DIR"' EXIT
+          GOWORK=off go -C tools/gussetvet build -o "$GUSSETVET_DIR/gussetvet" .
+          go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
+
+      # Tracks Go proposal #81450 (GOEXPERIMENT=cgobindings) against the 17
+      # #cgo noescape and #cgo nocallback exports in internal/ffi/ffi.go.
+      - name: Check GOEXPERIMENT=cgobindings
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: cgobindings
+        run: |
+          set -euo pipefail
+          go version
+          go vet ./...
+          go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+          go test -timeout 20m ./...
+
+  go-musl:
+    name: Go Leading-Edge (Linux musl)
+    if: inputs.target == 'musl'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
+    env:
+      GO_RC_VERSION: ${{ inputs.go-rc-version }}
+    steps:
+      # Without git, checkout unpacks a tarball with no .git; the tests run git
+      # and bash. The workspace belongs to the host user, so git and go build
+      # refuse it until it is marked safe.
+      - name: Install git and bash
+        run: |
+          set -euo pipefail
+          apk add --no-cache bash git
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          . tools/ci/versions.env
+          apk add --no-cache bash build-base musl-dev binutils curl python3
+          apk info -v | sort
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain 1.100.1 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Go RC
+        if: inputs.mode == 'rc'
+        run: |
+          set -euo pipefail
+          rc_info="$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all' | python3 -c '
+          import json, os, re, sys
+          want_raw = os.environ["GO_RC_VERSION"].strip()
+          m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)-rc\.(\d+)", want_raw)
+          if not m:
+              sys.exit(f"invalid GO_RC_VERSION: {want_raw!r}")
+          major, minor, patch, rc_num = m.groups()
+          candidates = {f"go{major}.{minor}.{patch}rc{rc_num}"}
+          if patch == "0":
+              candidates.add(f"go{major}.{minor}rc{rc_num}")
+          releases = json.load(sys.stdin)
+          rc = next((r for r in releases if r.get("version") in candidates), None)
+          if rc is None:
+              sys.exit(f"pinned Go RC {want_raw!r} (candidates {sorted(candidates)}) not found in go.dev/dl/")
+          f = next(
+              (x for x in rc["files"] if x["os"] == "linux" and x["arch"] == "amd64" and x["kind"] == "archive"),
+              None,
+          )
+          if f is None:
+              sys.exit("linux/amd64 archive not found for " + rc["version"])
+          print(f["filename"] + " " + f["sha256"])
+          ')"
+          GO_RC_FILE="${rc_info%% *}"
+          GO_RC_SHA256="${rc_info#* }"
+          curl -fsSL "https://go.dev/dl/$GO_RC_FILE" -o "/tmp/$GO_RC_FILE"
+          echo "$GO_RC_SHA256  /tmp/$GO_RC_FILE" | sha256sum -c -
+          mkdir -p "$HOME/go-rc"
+          tar -xzf "/tmp/$GO_RC_FILE" -C "$HOME/go-rc" --strip-components=1
+          echo "$HOME/go-rc/bin" >> "$GITHUB_PATH"
+          echo "GOROOT=$HOME/go-rc" >> "$GITHUB_ENV"
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+
+      - name: Build Go Tip
+        if: inputs.mode == 'tip'
+        run: |
+          set -euo pipefail
+          bootstrap="$(go env GOROOT)"
+          echo "bootstrap $(go env GOVERSION) at ${bootstrap}"
+          git clone --depth=1 https://go.googlesource.com/go "$HOME/gotip"
+          (cd "$HOME/gotip/src" && GOROOT_BOOTSTRAP="$bootstrap" ./make.bash)
+          echo "$HOME/gotip/bin" >> "$GITHUB_PATH"
+          echo "GOROOT=$HOME/gotip" >> "$GITHUB_ENV"
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+
+      - name: Confirm Go Tip toolchain (musl)
+        if: inputs.mode == 'tip'
+        run: |
+          set -euo pipefail
+          go version
+          case "$(go version)" in
+            *devel*) ;;
+            *)
+              echo "expected a devel toolchain built from tip; got: $(go version)" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Build Rust release and stage archive
+        run: |
+          set -euo pipefail
+          go version
+          cargo build --locked --release
+          go generate ./internal/ffi
+
+      - name: Musl deep recursion and soak on Go leading-edge
+        run: |
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
+            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
+            ./tests/pitfalls/
+
+      - name: Run Go test suite (musl)
+        if: success() || failure()
+        run: go test -timeout 20m ./...
+
+      - name: Go vet and gussetvet (musl)
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          go vet ./...
+          GOWORK=off go -C tools/gussetvet test -count=1 ./...
+          go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+          GUSSETVET_DIR="$(mktemp -d)"
+          trap 'rm -rf "$GUSSETVET_DIR"' EXIT
+          GOWORK=off go -C tools/gussetvet build -o "$GUSSETVET_DIR/gussetvet" .
+          go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
+
+      # Tracks Go proposal #81450 (GOEXPERIMENT=cgobindings) against the 17
+      # #cgo noescape and #cgo nocallback exports in internal/ffi/ffi.go.
+      - name: Check GOEXPERIMENT=cgobindings (musl)
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: cgobindings
+        run: |
+          set -euo pipefail
+          go version
+          go vet ./...
+          go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+          go test -timeout 20m ./...

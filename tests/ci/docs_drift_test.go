@@ -154,6 +154,9 @@ func TestTestingPlanNamesEveryCIJobAndFuzzTarget(t *testing.T) {
 	seen := map[string]bool{}
 	var jobs []string
 	for _, lines := range workflows(t) {
+		if isReusableWorkflow(lines) {
+			continue
+		}
 		for _, id := range jobIDs(lines) {
 			if !seen[id] {
 				seen[id] = true

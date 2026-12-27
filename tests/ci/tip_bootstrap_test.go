@@ -24,16 +24,20 @@ import (
 func TestTipWorkflowBootstrapsFromGo1_26OrNewer(t *testing.T) {
 	root := moduleRoot(t)
 	tip := string(mustRead(t, filepath.Join(root, ".github", "workflows", "tip.yml")))
+	if !strings.Contains(tip, "uses: ./.github/workflows/go-leading-edge-reusable.yml") {
+		t.Fatal("tip.yml no longer delegates Go tip execution to ./.github/workflows/go-leading-edge-reusable.yml")
+	}
+	reusable := string(mustRead(t, filepath.Join(root, ".github", "workflows", "go-leading-edge-reusable.yml")))
 	matrix := string(mustRead(t, filepath.Join(root, ".github", "workflows", "matrix.yml")))
 
-	before0, _, ok0 := strings.Cut(tip, "./make.bash")
+	before0, _, ok0 := strings.Cut(reusable, "./make.bash")
 	if !ok0 {
-		t.Fatal("tip.yml no longer builds Go tip with ./make.bash")
+		t.Fatal("go-leading-edge-reusable.yml no longer builds Go tip with ./make.bash")
 	}
 	before := before0
 	setupAt := strings.LastIndex(before, "actions/setup-go@")
 	if setupAt < 0 {
-		t.Fatal("tip.yml runs ./make.bash with no actions/setup-go before it. " +
+		t.Fatal("go-leading-edge-reusable.yml runs ./make.bash with no actions/setup-go before it. " +
 			"Run 35594759554 bootstrapped from the runner image: " +
 			"Building Go cmd/dist using /opt/hostedtoolcache/go/1.24.13/x64. (go1.24.13 linux/amd64); " +
 			"found packages main (build.go) and building_Go_requires_Go_1_26_0_or_later (notgo126.go)")
