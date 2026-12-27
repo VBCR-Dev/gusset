@@ -1201,21 +1201,36 @@ func helperPID(t *testing.T, path string) int {
 	}
 }
 
-// waitGone polls kill(pid, 0) for ESRCH. A grandchild whose parent died is
-// reparented and reaped by init, so it is not gone the instant the signal is
-// sent; the deadline bounds the wait.
+// waitGone polls until the helper is dead: kill(pid, 0) says ESRCH, or it is a
+// zombie. A grandchild whose parent died is reparented to init, so it is not
+// gone the instant the signal is sent; the deadline bounds the wait. It stays a
+// zombie for good where PID 1 never reaps, as in a GitHub Actions `container:`
+// job, whose PID 1 is `tail -f /dev/null`.
 func waitGone(t *testing.T, pid int, what string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) || pidZombie(pid) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s: helper pid %d still exists 10s later; the group was not killed", what, pid)
+			t.Fatalf("%s: helper pid %d still runs 10s later; the group was not killed", what, pid)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// pidZombie reports whether pid has exited and only waits to be reaped, from the
+// state field of /proc/<pid>/stat. The field follows the command name, which is
+// in parentheses and may itself hold any byte, so the last ')' ends it. Without
+// /proc (macOS) it reports false and waitGone relies on ESRCH alone.
+func pidZombie(pid int) bool {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	i := bytes.LastIndexByte(b, ')')
+	return i >= 0 && bytes.HasPrefix(b[i+1:], []byte(" Z "))
 }
 
 func TestSupervisor_RetireKillsWorkerGroup(t *testing.T) {
