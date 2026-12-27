@@ -970,9 +970,6 @@ func TestConcurrency_Saturation_PermitLeakAudit_CancellationStorm(t *testing.T) 
 		t.Fatalf("Open failed: %v", err)
 	}
 
-	// Reset Mode 17/18 in-engine peak gauge
-	_, _ = h.Call(context.Background(), []byte{18})
-
 	var wg sync.WaitGroup
 	var cancelledCount atomic.Int64
 
@@ -1000,44 +997,49 @@ func TestConcurrency_Saturation_PermitLeakAudit_CancellationStorm(t *testing.T) 
 	time.Sleep(50 * time.Millisecond)
 
 	// Invariant I4 Audit:
-	// Verify that ALL poolSize permits are fully restored and usable.
-	// Launch exactly poolSize concurrent calls holding the engine for 50ms (Mode 17).
-	var permitWG sync.WaitGroup
-	var inFlightStarted sync.WaitGroup
-	permitWG.Add(poolSize)
-	inFlightStarted.Add(poolSize)
+	// Verify that ALL poolSize permits are fully restored and usable: poolSize
+	// concurrent Mode 17 calls must all be inside the engine at one moment.
+	//
+	// Calls that merely all succeed prove nothing, because a pool short of
+	// permits runs them in two batches. The gauge decides. One reading below
+	// poolSize is ambiguous, though: a loaded host can start the last caller
+	// after the first hold has ended. A leaked permit never comes back and a
+	// late start does not last, so measure again and fail only when no attempt
+	// reaches poolSize.
+	const permitAttempts = 5
+	const permitHoldMs = 250
+	var peaks []uint64
+	for range permitAttempts {
+		_ = peakInEngine(t, h) // reset
 
-	var permitErrors [poolSize]error
+		var permitWG sync.WaitGroup
+		var permitErrors [poolSize]error
+		for i := range poolSize {
+			permitWG.Go(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, permitErrors[i] = h.Call(ctx, holdInEngine(permitHoldMs))
+			})
+		}
+		permitWG.Wait()
 
-	for i := range poolSize {
-		go func(idx int) {
-			defer permitWG.Done()
-			inFlightStarted.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			// Mode 17: hold engine for 50ms
-			_, permitErrors[idx] = h.Call(ctx, []byte{17, 50})
-		}(i)
-	}
+		for i, pErr := range permitErrors {
+			if pErr != nil {
+				t.Fatalf("I4 Permit Leak: Worker %d failed to acquire permit after cancellation storm: %v", i, pErr)
+			}
+		}
 
-	permitWG.Wait()
-
-	for i, pErr := range permitErrors {
-		if pErr != nil {
-			t.Fatalf("I4 Permit Leak: Worker %d failed to acquire permit after cancellation storm: %v", i, pErr)
+		peak := peakInEngine(t, h)
+		peaks = append(peaks, peak)
+		if peak > poolSize {
+			t.Fatalf("I4 audit: peak concurrent in-engine jobs %d exceeds the pool size %d", peak, poolSize)
+		}
+		if peak == poolSize {
+			break
 		}
 	}
-
-	// Invariant I1: Verify peak concurrent jobs in engine reached exactly poolSize
-	gaugeRes, err := h.Call(context.Background(), []byte{18})
-	if err != nil {
-		t.Fatalf("Mode 18 call failed: %v", err)
-	}
-	if len(gaugeRes) >= 8 {
-		peakInEngine := binary.LittleEndian.Uint64(gaugeRes[:8])
-		if peakInEngine != poolSize {
-			t.Errorf("I4 audit: Expected peak concurrent in-engine jobs to reach %d, got %d", poolSize, peakInEngine)
-		}
+	if peaks[len(peaks)-1] != poolSize {
+		t.Fatalf("I4 audit: no attempt had %d jobs in the engine at once; peaks were %v", poolSize, peaks)
 	}
 
 	if err := h.Close(); err != nil {
