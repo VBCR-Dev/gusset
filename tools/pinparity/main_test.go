@@ -8,9 +8,11 @@ import (
 )
 
 const validWorkflow = "env:\n  RUST_NIGHTLY: nightly-2026-12-18\njobs:\n" +
-	"          toolchain: '1.100.1'\n          go-version: '1.27.5'\n" +
+	"          toolchain: '1.101.0'\n          go-version: '1.27.5'\n" +
 	"          toolchain: '1.100'\n          toolchain: '1.97'\n          toolchain: ${{ env.RUST_NIGHTLY }}\n" +
-	"          /tmp/rustup-init -y --default-toolchain 1.100.1 --profile minimal\n"
+	"      rust-toolchain: '1.101.0'\n" +
+	"          rustup target add --toolchain 1.97 x86_64-apple-darwin\n" +
+	"          /tmp/rustup-init -y --default-toolchain 1.101.0 --profile minimal\n"
 
 // makeFixture writes files (path -> body) under a fresh directory. It is not a
 // git checkout, so goModules walks the tree.
@@ -88,9 +90,9 @@ func TestGussetParity_DetectsFloatingWorkflowToolchains(t *testing.T) {
 	probs := problemsFor(t, files)
 	for _, want := range []string{
 		"matrix.yml: go-version 1.27.x, expected 1.27.5",
-		"matrix.yml: Rust toolchain stable, expected 1.100.1",
-		"musl.yml: Rust toolchain stable, expected 1.100.1",
-		"musl.yml: Rust toolchain stable, expected 1.100.1 (RUSTUP_TOOLCHAIN)",
+		"matrix.yml: Rust toolchain stable, expected 1.101.0",
+		"musl.yml: Rust toolchain stable, expected 1.101.0",
+		"musl.yml: Rust toolchain stable, expected 1.101.0 (RUSTUP_TOOLCHAIN)",
 	} {
 		if !strings.Contains(probs, want) {
 			t.Errorf("missing %q in:\n%s", want, probs)
@@ -110,7 +112,7 @@ func TestGussetParity_UnlistedToolchainSpellingsAreRefused(t *testing.T) {
 		{"bare nightly", "          toolchain: nightly\n", "Rust toolchain nightly,"},
 		{"matrix expression", "          toolchain: ${{ matrix.channel }}\n", "Rust toolchain ${{ matrix.channel }},"},
 		{"undefined env", "          toolchain: ${{ env.RUST_NIGHTLY }}\n", "Rust toolchain ${{ env.RUST_NIGHTLY }},"},
-		{"unknown env", "env:\n  RUST_X: 1.100.1\njobs:\n          toolchain: ${{ env.RUST_X }}\n", "Rust toolchain ${{ env.RUST_X }},"},
+		{"unknown env", "env:\n  RUST_X: 1.101.0\njobs:\n          toolchain: ${{ env.RUST_X }}\n", "Rust toolchain ${{ env.RUST_X }},"},
 		{"undated nightly env", "env:\n  RUST_NIGHTLY: nightly\n", "RUST_NIGHTLY is \"nightly\", which is not a dated toolchain"},
 		{"undated beta env", "env:\n  RUST_BETA: beta\n", "RUST_BETA is \"beta\", which is not a dated toolchain"},
 		{"two-part go", "          go-version: '1.27'\n", "go-version 1.27, expected 1.27.5"},
@@ -122,6 +124,12 @@ func TestGussetParity_UnlistedToolchainSpellingsAreRefused(t *testing.T) {
 		{"rustup-init from a variable", "          /tmp/rustup-init -y --default-toolchain \"$RUST_CHANNEL\"\n", "Rust toolchain $RUST_CHANNEL,"},
 		{"GOTOOLCHAIN auto", "          GOTOOLCHAIN=auto go build\n", "GOTOOLCHAIN auto, expected local or go1.27.5"},
 		{"unlisted two-part rust", "          toolchain: '1.98'\n", "Rust toolchain 1.98,"},
+		{"drifted rust-toolchain input", "      rust-toolchain: '1.99.0'\n", "Rust toolchain 1.99.0, expected 1.101.0"},
+		{"floating rust-toolchain input", "      rust-toolchain: stable\n", "Rust toolchain stable, expected 1.101.0"},
+		{"unlisted rustup target add toolchain", "          rustup target add --toolchain 1.98 x86_64-apple-darwin\n", "Rust toolchain 1.98, expected 1.101.0"},
+		{"floating rustup target add toolchain", "          rustup target add --toolchain stable x86_64-apple-darwin\n", "Rust toolchain stable, expected 1.101.0"},
+		{"equals-form rustup target add toolchain", "          rustup target add --toolchain=1.98 x86_64-apple-darwin\n", "Rust toolchain 1.98, expected 1.101.0"},
+		{"trailing-flag rustup target add toolchain", "          rustup target add x86_64-apple-darwin --toolchain 1.98\n", "Rust toolchain 1.98, expected 1.101.0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := baseFixture()
@@ -137,7 +145,7 @@ func TestGussetParity_LeadingEdgeWorkflowScopedAllowances(t *testing.T) {
 	files := baseFixture()
 	files[".github/workflows/leading-edge.yml"] = "jobs:\n" +
 		"  go-rc:\n" +
-		"          toolchain: '1.100.1'\n" +
+		"          toolchain: '1.101.0'\n" +
 		"          go-version: '1.28.0-rc.1'\n" +
 		"  rust-leading-edge:\n" +
 		"          toolchain: ${{ matrix.channel }}\n" +
@@ -151,7 +159,7 @@ func TestGussetParity_LeadingEdgeWorkflowScopedAllowances(t *testing.T) {
 	files[".github/workflows/leading-edge.yml"] += "          toolchain: stable\n          go-version: '1.27.x'\n"
 	probs := problemsFor(t, files)
 	for _, want := range []string{
-		"leading-edge.yml: Rust toolchain stable, expected 1.100.1",
+		"leading-edge.yml: Rust toolchain stable, expected 1.101.0",
 		"leading-edge.yml: go-version 1.27.x, expected 1.27.5",
 	} {
 		if !strings.Contains(probs, want) {
@@ -196,13 +204,14 @@ func TestGussetParity_WorkflowsThatNameNoToolchainFail(t *testing.T) {
 func TestGussetParity_DetectsWrongExactVersions(t *testing.T) {
 	files := baseFixture()
 	files[".github/workflows/matrix.yml"] = "          toolchain: '1.99.1'\n          go-version: '1.27.4'\n" +
+		"      rust-toolchain: '1.100.1'\n" +
 		"          /tmp/rustup-init -y --default-toolchain 1.99.0 --profile minimal\n          cargo +1.98.0 build\n          RUSTUP_TOOLCHAIN=1.97.0 cargo build\n" +
 		"          toolchain: 1.100.0\n"
 	probs := problemsFor(t, files)
 	if strings.Contains(probs, "1.100.0") {
 		t.Errorf("the floor's first release was refused:\n%s", probs)
 	}
-	for _, want := range []string{"go-version 1.27.4, expected 1.27.5", "Rust toolchain 1.99.1, expected 1.100.1", "Rust toolchain 1.99.0, expected 1.100.1", "Rust toolchain 1.98.0, expected 1.100.1", "Rust toolchain 1.97.0, expected 1.100.1"} {
+	for _, want := range []string{"go-version 1.27.4, expected 1.27.5", "Rust toolchain 1.100.1, expected 1.101.0", "Rust toolchain 1.99.1, expected 1.101.0", "Rust toolchain 1.99.0, expected 1.101.0", "Rust toolchain 1.98.0, expected 1.101.0", "Rust toolchain 1.97.0, expected 1.101.0"} {
 		if !strings.Contains(probs, want) {
 			t.Errorf("missing %q in:\n%s", want, probs)
 		}
@@ -212,7 +221,7 @@ func TestGussetParity_DetectsWrongExactVersions(t *testing.T) {
 func TestGussetParity_RustToolchainFileIsOptionalButChecked(t *testing.T) {
 	files := baseFixture()
 	files["rust-toolchain.toml"] = "[toolchain]\nchannel = \"1.100.0\"\n"
-	if probs := problemsFor(t, files); !strings.Contains(probs, `rust-toolchain.toml: channel is "1.100.0", expected "1.100.1"`) {
+	if probs := problemsFor(t, files); !strings.Contains(probs, `rust-toolchain.toml: channel is "1.100.0", expected "1.101.0"`) {
 		t.Errorf("a wrong rust-toolchain.toml passed:\n%s", probs)
 	}
 }
@@ -231,7 +240,7 @@ func TestGussetParity_DetectsMissingToolchainDirectiveWhenRequired(t *testing.T)
 	files["bench/r14/host/go.mod"] = "module host\n\ngo 1.27.0\n"
 	dir := makeFixture(t, files)
 	manifestPath := filepath.Join(dir, "manifest.json")
-	if err := os.WriteFile(manifestPath, []byte(`{"toolchains":{"go":"1.27.0","go_toolchain":"go1.27.5","rust":"1.100.1"},"lag_limits":{"max_commits":50}}`), 0o644); err != nil {
+	if err := os.WriteFile(manifestPath, []byte(`{"toolchains":{"go":"1.27.0","go_toolchain":"go1.27.5","rust":"1.101.0"},"lag_limits":{"max_commits":50}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	probs := strings.Join(checkGussetParity(options{Root: dir, ManifestPath: manifestPath}), "\n")
@@ -251,7 +260,7 @@ func TestGussetParity_UnreadableManifestIsAFailure(t *testing.T) {
 func TestGussetParity_DetectsLagOverflow(t *testing.T) {
 	dir := makeFixture(t, baseFixture())
 	manifestPath := filepath.Join(dir, "manifest.json")
-	if err := os.WriteFile(manifestPath, []byte(`{"toolchains":{"go":"1.27.5","go_toolchain":"go1.27.5","rust":"1.100.1"},"lag_limits":{"max_commits":50},"upstreams":{"gusset":{"commit":"4bf426aeaa18a3f70908b87f7385835be553bd9a"}}}`), 0o644); err != nil {
+	if err := os.WriteFile(manifestPath, []byte(`{"toolchains":{"go":"1.27.5","go_toolchain":"go1.27.5","rust":"1.101.0"},"lag_limits":{"max_commits":50},"upstreams":{"gusset":{"commit":"4bf426aeaa18a3f70908b87f7385835be553bd9a"}}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	probs := strings.Join(checkGussetParity(options{
@@ -305,6 +314,54 @@ func TestGussetParity_ReusableWorkflowDatedNightlyInput(t *testing.T) {
 	t.Run("non-reusable workflow uses inputs.rust_nightly", func(t *testing.T) {
 		files := baseFixture()
 		files[".github/workflows/bad.yml"] = "on: push\njobs:\n  miri:\n    env:\n      RUST_NIGHTLY: ${{ inputs.rust_nightly }}\n    steps:\n      - with:\n          toolchain: ${{ env.RUST_NIGHTLY }}\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "workflow has no workflow_call trigger") {
+			t.Fatalf("expected non-reusable trigger failure, got:\n%s", probs)
+		}
+	})
+}
+
+func TestGussetParity_ReusableWorkflowGoRCVersionInput(t *testing.T) {
+	reusable := "name: Go Leading-Edge\non:\n  workflow_call:\n    inputs:\n      mode:\n        required: true\n        type: string\n      go-rc-version:\n        required: false\n        type: string\njobs:\n  go-host:\n    env:\n      GO_RC_VERSION: ${{ inputs.go-rc-version }}\n    steps:\n      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e\n        with:\n          go-version: ${{ env.GO_RC_VERSION }}\n"
+
+	t.Run("aligned RC callers and tip caller pass", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/go-leading-edge-reusable.yml"] = reusable
+		files[".github/workflows/leading-edge.yml"] = "jobs:\n  go-rc:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n      go-rc-version: '1.28.0-rc.1'\n  go-rc-musl:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n      go-rc-version: '1.28.0-rc.1'\n  go-tip:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: tip\n"
+		if probs := problemsFor(t, files); probs != "" {
+			t.Fatalf("expected no problems, got:\n%s", probs)
+		}
+	})
+
+	t.Run("drifted go-rc-version across callers fails", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/go-leading-edge-reusable.yml"] = reusable
+		files[".github/workflows/leading-edge.yml"] = "jobs:\n  go-rc:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n      go-rc-version: '1.28.0-rc.1'\n  go-rc-musl:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n      go-rc-version: '1.28.0-rc.2'\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "drifted on go-rc-version") {
+			t.Fatalf("expected drift failure, got:\n%s", probs)
+		}
+	})
+
+	t.Run("invalid non-RC go-rc-version fails", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/go-leading-edge-reusable.yml"] = reusable
+		files[".github/workflows/leading-edge.yml"] = "jobs:\n  go-rc:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n      go-rc-version: '1.28.x'\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "is not a Go release candidate") {
+			t.Fatalf("expected non-RC failure, got:\n%s", probs)
+		}
+	})
+
+	t.Run("rc caller omitting go-rc-version fails", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/go-leading-edge-reusable.yml"] = reusable
+		files[".github/workflows/leading-edge.yml"] = "jobs:\n  go-rc:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "sets mode=rc but omits go-rc-version") {
+			t.Fatalf("expected missing go-rc-version failure, got:\n%s", probs)
+		}
+	})
+
+	t.Run("non-reusable workflow uses inputs.go-rc-version", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/bad.yml"] = "on: push\njobs:\n  go-rc:\n    env:\n      GO_RC_VERSION: ${{ inputs.go-rc-version }}\n    steps:\n      - with:\n          go-version: ${{ env.GO_RC_VERSION }}\n"
 		if probs := problemsFor(t, files); !strings.Contains(probs, "workflow has no workflow_call trigger") {
 			t.Fatalf("expected non-reusable trigger failure, got:\n%s", probs)
 		}

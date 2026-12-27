@@ -27,10 +27,11 @@
 // the tools' exit codes. The archive is written only when that check passes.
 //
 // The external tools are the host's own: CC and LIPO (defaults cc, lipo) on
-// darwin, LD and OBJCOPY (defaults ld, objcopy) on Linux, and AR (default ar)
-// for the output archive. On Linux, a cross target's binutils go in LD, OBJCOPY
-// and AR (x86_64-linux-gnu-ld, …); on darwin the architecture comes from the
-// archive.
+// darwin, LD (default ld) and an objcopy ($OBJCOPY, llvm-objcopy, the
+// llvm-tools component's rust-objcopy, or system objcopy) on Linux, and AR
+// (default ar) for the output archive. On Linux, a cross target's binutils go
+// in LD, OBJCOPY and AR (x86_64-linux-gnu-ld, …); on darwin the architecture
+// comes from the archive.
 package main
 
 import (
@@ -367,7 +368,11 @@ func sealWithLinker(archive, prefix, out, linker string) (retErr error) {
 		if err != nil {
 			return err
 		}
-		if err := run(ctx, env("OBJCOPY", "objcopy"), args...); err != nil {
+		objcopy, err := ltostrip.FindTool(ctx)
+		if err != nil {
+			return err
+		}
+		if err := run(ctx, objcopy, args...); err != nil {
 			return err
 		}
 	default:
