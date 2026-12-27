@@ -363,7 +363,7 @@ jobs:
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: ${{ matrix.channel }}
-          components: llvm-tools
+          components: llvm-tools, rust-src
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -383,6 +383,56 @@ jobs:
           set -euo pipefail
           cargo test --locked --workspace
           cargo test --locked --workspace --release
+
+      - name: Refuse panic=abort profile overrides (R2)
+        run: |
+          set -euo pipefail
+          if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "gusset requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          if CARGO_PROFILE_DEV_PANIC=abort cargo check --locked -p gusset 2>err.txt; then
+            echo "::error::CARGO_PROFILE_DEV_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "gusset requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::CARGO_PROFILE_DEV_PANIC=abort failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic=abort profile overrides correctly refused with R2 error"
+
+      - name: Refuse panic=immediate-abort on nightly (R2)
+        if: matrix.channel == 'nightly'
+        run: |
+          set -euo pipefail
+          HOST_TARGET="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          if [ -z "$HOST_TARGET" ]; then
+            echo "::error::failed to determine host target triple from rustc -vV"
+            exit 1
+          fi
+          if ! rustc -Zunstable-options -C panic=immediate-abort --print cfg >/dev/null 2>&1; then
+            echo "::error::nightly ($(rustc --version)) does not support -C panic=immediate-abort"
+            exit 1
+          fi
+          if RUSTFLAGS="-Zunstable-options -C panic=immediate-abort" cargo check --locked -p gusset \
+            -Zbuild-std --target "$HOST_TARGET" 2>err.txt; then
+            echo "::error::panic=immediate-abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "gusset requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::panic=immediate-abort failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic=immediate-abort correctly refused with R2 error on $HOST_TARGET"
 
       - name: Run Go test suite
         if: success() || failure()
@@ -454,9 +504,35 @@ jobs:
         run: |
           set -euo pipefail
           go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+          cargo test --locked -p gusset --test rust_unwind_reclaim
+          cargo test --locked -p gusset --test rust_c_unwind_boundary
           go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
+
+      - name: Refuse panic=abort profile overrides (R2)
+        run: |
+          set -euo pipefail
+          if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "gusset requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          if CARGO_PROFILE_DEV_PANIC=abort cargo check --locked -p gusset 2>err.txt; then
+            echo "::error::CARGO_PROFILE_DEV_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "gusset requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::CARGO_PROFILE_DEV_PANIC=abort failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic=abort profile overrides correctly refused with R2 error"
 
       - name: Run Go test suite (musl)
         if: success() || failure()
