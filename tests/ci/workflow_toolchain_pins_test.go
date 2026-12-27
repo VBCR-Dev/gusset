@@ -31,6 +31,7 @@ const (
 
 var (
 	rustNightlyValueRe = regexp.MustCompile(`^nightly-(\d{4}-\d{2}-\d{2})$`)
+	rustBetaValueRe    = regexp.MustCompile(`^beta-(\d{4}-\d{2}-\d{2})$`)
 	trailingDateRe     = regexp.MustCompile(`(?:^|[\s,])(\d{4}-\d{2}-\d{2})$`)
 	rustNightlyFloor   = mustParseDate(rustNightlyFloorDate)
 )
@@ -54,11 +55,12 @@ type nightlyPin struct {
 	value string
 }
 
-// rustNightlyPins returns every top-level `env:` `RUST_NIGHTLY:` entry in lines
+// datedEnvPins returns every top-level `env:` entry for envKey in lines
 // (with exact two-space indentation, matching bench/r14/run.sh's sed pattern).
-func rustNightlyPins(file string, lines []string) []nightlyPin {
+func datedEnvPins(file string, lines []string, envKey string) []nightlyPin {
 	var out []nightlyPin
 	topEnv := false
+	prefix := "  " + envKey + ":"
 	for i, l := range lines {
 		if l != "" && l[0] != ' ' && l[0] != '#' {
 			topEnv = strings.TrimRight(l, " \t") == "env:"
@@ -67,12 +69,23 @@ func rustNightlyPins(file string, lines []string) []nightlyPin {
 		if !topEnv {
 			continue
 		}
-		if after, ok := strings.CutPrefix(l, "  RUST_NIGHTLY:"); ok {
+		if after, ok := strings.CutPrefix(l, prefix); ok {
 			val := strings.TrimSpace(after)
 			out = append(out, nightlyPin{file: file, line: i + 1, value: val})
 		}
 	}
 	return out
+}
+
+// rustNightlyPins returns every top-level `env:` `RUST_NIGHTLY:` entry in lines
+// (with exact two-space indentation, matching bench/r14/run.sh's sed pattern).
+func rustNightlyPins(file string, lines []string) []nightlyPin {
+	return datedEnvPins(file, lines, "RUST_NIGHTLY")
+}
+
+// rustBetaPins returns every top-level `env:` `RUST_BETA:` entry in lines.
+func rustBetaPins(file string, lines []string) []nightlyPin {
+	return datedEnvPins(file, lines, "RUST_BETA")
 }
 
 // rustNightlyPinViolations checks that nightly.yml and matrix.yml both pin
@@ -144,6 +157,75 @@ func rustNightlyPinViolations(all map[string][]string, now time.Time) []string {
 	return out
 }
 
+// rustBetaPinViolations checks that matrix.yml pins RUST_BETA to a valid
+// `beta-YYYY-MM-DD` date, on or after the Rust 1.100 floor (2026-11-12), and at
+// most maxPinAgeDays old relative to now.
+func rustBetaPinViolations(all map[string][]string, now time.Time) []string {
+	var out []string
+	nowDay := utcDay(now)
+
+	var names []string
+	for name := range all {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	foundByFile := map[string][]nightlyPin{}
+	var allPins []nightlyPin
+	for _, name := range names {
+		pins := rustBetaPins(name, all[name])
+		if len(pins) > 0 {
+			foundByFile[name] = pins
+			allPins = append(allPins, pins...)
+		}
+	}
+
+	for _, req := range []string{"matrix.yml"} {
+		pins := foundByFile[req]
+		if len(pins) == 0 {
+			out = append(out, req+": missing top-level env entry `  RUST_BETA: beta-YYYY-MM-DD`")
+		} else if len(pins) > 1 {
+			out = append(out, fmt.Sprintf("%s:%d: duplicate top-level RUST_BETA entry", req, pins[1].line))
+		}
+	}
+
+	distinct := map[string]string{} // value -> first file:line
+	for _, p := range allPins {
+		loc := p.file + ":" + strconv.Itoa(p.line)
+		if _, ok := distinct[p.value]; !ok {
+			distinct[p.value] = loc
+		}
+		m := rustBetaValueRe.FindStringSubmatch(p.value)
+		if m == nil {
+			out = append(out, fmt.Sprintf("%s: RUST_BETA=%q must match beta-YYYY-MM-DD", loc, p.value))
+			continue
+		}
+		pinDate, err := time.Parse("2006-01-02", m[1])
+		if err != nil {
+			out = append(out, fmt.Sprintf("%s: RUST_BETA=%q has invalid date: %v", loc, p.value, err))
+			continue
+		}
+		if pinDate.Before(rustNightlyFloor) {
+			out = append(out, fmt.Sprintf("%s: RUST_BETA=%q predates the Rust 1.100.0 floor (%s)", loc, p.value, rustNightlyFloorDate))
+		}
+		ageDays := int(nowDay.Sub(pinDate).Hours() / 24)
+		if ageDays > maxPinAgeDays {
+			out = append(out, fmt.Sprintf("%s: RUST_BETA=%q is %d days old (max %d days per AGENTS.md monthly bump policy)", loc, p.value, ageDays, maxPinAgeDays))
+		}
+	}
+
+	if len(distinct) > 1 {
+		var parts []string
+		for val, loc := range distinct {
+			parts = append(parts, loc+"="+val)
+		}
+		sort.Strings(parts)
+		out = append(out, "RUST_BETA pins drifted across workflows: "+strings.Join(parts, "; "))
+	}
+
+	return out
+}
+
 // containerPinDateViolations checks that every `golang:1.27-alpine` container
 // pin carries a valid trailing YYYY-MM-DD date in its comment and is at most
 // maxPinAgeDays old relative to now.
@@ -193,6 +275,10 @@ func TestToolchainPinsAreConsistentAndFresh(t *testing.T) {
 		t.Error(v)
 	}
 
+	for _, v := range rustBetaPinViolations(wfs, now) {
+		t.Error(v)
+	}
+
 	violations, checked := containerPinDateViolations(wfs, now)
 	for _, v := range violations {
 		t.Error(v)
@@ -216,17 +302,25 @@ func TestPlantedToolchainPinViolationsAreCaught(t *testing.T) {
 			"jobs:",
 		}
 	}
-	matrixWF := func(pin, containerComment string) []string {
-		return []string{
+	matrixWFWithBeta := func(pin, betaPin, containerComment string) []string {
+		lines := []string{
 			"name: Matrix",
 			"env:",
 			"  RUST_NIGHTLY: " + pin,
+		}
+		if betaPin != "" {
+			lines = append(lines, "  RUST_BETA: "+betaPin)
+		}
+		return append(lines,
 			"jobs:",
 			"  r14-musl:",
-			"    container: golang:1.27-alpine@" + digest + containerComment,
+			"    container: golang:1.27-alpine@"+digest+containerComment,
 			"  musl:",
-			"    container: golang:1.27-alpine@" + digest + containerComment,
-		}
+			"    container: golang:1.27-alpine@"+digest+containerComment,
+		)
+	}
+	matrixWF := func(pin, containerComment string) []string {
+		return matrixWFWithBeta(pin, "beta-2026-12-14", containerComment)
 	}
 
 	// Compliant baseline: today's pins and exact 45-day boundary (2026-10-30
@@ -239,6 +333,9 @@ func TestPlantedToolchainPinViolationsAreCaught(t *testing.T) {
 	if v := rustNightlyPinViolations(compliant, now); len(v) != 0 {
 		t.Errorf("compliant RUST_NIGHTLY flagged: %v", v)
 	}
+	if v := rustBetaPinViolations(compliant, now); len(v) != 0 {
+		t.Errorf("compliant RUST_BETA flagged: %v", v)
+	}
 	if v, n := containerPinDateViolations(compliant, now); len(v) != 0 || n != 2 {
 		t.Errorf("compliant container pins flagged: violations=%v checked=%d", v, n)
 	}
@@ -246,10 +343,13 @@ func TestPlantedToolchainPinViolationsAreCaught(t *testing.T) {
 	boundaryNow := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) // 45 days after 2026-11-12
 	boundary := map[string][]string{
 		"nightly.yml": nightlyWF("nightly-2026-11-12"),
-		"matrix.yml":  matrixWF("nightly-2026-11-12", " # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.0, 2026-11-12"),
+		"matrix.yml":  matrixWFWithBeta("nightly-2026-11-12", "beta-2026-11-12", " # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.0, 2026-11-12"),
 	}
 	if v := rustNightlyPinViolations(boundary, boundaryNow); len(v) != 0 {
 		t.Errorf("45-day boundary RUST_NIGHTLY flagged: %v", v)
+	}
+	if v := rustBetaPinViolations(boundary, boundaryNow); len(v) != 0 {
+		t.Errorf("45-day boundary RUST_BETA flagged: %v", v)
 	}
 	if v, _ := containerPinDateViolations(boundary, boundaryNow); len(v) != 0 {
 		t.Errorf("45-day boundary container pin flagged: %v", v)
@@ -318,6 +418,64 @@ func TestPlantedToolchainPinViolationsAreCaught(t *testing.T) {
 	}
 	for _, tc := range nightlyCases {
 		got := rustNightlyPinViolations(tc.wfs, tc.at)
+		if len(got) == 0 {
+			t.Errorf("%s: planted violation was not caught", tc.name)
+			continue
+		}
+		if !strings.Contains(strings.Join(got, "\n"), tc.want) {
+			t.Errorf("%s: violations %v did not mention %q", tc.name, got, tc.want)
+		}
+	}
+
+	betaCases := []struct {
+		name string
+		wfs  map[string][]string
+		at   time.Time
+		want string
+	}{
+		{
+			name: "missing RUST_BETA in matrix.yml",
+			wfs: map[string][]string{
+				"matrix.yml": matrixWFWithBeta("nightly-2026-12-14", "", " # c, 2026-12-14"),
+			},
+			at:   now,
+			want: "missing top-level env entry",
+		},
+		{
+			name: "bad format unpinned beta",
+			wfs: map[string][]string{
+				"matrix.yml": matrixWFWithBeta("nightly-2026-12-14", "beta", " # c, 2026-12-14"),
+			},
+			at:   now,
+			want: "must match beta-YYYY-MM-DD",
+		},
+		{
+			name: "invalid calendar date for RUST_BETA",
+			wfs: map[string][]string{
+				"matrix.yml": matrixWFWithBeta("nightly-2026-12-14", "beta-2026-13-01", " # c, 2026-12-14"),
+			},
+			at:   now,
+			want: "invalid date",
+		},
+		{
+			name: "pre-floor RUST_BETA pin within 45 days",
+			wfs: map[string][]string{
+				"matrix.yml": matrixWFWithBeta("nightly-2026-11-12", "beta-2026-11-11", " # c, 2026-11-12"),
+			},
+			at:   time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC),
+			want: "predates the Rust 1.100.0 floor",
+		},
+		{
+			name: "stale RUST_BETA pin older than 45 days",
+			wfs: map[string][]string{
+				"matrix.yml": matrixWFWithBeta("nightly-2026-12-14", "beta-2026-11-12", " # c, 2026-12-14"),
+			},
+			at:   time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC), // 46 days after 2026-11-12
+			want: "46 days old",
+		},
+	}
+	for _, tc := range betaCases {
+		got := rustBetaPinViolations(tc.wfs, tc.at)
 		if len(got) == 0 {
 			t.Errorf("%s: planted violation was not caught", tc.name)
 			continue
