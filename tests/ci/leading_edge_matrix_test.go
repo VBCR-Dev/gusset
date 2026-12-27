@@ -84,11 +84,18 @@ func rustLeadingEdgeMuslViolations(lines []string) []string {
 		"--env-file",
 		"RUSTUP_INIT_SHA256_X86_64_MUSL",
 		"RUSTUP_INIT_SHA256_AARCH64_MUSL",
-		"-C target-feature=-crt-static",
 	} {
 		if !strings.Contains(job, want) {
 			out = append(out, "leading-edge.yml rust-leading-edge-musl: missing "+want)
 		}
+	}
+	// Comment-stripped: the job describes the dynamic pass in prose too.
+	var code strings.Builder
+	for _, st := range workflowSteps(strings.Split(job, "\n")) {
+		code.WriteString(stepCode(st))
+	}
+	if !strings.Contains(code.String(), "-C target-feature=-crt-static") {
+		out = append(out, "leading-edge.yml rust-leading-edge-musl: missing -C target-feature=-crt-static")
 	}
 	return out
 }
@@ -122,6 +129,7 @@ func TestPlantedLeadingEdgeRustMuslViolationsAreCaught(t *testing.T) {
 	for name, bad := range map[string]string{
 		"missing arm64":          strings.Replace(good, ", ubuntu-24.04-arm", "", 1),
 		"missing -crt-static":    strings.Replace(good, " -C target-feature=-crt-static", "", 1),
+		"-crt-static in prose":   strings.Replace(good, "export RUSTFLAGS=", "# export RUSTFLAGS=", 1),
 		"missing aarch64 sha256": strings.Replace(good, "RUSTUP_INIT_SHA256_AARCH64_MUSL", "OTHER", 1),
 		"missing --env-file":     strings.Replace(good, "--env-file /tmp/gusset.env ", "", 1),
 		"job-level container":    strings.Replace(good, "    strategy:\n", "    container: golang:1.27-alpine\n    strategy:\n", 1),

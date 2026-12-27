@@ -41,6 +41,8 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 
 ### Changed
 
+- **`gussetseal` on Linux looks for objcopy as `$OBJCOPY`, `llvm-objcopy`, the `llvm-tools` `rust-objcopy`, then the system `objcopy`.** It used `$OBJCOPY` or `objcopy` only. Set `OBJCOPY` to keep using GNU objcopy.
+- **CI pins Rust 1.101.0; the 1.100 floor is unchanged (`DECISIONS.md` 2026-12-27).** The daily leading-edge workflow now covers arm64 musl, dynamic musl, the R2 refusals and the R14 harness.
 - **Most lines from `DrainLogs` are now JSON objects (`ts_ns`, `level`, `msg`, and the trace, handle, opcode and ticket when known).** A few are still plain text. A program that parses the old text must be updated.
 - **The isolate protocol is binary (version 2), and a supervised worker is judged by heartbeats on its own control pipes (`internal/isolate`, `DECISIONS.md` 2026-12-26).** `Proc` and `Supervisor` take up to 4 MiB of `[]byte` by default. A worker is retired when a heartbeat goes unanswered for `StallTimeout`, when a job runs on that long after its caller's context ended, or when cancelled jobs hold every permit and nothing is answered. A discarded job never counts. `AllocStats` returns the worker's figures within about 200 ms, or the last ones it has.
 - **A completion ring that fails validation stops the reader with an error; it used to be ignored in favour of the pipe (`ticket_reader.go`, `drain.go`, `internal/ffi/ffi.go`).** `Open` also refuses a ring with a nil pointer or a capacity that is not a power of two.

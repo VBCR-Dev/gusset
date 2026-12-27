@@ -165,9 +165,16 @@ jobs:
         run: |
           set -euo pipefail
           go version
+          go test -timeout 20m ./...
+
+      - name: Go vet and gussetvet under GOEXPERIMENT=cgobindings
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: cgobindings
+        run: |
+          set -euo pipefail
           go vet ./...
           go -C tools/gussetvet run . "$(pwd)/internal/ffi"
-          go test -timeout 20m ./...
 
   go-musl:
     name: Go Leading-Edge (Linux musl, ${{ matrix.os }})
@@ -187,8 +194,9 @@ jobs:
           persist-credentials: false
 
       # docker run from the host, not a job-level container: JavaScript actions
-      # do not run in an Alpine container on arm64. The tests come before vet, so
-      # a new upstream vet finding does not hide the test result.
+      # do not run in an Alpine container on arm64. Each section below is
+      # its own shell and records its failure, so one red section (a new upstream
+      # vet finding, say) does not hide the results of the others.
       - name: Run the Go leading-edge musl suite in an Alpine container
         run: |
           set -euo pipefail
@@ -284,12 +292,20 @@ jobs:
           cargo build --locked --release
           go generate ./internal/ffi
 
+          rc=0
+
           # Musl deep recursion and soak
+          sh -euo pipefail <<'SOAK' || rc=1
           go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
             ./tests/pitfalls/
-          go test -timeout 20m ./...
+          SOAK
 
+          sh -euo pipefail <<'SUITE' || rc=1
+          go test -timeout 20m ./...
+          SUITE
+
+          sh -euo pipefail <<'VET' || rc=1
           go vet ./...
           GOWORK=off go -C tools/gussetvet test -count=1 ./...
           go -C tools/gussetvet run . "$(pwd)/internal/ffi"
@@ -297,11 +313,20 @@ jobs:
           trap 'rm -rf "$GUSSETVET_DIR"' EXIT
           GOWORK=off go -C tools/gussetvet build -o "$GUSSETVET_DIR/gussetvet" .
           go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
+          VET
 
           # Tracks Go proposal #81450 (GOEXPERIMENT=cgobindings) against the 17
           # #cgo noescape and #cgo nocallback exports in internal/ffi/ffi.go.
           export GOEXPERIMENT=cgobindings
+          sh -euo pipefail <<'BINDINGS' || rc=1
+          go version
+          go test -timeout 20m ./...
+          BINDINGS
+
+          sh -euo pipefail <<'BINDINGS_VET' || rc=1
           go vet ./...
           go -C tools/gussetvet run . "$(pwd)/internal/ffi"
-          go test -timeout 20m ./...
+          BINDINGS_VET
+
+          exit "$rc"
           EOF

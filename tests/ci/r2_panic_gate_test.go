@@ -159,7 +159,7 @@ func TestMuslJobsRunCUnwindBoundaryAndUnwindReclaim(t *testing.T) {
 	for _, p := range muslCUnwindProblems("matrix.yml musl-beta", workflowSteps(jobLines(matrix, "musl-beta")), true) {
 		t.Error(p)
 	}
-	for _, p := range muslCUnwindProblems("leading-edge.yml rust-leading-edge-musl", workflowSteps(jobLines(leadingEdge, "rust-leading-edge-musl")), false) {
+	for _, p := range muslCUnwindProblems("leading-edge.yml rust-leading-edge-musl", workflowSteps(jobLines(leadingEdge, "rust-leading-edge-musl")), true) {
 		t.Error(p)
 	}
 }

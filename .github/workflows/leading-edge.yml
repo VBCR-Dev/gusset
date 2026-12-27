@@ -69,6 +69,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Engine B in the R14 skew scenario. Installed first, so the channel under
+      # test stays the default.
+      - name: Set up Rust 1.97 (older-compiler skew scenario)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.97'
+
       - name: Set up Rust ${{ matrix.channel }}
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
@@ -156,7 +163,10 @@ jobs:
           R14_NO_ASAN: 'leading-edge checks beta/nightly without pinned ASan nightly'
         run: |
           set -euo pipefail
-          bench/r14/run.sh
+          bench/r14/run.sh | tee r14.txt
+          if grep '^SKIPPED' r14.txt | grep -vxF "SKIPPED: $R14_NO_ASAN"; then
+            echo "::error::an R14 scenario other than ASan skipped"; exit 1
+          fi
 
       - name: Keep the R14 harness stderr
         if: failure()
@@ -169,7 +179,7 @@ jobs:
   rust-leading-edge-musl:
     name: Rust ${{ matrix.channel }} (Linux musl, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -217,18 +227,12 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           rustc -vV
 
-          # Default static-pie musl linkage
-          cargo build --locked --release
-          go generate ./internal/ffi
-          go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
-          cargo test --locked -p gusset --test rust_unwind_reclaim
-          cargo test --locked -p gusset --test rust_c_unwind_boundary
-          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
-            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
-            ./tests/pitfalls/
-          go test -timeout 20m ./...
+          # Each section is its own shell and records its failure, so one red
+          # section does not hide the results of the others.
+          rc=0
 
           # Refuse panic=abort profile overrides (R2)
+          sh -euo pipefail <<'R2' || rc=1
           if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
             echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
             exit 1
@@ -249,11 +253,40 @@ jobs:
           fi
           rm -f err.txt
           echo "panic=abort profile overrides correctly refused with R2 error"
+          R2
 
-          # R14 sealed staticlibs harness; this leg does not run ASan
-          R14_NO_ASAN='leading-edge musl leg does not run ASan' bench/r14/run.sh
+          # Default static-pie musl linkage
+          sh -euo pipefail <<'STATIC' || rc=1
+          cargo build --locked --release
+          go generate ./internal/ffi
+          go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+          cargo test --locked -p gusset --test rust_unwind_reclaim
+          cargo test --locked -p gusset --test rust_c_unwind_boundary
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
+            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
+            ./tests/pitfalls/
+          go test -timeout 20m ./...
+          STATIC
 
-          # Explicit -C target-feature=-crt-static (dynamic musl) linkage
+          # R14 sealed staticlibs harness. Go has no -asan on musl, so nothing may skip.
+          sh -euo pipefail <<'R14' || rc=1
+          for attempt in 1 2 3; do
+            if rustup toolchain install 1.97 --profile minimal; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
+          bench/r14/run.sh | tee /tmp/r14.txt
+          if grep -q '^SKIPPED' /tmp/r14.txt; then
+            echo "::error::an R14 scenario skipped"; exit 1
+          fi
+          R14
+
+          # Dynamic musl linkage
+          sh -euo pipefail <<'DYNAMIC' || rc=1
           export RUSTFLAGS="-C force-frame-pointers=yes -C target-feature=-crt-static"
           cargo build --locked --release
           go generate ./internal/ffi
@@ -264,6 +297,9 @@ jobs:
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
           go test -timeout 20m ./...
+          DYNAMIC
+
+          exit "$rc"
           EOF
 
       - name: Keep the R14 harness stderr
