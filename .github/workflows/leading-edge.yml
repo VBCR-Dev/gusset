@@ -390,6 +390,22 @@ jobs:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
         run: go test -v -timeout 20m ./...
 
+      - name: R14 sealed staticlibs harness
+        if: success() || failure()
+        env:
+          R14_NO_ASAN: 'leading-edge checks beta/nightly without pinned ASan nightly'
+        run: |
+          set -euo pipefail
+          bench/r14/run.sh
+
+      - name: Keep the R14 harness stderr
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r14-leading-edge-stderr-${{ matrix.os }}-${{ matrix.channel }}
+          path: bench/r14/target/**/*.stderr
+          if-no-files-found: ignore
+
   rust-leading-edge-musl:
     name: Rust ${{ matrix.channel }} (Linux musl)
     runs-on: ubuntu-latest
@@ -445,6 +461,22 @@ jobs:
       - name: Run Go test suite (musl)
         if: success() || failure()
         run: go test -timeout 20m ./...
+
+      - name: R14 sealed staticlibs harness (musl)
+        if: success() || failure()
+        env:
+          R14_NO_ASAN: 'leading-edge musl leg does not run ASan'
+        run: |
+          set -euo pipefail
+          bench/r14/run.sh
+
+      - name: Keep the R14 harness stderr
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r14-leading-edge-musl-stderr-${{ matrix.channel }}
+          path: bench/r14/target/**/*.stderr
+          if-no-files-found: ignore
 
   report:
     name: Open or update leading-edge tracking issue

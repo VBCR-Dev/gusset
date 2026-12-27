@@ -1013,6 +1013,10 @@ jobs:
           fi
           go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
           cargo test --locked -p gusset --test rust_unwind_reclaim
+          GOWORK=off go test -count=1 -v ./tools/gussetseal | tee beta_dyn_seal.txt
+          if grep -q -- '--- SKIP' beta_dyn_seal.txt; then
+            echo "::error::a gussetseal test skipped under -crt-static"; exit 1
+          fi
           EOF
 
   cross:
