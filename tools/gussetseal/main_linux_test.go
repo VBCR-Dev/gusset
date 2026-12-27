@@ -359,3 +359,143 @@ func TestSealWithLinkers(t *testing.T) {
 		}
 	})
 }
+
+// TestSealLinuxUsesFindToolWithoutGNUObjcopy proves Linux sealing resolves
+// objcopy through ltostrip.FindTool (llvm-objcopy on PATH, or sysroot
+// rust-objcopy) when GNU objcopy is absent from PATH and OBJCOPY is unset.
+func TestSealLinuxUsesFindToolWithoutGNUObjcopy(t *testing.T) {
+	need(t, "cc", "ar", "ld")
+	baseObjcopy, err := ltostrip.FindTool(context.Background())
+	if err != nil {
+		t.Fatalf("no working objcopy available for test setup: %v", err)
+	}
+	baseObjcopyPath, err := exec.LookPath(baseObjcopy)
+	if err != nil {
+		t.Fatalf("exec.LookPath(%q): %v", baseObjcopy, err)
+	}
+	ldPath, err := exec.LookPath("ld")
+	if err != nil {
+		t.Fatal(err)
+	}
+	arPath, err := exec.LookPath("ar")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build the archive with COMDAT + LTO section before restricting PATH.
+	src := personalityC + "\n__asm__(\".section .llvmbc,\\\"\\\",%progbits\\n.byte 1,2,3,4\\n.text\\n\");\n"
+
+	setupRestrictedBin := func(t *testing.T, dir string) string {
+		t.Helper()
+		binDir := filepath.Join(dir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ldPath, filepath.Join(binDir, "ld")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(arPath, filepath.Join(binDir, "ar")); err != nil {
+			t.Fatal(err)
+		}
+		return binDir
+	}
+
+	writeObjcopyShim := func(t *testing.T, dst string) {
+		t.Helper()
+		script := "#!/bin/sh\nexec \"" + baseObjcopyPath + "\" \"$@\"\n"
+		if err := os.WriteFile(dst, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	verifySealed := func(t *testing.T, out string) {
+		t.Helper()
+		obj := extractSingleMember(t, out)
+		if err := verifyObject(obj, "ea_"); err != nil {
+			t.Fatalf("verifyObject: %v", err)
+		}
+		f, err := elf.Open(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		sigs, err := groupSignatures(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sigs) != 1 || sigs[0] != "DW.ref.rust_eh_personality.ea_" {
+			t.Fatalf("group signatures after seal = %v, want [DW.ref.rust_eh_personality.ea_]", sigs)
+		}
+	}
+
+	t.Run("llvm-objcopy", func(t *testing.T) {
+		dir := t.TempDir()
+		in := archive(t, dir, src)
+		binDir := setupRestrictedBin(t, dir)
+
+		// Prefer real llvm-objcopy if installed and runnable; otherwise shim it
+		// so no CI leg skips.
+		if realLLVM, lerr := exec.LookPath("llvm-objcopy"); lerr == nil && exec.Command(realLLVM, "--version").Run() == nil {
+			if err := os.Symlink(realLLVM, filepath.Join(binDir, "llvm-objcopy")); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			writeObjcopyShim(t, filepath.Join(binDir, "llvm-objcopy"))
+		}
+
+		t.Setenv("OBJCOPY", "")
+		t.Setenv("LD", "")
+		t.Setenv("AR", "")
+		t.Setenv("RUSTC", filepath.Join(dir, "no-rustc"))
+		t.Setenv("PATH", binDir)
+
+		if _, err := exec.LookPath("objcopy"); err == nil {
+			t.Fatal("GNU objcopy is still visible on restricted PATH")
+		}
+
+		out := filepath.Join(dir, "sealed.a")
+		if err := seal(in, "ea_", out); err != nil {
+			t.Fatalf("seal without GNU objcopy (llvm-objcopy on PATH): %v", err)
+		}
+		verifySealed(t, out)
+	})
+
+	t.Run("rust-objcopy", func(t *testing.T) {
+		dir := t.TempDir()
+		in := archive(t, dir, src)
+		binDir := setupRestrictedBin(t, dir)
+
+		fakeSysroot := filepath.Join(dir, "sysroot")
+		host := "x86_64-unknown-linux-gnu"
+		rustBin := filepath.Join(fakeSysroot, "lib", "rustlib", host, "bin")
+		if err := os.MkdirAll(rustBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeObjcopyShim(t, filepath.Join(rustBin, "rust-objcopy"))
+
+		fakeRustc := filepath.Join(dir, "rustc")
+		rustcScript := "#!/bin/sh\nif [ \"$1\" = \"--print\" ]; then echo \"" + fakeSysroot + "\"; else echo \"host: " + host + "\"; fi\n"
+		if err := os.WriteFile(fakeRustc, []byte(rustcScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("OBJCOPY", "")
+		t.Setenv("LD", "")
+		t.Setenv("AR", "")
+		t.Setenv("RUSTC", fakeRustc)
+		t.Setenv("PATH", binDir)
+
+		if _, err := exec.LookPath("objcopy"); err == nil {
+			t.Fatal("GNU objcopy is still visible on restricted PATH")
+		}
+		if _, err := exec.LookPath("llvm-objcopy"); err == nil {
+			t.Fatal("llvm-objcopy is still visible on restricted PATH")
+		}
+
+		out := filepath.Join(dir, "sealed.a")
+		if err := seal(in, "ea_", out); err != nil {
+			t.Fatalf("seal without GNU objcopy (sysroot rust-objcopy): %v", err)
+		}
+		verifySealed(t, out)
+	})
+}
