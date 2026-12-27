@@ -319,3 +319,51 @@ func TestGussetParity_ReusableWorkflowDatedNightlyInput(t *testing.T) {
 		}
 	})
 }
+
+func TestGussetParity_ReusableWorkflowGoRCVersionInput(t *testing.T) {
+	reusable := "name: Go Leading-Edge\non:\n  workflow_call:\n    inputs:\n      mode:\n        required: true\n        type: string\n      go-rc-version:\n        required: false\n        type: string\njobs:\n  go-host:\n    env:\n      GO_RC_VERSION: ${{ inputs.go-rc-version }}\n    steps:\n      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e\n        with:\n          go-version: ${{ env.GO_RC_VERSION }}\n"
+
+	t.Run("aligned RC callers and tip caller pass", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/go-leading-edge-reusable.yml"] = reusable
+		files[".github/workflows/leading-edge.yml"] = "jobs:\n  go-rc:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n      go-rc-version: '1.28.0-rc.1'\n  go-rc-musl:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n      go-rc-version: '1.28.0-rc.1'\n  go-tip:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: tip\n"
+		if probs := problemsFor(t, files); probs != "" {
+			t.Fatalf("expected no problems, got:\n%s", probs)
+		}
+	})
+
+	t.Run("drifted go-rc-version across callers fails", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/go-leading-edge-reusable.yml"] = reusable
+		files[".github/workflows/leading-edge.yml"] = "jobs:\n  go-rc:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n      go-rc-version: '1.28.0-rc.1'\n  go-rc-musl:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n      go-rc-version: '1.28.0-rc.2'\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "drifted on go-rc-version") {
+			t.Fatalf("expected drift failure, got:\n%s", probs)
+		}
+	})
+
+	t.Run("invalid non-RC go-rc-version fails", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/go-leading-edge-reusable.yml"] = reusable
+		files[".github/workflows/leading-edge.yml"] = "jobs:\n  go-rc:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n      go-rc-version: '1.28.x'\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "is not a Go release candidate") {
+			t.Fatalf("expected non-RC failure, got:\n%s", probs)
+		}
+	})
+
+	t.Run("rc caller omitting go-rc-version fails", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/go-leading-edge-reusable.yml"] = reusable
+		files[".github/workflows/leading-edge.yml"] = "jobs:\n  go-rc:\n    uses: ./.github/workflows/go-leading-edge-reusable.yml\n    with:\n      mode: rc\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "sets mode=rc but omits go-rc-version") {
+			t.Fatalf("expected missing go-rc-version failure, got:\n%s", probs)
+		}
+	})
+
+	t.Run("non-reusable workflow uses inputs.go-rc-version", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/bad.yml"] = "on: push\njobs:\n  go-rc:\n    env:\n      GO_RC_VERSION: ${{ inputs.go-rc-version }}\n    steps:\n      - with:\n          go-version: ${{ env.GO_RC_VERSION }}\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "workflow has no workflow_call trigger") {
+			t.Fatalf("expected non-reusable trigger failure, got:\n%s", probs)
+		}
+	})
+}
