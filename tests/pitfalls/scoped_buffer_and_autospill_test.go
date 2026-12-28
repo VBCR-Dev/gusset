@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/hostprobe"
 	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
 )
 
@@ -312,6 +313,65 @@ func TestPitfall_BufferWriteInFlightReturnsErrBufferInFlight(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("outBuf.Write after completion failed: %v", err)
+	}
+}
+
+// TestPitfall_BufferWriteFrozenAfterAbandonedWait covers the wait that gives up:
+// the ticket is spent, but the engine still reads the input buffer, so Write
+// stays refused until the job really ends (R16).
+func TestPitfall_BufferWriteFrozenAfterAbandonedWait(t *testing.T) {
+	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+	buf, err := h.NewBuffer(8192)
+	if err != nil {
+		t.Fatalf("NewBuffer failed: %v", err)
+	}
+	defer buf.Free()
+
+	const engineRuns = 1500 * time.Millisecond
+	if err := buf.Write(func(dst []byte) error {
+		copy(dst, nonCoop(engineRuns))
+		return nil
+	}); err != nil {
+		t.Fatalf("Write before Submit failed: %v", err)
+	}
+	// The job cannot end sooner than engineRuns after this.
+	start := time.Now()
+	ticket, err := h.Submit(context.Background(), buf)
+	if err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := h.Wait(ctx, ticket); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Wait = %v after %v, want DeadlineExceeded", err, time.Since(start))
+	}
+
+	refused := false
+	for {
+		err := buf.Write(func([]byte) error { return nil })
+		// Read the clock after Write: a stall then excuses the answer, never blames it.
+		elapsed := time.Since(start)
+		if err == nil {
+			if elapsed < engineRuns {
+				t.Fatalf("Write allowed %v after Submit, while the engine reads the buffer until %v", elapsed, engineRuns)
+			}
+			break
+		}
+		if !errors.Is(err, gusset.ErrBufferInFlight) {
+			t.Fatalf("Write after the abandoned Wait = %v, want ErrBufferInFlight", err)
+		}
+		refused = true
+		if elapsed > 30*time.Second {
+			t.Fatal("Write still refused long after the job ended")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !refused {
+		hostprobe.Skip(t, "the host stalled past the %v job, so Write was never tried during it", engineRuns)
 	}
 }
 
