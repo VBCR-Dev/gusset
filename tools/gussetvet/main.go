@@ -80,9 +80,10 @@ Checks Go packages (default internal/ffi; supports multiple directories and
 Gusset rules:
 R5 (every C.<fn> call carries #cgo noescape and #cgo nocallback, module-wide;
 every C.<fn> call in a target with an export list is on that list; no direct or
-transitive C trampolines in preambles or sibling .c files; no //export), R4 (no
-C.free/C.realloc or C free/realloc including macros, parenthesized calls,
-function pointers, and sibling .c files), R1 (every export has a Go wrapper),
+transitive C trampolines in preambles or sibling C/C++ files and headers; no
+//export), R4 (no C.free/C.realloc or C free/realloc including macros,
+parenthesized calls, function pointers, and C/C++ files and headers), R1 (every
+export has a Go wrapper),
 and local Buffer/Submit usage (missing Free on NewBuffer/CallBuffer, Bytes()
 after Free, ignored Submit tickets). R5's directive check, R1, and Buffer/Submit
 checks read the files that go build compiles; R4 and the //export scan walk
@@ -696,7 +697,7 @@ func checkDirectivesForPackage(ctx *build.Context, root, dir string, isTarget, l
 		return nil, nil
 	}
 
-	// Parse sibling .c files in dir.
+	// Parse sibling C sources and headers in dir.
 	cFiles, err := siblingCFiles(dir)
 	if err != nil {
 		return nil, err
@@ -725,7 +726,7 @@ func checkDirectivesForPackage(ctx *build.Context, root, dir string, isTarget, l
 		}
 	}
 
-	// Detect direct and transitive C trampolines in preambles and sibling .c files.
+	// Detect direct and transitive C trampolines in preambles and sibling C sources and headers.
 	if len(exportSet) > 0 && len(cUnits) > 0 {
 		graph := cparse.Merge(cUnits...)
 		trampolines := graph.FindTrampolines(exportSet)
@@ -814,6 +815,7 @@ func packageFiles(ctx *build.Context, dir string) ([]string, error) {
 	return files, nil
 }
 
+// siblingCFiles returns the C sources and headers of dir, sorted.
 func siblingCFiles(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -822,7 +824,7 @@ func siblingCFiles(dir string) ([]string, error) {
 	var files []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".c") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+		if entry.IsDir() || !analyzers.IsCSource(name) || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 			continue
 		}
 		files = append(files, filepath.Join(dir, name))
@@ -857,7 +859,7 @@ var crossFreeAllowed = map[string]bool{
 
 // checkAllocatorSymmetry enforces R4 statically across the module at root:
 //   - Rejects Go C.free and C.realloc references (call, alias, value).
-//   - Parses every import "C" preamble and sibling .c file with modernc.org/cc/v4
+//   - Parses every import "C" preamble, C source and header with modernc.org/cc/v4
 //     to reject free, realloc, (free)(p), (realloc)(p, n), macro aliases, and
 //     function pointers, honoring tests/cgoprobe allowlisting.
 func checkAllocatorSymmetry(root string) ([]string, error) {
@@ -905,7 +907,7 @@ func checkAllocatorSymmetry(root string) ([]string, error) {
 		return nil, err
 	}
 
-	// Also scan sibling .c files in every module package directory.
+	// Also scan the C sources and headers in every module package directory.
 	cErr := walkC(root, func(rel, absPath string) {
 		if crossFreeAllowed[rel] || analyzers.CrossFreeAllowed(rel) {
 			return
@@ -1122,6 +1124,7 @@ func walkGo(root string, visit func(rel string, fset *token.FileSet, file *ast.F
 	})
 }
 
+// walkC visits every C source and header of the module at root.
 func walkC(root string, visit func(rel, absPath string)) error {
 	replaced, err := replacedDirs(root)
 	if err != nil {
@@ -1137,7 +1140,7 @@ func walkC(root string, visit func(rel, absPath string)) error {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".c") {
+		if !analyzers.IsCSource(path) {
 			return nil
 		}
 		rel, rerr := filepath.Rel(root, path)

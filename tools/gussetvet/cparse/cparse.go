@@ -1,4 +1,4 @@
-// Package cparse parses cgo preambles and sibling .c files using modernc.org/cc/v4
+// Package cparse parses cgo preambles and sibling C sources and headers using modernc.org/cc/v4
 // (a pure-Go C99/C11 preprocessor and parser with no native libclang or C compiler
 // runtime dependency). It expands local #define macros, builds a C call/reference
 // graph across translation units, and detects R4 allocator violations (free/realloc)
@@ -38,7 +38,7 @@ type Ref struct {
 	Kind     RefKind
 }
 
-// FuncDef records a C function definition in a preamble or .c file.
+// FuncDef records a C function definition in a preamble, C source or header.
 type FuncDef struct {
 	Name     string
 	Filename string
@@ -46,7 +46,7 @@ type FuncDef struct {
 	Column   int
 }
 
-// Unit holds the extracted C AST facts from a single preamble or .c file.
+// Unit holds the extracted C AST facts from a single preamble, C source or header.
 type Unit struct {
 	Filename     string
 	Functions    map[string]FuncDef // defined C functions
@@ -58,7 +58,7 @@ type Unit struct {
 	ParseErr     error              // error from modernc.org/cc/v4 if UsedFallback is true
 }
 
-// Graph merges one or more Units (all preambles and sibling .c files in a package)
+// Graph merges one or more Units (all preambles and sibling C sources and headers in a package)
 // so transitive trampolines across files/preambles are resolved together.
 type Graph struct {
 	Functions  map[string]FuncDef
@@ -187,7 +187,7 @@ func (g *Graph) FindTrampolines(exports map[string]bool) []Trampoline {
 	return out
 }
 
-// ParseOptions configures C parsing for a preamble or .c file.
+// ParseOptions configures C parsing for a preamble, C source or header.
 type ParseOptions struct {
 	// IncludeDirs are local directories searched for #include "...".
 	IncludeDirs []string
@@ -204,7 +204,7 @@ func ParsePreamble(filename, src string, opts ParseOptions) *Unit {
 	return parseC(filename, cleaned, opts)
 }
 
-// ParseFile parses a sibling .c file on disk.
+// ParseFile parses a sibling C source or header on disk.
 func ParseFile(path string, opts ParseOptions) (*Unit, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -950,7 +950,7 @@ func scanNonMemberIdents(s string) []string {
 			for j < len(s) && isIdentByte(s[j]) {
 				j++
 			}
-			if !isMember {
+			if !isMember && !declaredVoid(s[:i]) {
 				out = append(out, s[i:j])
 			}
 			i = j
@@ -959,6 +959,15 @@ func scanNonMemberIdents(s string) []string {
 		}
 	}
 	return out
+}
+
+// declaredVoid reports whether before ends in `void` or `void *`, so the next
+// identifier is being declared. C++ headers always take the fallback, and a
+// class there may well have its own `void free(T *)` member.
+func declaredVoid(before string) bool {
+	before = strings.TrimRight(before, " \t*")
+	rest, ok := strings.CutSuffix(before, "void")
+	return ok && (rest == "" || !isIdentByte(rest[len(rest)-1]))
 }
 
 func guessFuncName(line string) string {

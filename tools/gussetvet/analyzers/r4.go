@@ -9,10 +9,10 @@ import (
 // R4Analyzer enforces Gusset Rule R4 across all analyzed packages:
 // Go and C shims must never call or reference C.free, C.realloc, free, or realloc
 // on Rust-owned memory (including parenthesized calls, macro aliases, function
-// pointers, and sibling .c files), honoring the tests/cgoprobe allowlist.
+// pointers, and sibling C sources and headers), honoring the tests/cgoprobe allowlist.
 var R4Analyzer = &analysis.Analyzer{
 	Name: "gussetr4",
-	Doc:  "enforces Gusset R4: no C.free/C.realloc or C free/realloc (including macros, parens, fn-ptrs, and .c files)",
+	Doc:  "enforces Gusset R4: no C.free/C.realloc or C free/realloc (including macros, parens, fn-ptrs, and C/C++ files and headers)",
 	Run:  runR4,
 }
 
@@ -33,7 +33,7 @@ func runR4(pass *analysis.Pass) (any, error) {
 		pass.Reportf(ref.Pos, "R4: C.%s on Rust-owned memory; use gusset_buf_free / Buffer.Free", ref.Name)
 	}
 
-	// 2. Flag C-side free and realloc references (in cgo preambles and sibling .c files),
+	// 2. Flag C-side free and realloc references (in cgo preambles and sibling C sources and headers),
 	//    including (free)(p), (realloc)(p, n), macro aliases, and function pointers.
 	if info.CGraph != nil && len(info.CGraph.AllocRefs) > 0 {
 		refs := append([]cRefWithSort(nil), makeSortedAllocRefs(info)...)

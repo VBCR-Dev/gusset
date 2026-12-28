@@ -194,6 +194,87 @@ void myservice_engine_init(void);
 	}
 }
 
+// A static inline helper in a header and an extern "C" function in a C++ file
+// are compiled into the package like a .c file, so they get the same R5 rule.
+func TestR5RejectsTrampolinesInHeadersAndCxx(t *testing.T) {
+	for file, src := range map[string]string{
+		"shim.h":   "void myservice_engine_init(void);\nstatic inline void go_through(void) { myservice_engine_init(); }\n",
+		"tramp.cc": "extern \"C\" void myservice_engine_init(void);\nextern \"C\" void go_through(void) { myservice_engine_init(); }\n",
+	} {
+		t.Run(file, func(t *testing.T) {
+			ffi, list := writeModule(t, map[string]string{
+				"shim.go": `package shim
+/*
+#cgo noescape myservice_engine_init
+#cgo nocallback myservice_engine_init
+void myservice_engine_init(void);
+*/
+import "C"
+func Init() { C.myservice_engine_init() }
+`,
+				file: src,
+			})
+			var stdout, stderr strings.Builder
+			code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr)
+			want := file + ":2: R5: C trampoline go_through reaches export myservice_engine_init"
+			if code != 3 || !strings.Contains(stderr.String(), want) {
+				t.Errorf("exit %d, want 3 and %q; stderr:\n%s", code, want, stderr.String())
+			}
+		})
+	}
+}
+
+// -scan-module, which lint runs on every module without a shim, must see
+// free/realloc in every C-family file go build compiles or a preamble includes.
+func TestScanModuleReadsHeadersAndCxx(t *testing.T) {
+	drop := "#include <stdlib.h>\nstatic inline void drop(void *p) { free(p); }\n"
+	cxx := "#include <cstdlib>\nextern \"C\" void drop(void *p) { std::free(p); }\n"
+	files := map[string]string{
+		"shim.h": drop, "shim.hh": cxx, "shim.hpp": cxx, "shim.hxx": cxx,
+		"x.c": drop, "x.cc": cxx, "x.cpp": cxx, "x.cxx": cxx, "x.m": drop,
+	}
+	mod := map[string]string{"go.mod": "module example.com/app\n\ngo 1.27\n", "notes.txt": drop}
+	for name, src := range files {
+		mod["shim/"+name] = src
+	}
+	var stdout, stderr strings.Builder
+	code := realMain([]string{"-scan-module", tree(t, mod)}, &stdout, &stderr)
+	got := stderr.String()
+	if code != 3 {
+		t.Errorf("exit %d, want 3", code)
+	}
+	for name := range files {
+		if !strings.Contains(got, filepath.Join("shim", name)+":2: R4: free") {
+			t.Errorf("no R4 finding in %s:\n%s", name, got)
+		}
+	}
+	if n := strings.Count(got, "R4: "); n != len(files) {
+		t.Errorf("%d findings, want %d:\n%s", n, len(files), got)
+	}
+}
+
+// Declaring something called free is not calling it.
+func TestScanModuleAllowsDeclarationsInHeaders(t *testing.T) {
+	root := tree(t, map[string]string{
+		"go.mod": "module example.com/app\n\ngo 1.27\n",
+		"libc.h": "#include <stddef.h>\nextern void free(void *p);\nstruct ops { void (*free)(void *); };\n",
+		"pool.hpp": `#pragma once
+namespace pool {
+// free(p) in a comment
+template <typename T> class Pool {
+ public:
+  void free(T *p);
+  void *realloc(void *p, int n);
+  void clear() { this->free(nullptr); inner.free(nullptr); }
+};
+}
+`,
+	})
+	if got := reported(t, root); len(got) != 0 {
+		t.Fatalf("declarations reported in %v", got)
+	}
+}
+
 // R4 must reject C.realloc, sibling .c free/realloc(..., 0), parenthesized calls,
 // and bare function-pointer references, while allowing comments, strings, struct
 // member accesses (.free / ->free / .realloc / ->realloc), and gusset_*_free.

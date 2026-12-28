@@ -14,7 +14,7 @@ var r5ExportsFlag string
 // R5Analyzer enforces Gusset Rule R5 across all analyzed packages:
 //   - Every Go reference to an exported C symbol carries both `#cgo noescape`
 //     and `#cgo nocallback` in the package's `import "C"` preambles.
-//   - No C function or macro in an `import "C"` preamble or sibling `.c` file
+//   - No C function or macro in an `import "C"` preamble or sibling C source or header
 //     acts as a direct or transitive trampoline calling an exported symbol.
 //   - No Go function uses `//export` to create a callback from C into Go.
 var R5Analyzer = &analysis.Analyzer{
@@ -38,7 +38,7 @@ func runR5(pass *analysis.Pass) (any, error) {
 		pass.Reportf(ec.Pos, "R5: //export makes Go callable from C; Gusset exports must never call back into Go")
 	}
 
-	// If the package has no cgo references, no preambles, and no sibling .c files,
+	// If the package has no cgo references, no preambles, and no sibling C sources and headers,
 	// there is nothing more to check for R5.
 	if len(info.GoCRefs) == 0 && !info.SawCgo && len(info.CFiles) == 0 &&
 		(info.CGraph == nil || (len(info.CGraph.Functions) == 0 && len(info.CGraph.MacroDefs) == 0)) {
@@ -74,7 +74,7 @@ func runR5(pass *analysis.Pass) (any, error) {
 		}
 	}
 
-	// 3. Detect direct and transitive C trampolines in preambles and sibling .c files.
+	// 3. Detect direct and transitive C trampolines in preambles and sibling C sources and headers.
 	trampolines := info.CGraph.FindTrampolines(exportSet)
 	trampolineByName := make(map[string]cparse.Trampoline, len(trampolines))
 	for _, tr := range trampolines {
