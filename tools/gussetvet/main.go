@@ -629,8 +629,7 @@ func checkDirectivesForPackage(ctx *build.Context, root, dir string, isTarget, l
 			hasCImport = true
 		}
 		for _, line := range preambleLines(file) {
-			raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line.text), "//"))
-			text := strings.Join(strings.Fields(raw), " ")
+			text := strings.Join(strings.Fields(line), " ")
 			if strings.HasPrefix(text, "#cgo ") {
 				packageDirectives[text] = true
 				sawCgo = true
@@ -1003,11 +1002,6 @@ func formatPreambleAllocViolation(rel string, ref cparse.Ref) string {
 	}
 }
 
-type preambleLine struct {
-	text string
-	pos  token.Pos
-}
-
 // importDoc returns the comment group attached to imp (either directly on the
 // ImportSpec or on its enclosing single-spec GenDecl).
 func importDoc(file *ast.File, imp *ast.ImportSpec) *ast.CommentGroup {
@@ -1026,9 +1020,11 @@ func importDoc(file *ast.File, imp *ast.ImportSpec) *ast.CommentGroup {
 	return nil
 }
 
-// preambleLines returns the lines of the comment attached to `import "C"`.
-func preambleLines(file *ast.File) []preambleLine {
-	var out []preambleLine
+// preambleLines returns the preamble lines of `import "C"` as cmd/cgo reads them:
+// only the Go comment delimiters are removed, so inside a /* */ block a line
+// starting with // is a C comment and not a directive.
+func preambleLines(file *ast.File) []string {
+	var out []string
 	for _, imp := range file.Imports {
 		if imp.Path.Value != `"C"` {
 			continue
@@ -1038,14 +1034,13 @@ func preambleLines(file *ast.File) []preambleLine {
 			continue
 		}
 		for _, c := range doc.List {
-			pos := c.Pos()
-			lines := strings.Split(c.Text, "\n")
-			for i, l := range lines {
-				out = append(out, preambleLine{text: l, pos: pos})
-				if i+1 < len(lines) {
-					pos += token.Pos(len(l) + 1)
-				}
+			text := c.Text
+			if inner, ok := strings.CutPrefix(text, "/*"); ok {
+				text = strings.TrimSuffix(inner, "*/")
+			} else {
+				text = strings.TrimPrefix(text, "//")
 			}
+			out = append(out, strings.Split(text, "\n")...)
 		}
 	}
 	return out

@@ -233,6 +233,60 @@ func A() { C.gusset_a() }
 	}
 }
 
+// cmd/cgo strips only the outer comment delimiters, so a // line inside a /* */
+// preamble is a C comment: a directive there is switched off.
+func TestR5CommentedDirectiveInBlockCommentIsRejected(t *testing.T) {
+	exports := []string{"gusset_a"}
+	const (
+		noescape   = "missing '#cgo noescape gusset_a'"
+		nocallback = "missing '#cgo nocallback gusset_a'"
+	)
+	for name, tc := range map[string]struct {
+		preamble string
+		want     []string
+	}{
+		"one of two commented out": {
+			"/*\n#cgo LDFLAGS: -lgusset\n// #cgo noescape gusset_a\n#cgo nocallback gusset_a\n*/",
+			[]string{noescape},
+		},
+		"both commented out": {
+			"/*\n#cgo LDFLAGS: -lgusset\n// #cgo noescape gusset_a\n  //#cgo nocallback gusset_a\n*/",
+			[]string{noescape, nocallback},
+		},
+		"commented out in a line comment": {
+			"// #cgo noescape gusset_a\n// // #cgo nocallback gusset_a",
+			[]string{nocallback},
+		},
+		"prose beside live directives": {
+			"/*\n// Linking modes.\n#cgo noescape gusset_a\n#cgo nocallback gusset_a\n*/", nil,
+		},
+		"line comments": {
+			"// #cgo LDFLAGS: -lgusset\n// #cgo noescape gusset_a\n//#cgo nocallback gusset_a", nil,
+		},
+		"single-line blocks": {
+			"/* #cgo noescape gusset_a */\n/*#cgo nocallback gusset_a*/", nil,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			write(t, dir, "ffi.go", "package ffi\n"+tc.preamble+"\nimport \"C\"\nfunc A() { C.gusset_a() }\n")
+			v, err := checkDirectives(buildContext(nil), dir, exports)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Join(v, "\n")
+			if len(v) != len(tc.want) {
+				t.Errorf("got %d violations, want %d:\n%s", len(v), len(tc.want), got)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("missing %q in:\n%s", want, got)
+				}
+			}
+		})
+	}
+}
+
 // cmd/cgo merges #cgo directives across the package and only cares about an
 // export a file references. A second file whose only #cgo line is LDFLAGS must
 // not be reported when the directives live with the reference, and a reference
