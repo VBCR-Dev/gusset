@@ -99,7 +99,11 @@ func stageArchive(ctx context.Context, in, out string) (string, error) {
 	if dir == "." || absDir == string(filepath.Separator) || (absTmp != "" && absDir == absTmp) {
 		return "", fmt.Errorf("refusing to clean unsafe staging directory %q; place the staged archive in a dedicated subdirectory", dir)
 	}
-	if sameOrInside(absIn, absDir) {
+	inside, err := resolvesInside(absIn, absDir)
+	if err != nil {
+		return "", err
+	}
+	if inside || sameOrInside(absIn, absDir) {
 		return "", fmt.Errorf("input archive %s resides inside staging directory %s; staging requires a separate clean directory", in, dir)
 	}
 
@@ -133,6 +137,35 @@ func sameOrInside(path, dir string) bool {
 		return false
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// resolvesInside reports whether path is stored under dir once symlinks are
+// followed on both sides. Directories are compared by identity, so an alias
+// that is not a symlink, such as a bind mount or another letter case, counts.
+func resolvesInside(path, dir string) (bool, error) {
+	dirInfo, err := os.Stat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil // nothing to clean yet
+	}
+	if err != nil {
+		return false, err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false, err
+	}
+	for p := filepath.Dir(resolved); ; p = filepath.Dir(p) {
+		info, err := os.Stat(p)
+		if err != nil {
+			return false, err
+		}
+		if os.SameFile(info, dirInfo) {
+			return true, nil
+		}
+		if p == filepath.Dir(p) {
+			return false, nil
+		}
+	}
 }
 
 // cleanDir removes every entry inside dir without removing dir itself.
