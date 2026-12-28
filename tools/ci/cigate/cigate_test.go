@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -426,6 +427,51 @@ func TestLintUnpinnedToolIsRefused(t *testing.T) {
 	out := stdout.String() + stderr.String()
 	if code == 0 || strings.Contains(out, "staticcheck PASS") || !strings.Contains(out, "STATICCHECK_VERSION") {
 		t.Fatalf("staticcheck ran without a pin (exit %d):\n%s", code, out)
+	}
+}
+
+// The binary whose version is checked is the one that runs. The pinned tool is in
+// GOBIN; another build of it comes first on the caller's PATH.
+func TestLintRunsTheToolItVersionChecked(t *testing.T) {
+	root := t.TempDir()
+	if out, err := exec.Command("git", "-C", root, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module a\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", root, "add", "-A").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, out)
+	}
+	versions := filepath.Join(root, "versions.env")
+	if err := os.WriteFile(versions, []byte("STATICCHECK_VERSION=v0.8.2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gobin, stale := t.TempDir(), t.TempDir()
+	stub := func(dir, version, says string, exit int) {
+		t.Helper()
+		src := fmt.Sprintf("#!/bin/sh\n[ \"$1\" = -version ] && { echo 'staticcheck %s'; exit 0; }\necho %s\nexit %d\n", version, says, exit)
+		if err := os.WriteFile(filepath.Join(dir, "staticcheck"), []byte(src), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stub(stale, "2020.1 (0.0.1)", "RAN-STALE", 0)
+	t.Setenv("GOBIN", gobin)
+	t.Setenv("PATH", stale+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, tc := range []struct {
+		exit    int
+		summary string
+	}{{0, "staticcheck PASS"}, {1, "staticcheck FAIL"}} {
+		stub(gobin, "2026.1 (0.8.2)", "RAN-PINNED", tc.exit)
+		var stdout, stderr bytes.Buffer
+		code := runLint([]string{"-root", root, "-versions", versions, "staticcheck"}, &stdout, &stderr)
+		out := stdout.String() + stderr.String()
+		if code != tc.exit || !strings.Contains(out, tc.summary) {
+			t.Errorf("exit %d, want %d and %q:\n%s", code, tc.exit, tc.summary, out)
+		}
+		if !strings.Contains(out, "RAN-PINNED") || strings.Contains(out, "RAN-STALE") {
+			t.Errorf("a build other than the pinned one ran:\n%s", out)
+		}
 	}
 }
 

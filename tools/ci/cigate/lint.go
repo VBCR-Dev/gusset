@@ -816,7 +816,7 @@ func listPureGoPackages(modDir string, hostEnv, targetEnv []string) []string {
 }
 
 func runGoList(modDir string, env []string) []goListPkg {
-	cmd := exec.Command("go", "list", "-e", "-json", "./...")
+	cmd := exec.Command(resolveCmd(env, "go"), "list", "-e", "-json", "./...")
 	cmd.Dir = modDir
 	cmd.Env = env
 	out, err := cmd.Output()
@@ -1393,8 +1393,26 @@ func (c *lintConfig) stepCargoDeny() error {
 	return nil
 }
 
+// resolveCmd finds name on env's PATH, where needTool checked its version.
+// exec.Command alone would search this process's PATH, which lacks GOBIN and can
+// hold another build of the tool. The path is absolute because commands run in
+// other directories.
+func resolveCmd(env []string, name string) string {
+	if strings.ContainsRune(name, filepath.Separator) {
+		return name
+	}
+	bin, ok := lookPathInEnv(name, getEnv(env, "PATH"))
+	if !ok {
+		return name
+	}
+	if abs, err := filepath.Abs(bin); err == nil {
+		return abs
+	}
+	return bin
+}
+
 func (c *lintConfig) runCmd(dir string, env []string, name string, args ...string) error {
-	cmd := exec.Command(name, args...)
+	cmd := exec.Command(resolveCmd(env, name), args...)
 	cmd.Dir = dir
 	cmd.Env = env
 	cmd.Stdout = c.stdout
@@ -1403,7 +1421,7 @@ func (c *lintConfig) runCmd(dir string, env []string, name string, args ...strin
 }
 
 func runCapture(dir string, env []string, name string, args ...string) string {
-	cmd := exec.Command(name, args...)
+	cmd := exec.Command(resolveCmd(env, name), args...)
 	cmd.Dir = dir
 	cmd.Env = env
 	out, err := cmd.Output()
