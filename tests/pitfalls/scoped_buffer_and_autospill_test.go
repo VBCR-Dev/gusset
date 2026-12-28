@@ -197,6 +197,50 @@ func TestPitfall_ScopedBufferEdgeCases(t *testing.T) {
 	}
 }
 
+// TestPitfall_BufferCallbackPanicReleasesLocks panics inside each callback, as
+// a handler with its own recover would survive, then needs both locks the
+// accessor held: Free takes the buffer's and Close takes cgoMu exclusively.
+func TestPitfall_BufferCallbackPanicReleasesLocks(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*gusset.Buffer, func([]byte) error) error
+	}{
+		{"Read", (*gusset.Buffer).Read},
+		{"Write", (*gusset.Buffer).Write},
+		{"View", (*gusset.Buffer).View},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
+			if err != nil {
+				t.Fatalf("Open failed: %v", err)
+			}
+			buf, err := h.NewBuffer(64)
+			if err != nil {
+				t.Fatalf("NewBuffer failed: %v", err)
+			}
+			func() {
+				defer func() {
+					if r := recover(); r != "callback boom" {
+						t.Errorf("recovered %v, want the callback's panic", r)
+					}
+				}()
+				_ = tc.call(buf, func([]byte) error { panic("callback boom") })
+			}()
+
+			done := make(chan error, 1)
+			go func() { done <- errors.Join(buf.Free(), h.Close()) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Free and Close after the panic: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Free or Close blocked: the callback's panic left a lock held")
+			}
+		})
+	}
+}
+
 // TestPitfall_BufferWriteInFlightReturnsErrBufferInFlight verifies that writing
 // to a *Buffer while a job submitted with it is in flight returns
 // ErrBufferInFlight, while Buffer.Read remains allowed and Buffer.Write
