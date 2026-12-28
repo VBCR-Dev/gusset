@@ -86,7 +86,6 @@ pub(super) fn spawn_should_fail() -> bool {
 /// fd-ownership logic it covers is not the kind Miri checks for.
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
 fn failed_open_leaves_the_completion_fd_with_the_caller() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -128,7 +127,6 @@ fn failed_open_leaves_the_completion_fd_with_the_caller() {
 /// test can arrange.
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
 fn the_completion_descriptor_is_closed_by_exactly_one_close() {
     let (r, w) = make_pipe();
     let handle = Handle::open(1, w).must("open");
@@ -174,7 +172,6 @@ fn the_completion_descriptor_is_closed_by_exactly_one_close() {
 /// by design (see `sys::close_fd`).
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_second_release_cannot_close_the_descriptor_it_gave_up() {
     let (r, w) = make_pipe();
     let handle = Handle::open(1, w).must("open");
@@ -236,7 +233,6 @@ fn assert_fd_flags_untouched(fd: i32, what: &str) {
 /// writing to it with EAGAIN it had not asked for.
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
 fn refused_open_does_not_mutate_the_callers_descriptor() {
     let (r, w) = make_pipe();
 
@@ -265,7 +261,7 @@ fn refused_open_does_not_mutate_the_callers_descriptor() {
 /// glibc or darwin, which is why R8 previously had no gate outside a musl host.
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
+#[cfg_attr(miri, ignore = "needs pthread_getattr_np")]
 fn worker_stack_is_explicitly_sized_not_inherited() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -420,7 +416,6 @@ fn kill_workers(handle: &Handle, read_fd: i32, n: usize) {
 /// replacements spawned before the failure).
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
 fn failed_respawn_is_retried_by_the_next_submit() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let header = CallHeader {
@@ -495,7 +490,7 @@ fn failed_respawn_is_retried_by_the_next_submit() {
 #[cfg(not(loom))]
 #[test]
 #[cfg(target_os = "linux")]
-#[cfg_attr(miri, ignore)]
+#[cfg_attr(miri, ignore = "re-executes itself; Miri cannot spawn")]
 fn respawn_and_failed_open_release_threads_and_mappings() {
     const CHILD: &str = "GUSSET_RESPAWN_HYGIENE_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -648,7 +643,6 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
 /// 2026-10-23, because every run since 10-20 was cancelled earlier.
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
 fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
     let (r, w) = make_pipe();
     let res = Handle::open(1, r);
@@ -701,7 +695,6 @@ pub(super) const DELIVER_PRE_COMPLETE_PANIC_TRACE: [u8; 16] = *b"gusset:precm-pn
 /// never strands.
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_panic_in_complete_publishes_fallback_panic_completion() {
     let (r, w) = make_pipe();
     let handle = Handle::open(1, w).must("open");
@@ -738,7 +731,6 @@ fn a_panic_in_complete_publishes_fallback_panic_completion() {
 /// completion so the Go waiter permit never strands.
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_pre_complete_outer_guard_panic_publishes_fallback_panic_completion() {
     let (r, w) = make_pipe();
     let handle = Handle::open(1, w).must("open");
@@ -776,7 +768,6 @@ fn a_pre_complete_outer_guard_panic_publishes_fallback_panic_completion() {
 /// healthy and the cancel flag stayed registered, so a drain never finished.
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
 fn an_outer_guard_panic_poisons_the_handle_and_releases_the_unit() {
     let (r, w) = make_pipe();
     let handle = Handle::open(1, w).must("open");
@@ -870,7 +861,6 @@ pub(super) fn pause_before_cancel_flags_lock() {
 /// waiter parked forever on a permit that never came back.
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_panic_after_the_engine_still_completes_the_ticket() {
     let (r, w) = make_pipe();
     let handle = Handle::open(1, w).must("open");
@@ -909,7 +899,6 @@ fn a_panic_after_the_engine_still_completes_the_ticket() {
 /// process on a stack-pressure signal.
 #[cfg(not(loom))]
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_worker_without_sigaltstack_is_refused() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();

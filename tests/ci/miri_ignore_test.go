@@ -11,15 +11,16 @@ import (
 	"unicode/utf8"
 )
 
-// The nightly Miri job runs `cargo miri test -p gusset --lib`, and Miri cannot
-// run pipe(2), the worker threads or the pipe fcntls a real Handle needs. Every
-// lib test that opens a pipe or a Handle therefore carries
-// #[cfg_attr(miri, ignore)] (nightly.yml says so beside the command). A test
-// added without it fails only in Miri, and only once every earlier Miri step
-// passes: open_refuses_a_descriptor_that_is_not_a_pipe_write_end and three
-// respawn tests waited behind a cancelled job for days and then failed with
+// The Miri job runs `cargo miri test -p gusset --lib`. Miri runs pipe(2),
+// O_NONBLOCK, fstat and threads, and pool/sys.rs stubs the four calls a Handle
+// makes that it does not (miriStubs), so a test that opens a pipe or a Handle
+// runs there. What Miri still refuses is listed in needsOS, and a lib test that
+// reaches it carries #[cfg_attr(miri, ignore = "why")]. A test added without the
+// ignore fails only in Miri, and only once every earlier Miri step passes: three
+// respawn tests once waited behind a cancelled job for days and then failed with
 // "unsupported operation: fcntl" (run 40065501109). This makes that a per-push
-// failure instead.
+// failure instead. An ignore on a test that reaches none of it fails too, unless
+// miriIgnoreReasons gives the reason: each one is unsafe code Miri never checks.
 //
 // The scan covers every .rs file under crates/gusset/src, the whole --lib
 // target. A test usually reaches the OS through a helper, not by naming libc
@@ -36,18 +37,37 @@ import (
 // brace or a call named inside one moves nothing; a multi-line attribute is
 // read whole; `ignore` is matched as a word, so `ignored` is not it.
 //
-// socketpair(2) and UnixStream::pair count as the OS. Evidence, not a Miri run
-// (no Miri is installed where this was written): every test in this tree that
-// calls socketpair is already ignored under Miri, and each reaches fcntl or
-// setsockopt next (tiny_socketpair sets SO_SNDBUF and calls set_nonblocking;
-// the other opens a Handle on the socket, which is the fcntl that failed in the
-// run named above). The guard's reason is the host calls Miri does not model,
-// and these tests make them; if a socketpair test that makes none is ever
-// wanted under Miri, narrow this one line.
+// Seen to fail in nightly-2026-12-18 with "unsupported
+// operation": AF_UNIX socket(2), setsockopt(2) on a socketpair, F_SETFL with
+// O_APPEND, sigaltstack(2), and process spawn (posix_spawnattr_init). The
+// pthread and pipe-size calls are the ones the sys.rs stubs replace.
 
-// needsOS names the calls that reach pipe(2), a socket, sigaltstack(2), a real
-// Handle, or a non-negative fcntl/set_nonblocking directly.
-var needsOS = regexp.MustCompile(`\bmake_pipe\(|\bHandle::open\(|\bHandle::open_classified\(|\bgusset_handle_open\(|\blibc::pipe2?\(|\blibc::socketpair\(|\bUnixStream::pair\(|\blibc::sigaltstack\(|\bset_nonblocking\((?:[0-9]|i32::MAX)`)
+// needsOS names the calls Miri does not model.
+var needsOS = regexp.MustCompile(`\blibc::socket\(|\blibc::setsockopt\(|\blibc::sigaltstack\(|\blibc::pthread_sigmask\(|\blibc::pthread_getattr_np\(|\blibc::F_[GS]ETPIPE_SZ\b|\bCommand::new\(|\bset_status\([^;]*\bO_APPEND\b`)
+
+// miriStubs are the pool/sys.rs functions that make a needsOS call but not under
+// Miri. One that loses its cfg(miri) counts as an OS function again.
+var miriStubs = []string{
+	"block_sigpipe_on_this_thread",
+	"current_thread_stack_size",
+	"ensure_pipe_capacity",
+	"install_sigaltstack",
+}
+
+var miriCfg = regexp.MustCompile(`cfg!\(miri\)|\bnot\(miri\)`)
+
+func miriStubbed(f rsFn) bool {
+	return slices.Contains(miriStubs, f.name) && miriCfg.MatchString(f.body)
+}
+
+// miriIgnoreReasons lists the ignored tests that reach no needsOS call, each
+// with why it cannot run under Miri. An entry that names no ignored test fails.
+var miriIgnoreReasons = map[string]string{
+	"worker_stack_is_explicitly_sized_not_inherited":                        "reads the worker's real stack size, which the current_thread_stack_size stub cannot give",
+	"a_submit_replaces_a_worker_that_is_still_dying":                        "sleeps 1.7 s for a worker held 1.5 s in its drop; under Miri the worker is still there",
+	"set_nonblocking_reports_both_failures_when_restore_fails":              "macOS only, so the Linux job neither builds nor checks it",
+	"set_nonblocking_still_errs_when_injected_failures_leave_errno_at_zero": "macOS only, so the Linux job neither builds nor checks it",
+}
 
 // rsFnDecl matches a function declaration, with any visibility and qualifier a
 // test module is likely to use.
@@ -318,7 +338,7 @@ func osFunctions(fns []rsFn, types map[string]bool) map[string]bool {
 	for changed := true; changed; {
 		changed = false
 		for _, f := range fns {
-			if f.test || f.name == "drop" || found[f.name] {
+			if f.test || f.name == "drop" || found[f.name] || miriStubbed(f) {
 				continue
 			}
 			if needsOS.MatchString(f.body) || callsAny(f.body, found, types) {
@@ -344,11 +364,11 @@ func unignoredOSTests(fns []rsFn, osFns, types map[string]bool) []string {
 
 // unnecessarilyIgnoredTests returns the names of the #[test] functions that
 // carry #[cfg_attr(miri, ignore)] despite reaching no needsOS call directly or
-// transitively through osFns.
-func unnecessarilyIgnoredTests(fns []rsFn, osFns, types map[string]bool) []string {
+// transitively through osFns, and that reasons does not name.
+func unnecessarilyIgnoredTests(fns []rsFn, osFns, types map[string]bool, reasons map[string]string) []string {
 	var bad []string
 	for _, f := range fns {
-		if f.test && f.miriIgnored && !needsOS.MatchString(f.body) && !callsAny(f.body, osFns, types) {
+		if f.test && f.miriIgnored && reasons[f.name] == "" && !needsOS.MatchString(f.body) && !callsAny(f.body, osFns, types) {
 			bad = append(bad, f.name)
 		}
 	}
@@ -429,8 +449,18 @@ func TestLibTestsThatNeedTheOSAreIgnoredUnderMiri(t *testing.T) {
 		t.Fatalf("%d #[test] attributes in %d files but %d test functions parsed; the parser no longer reads the crate's tests", attrs, len(sources), tests)
 	}
 	osFns := osFunctions(all, types)
-	if !osFns["make_pipe"] && !osFns["pipe"] {
-		t.Fatalf("no pipe helper recognised as an OS function (%d found); the call-through rule scans nothing", len(osFns))
+	if !osFns["tiny_socketpair"] || !osFns["current_altstack"] {
+		t.Fatalf("tiny_socketpair and current_altstack are not both recognised as OS functions (%d found); the call-through rule scans nothing", len(osFns))
+	}
+	for _, name := range miriStubs {
+		if !slices.ContainsFunc(all, func(f rsFn) bool { return f.name == name && miriStubbed(f) }) {
+			t.Errorf("miriStubs names %s, but no function of that name has a cfg(miri) stub", name)
+		}
+	}
+	for name := range miriIgnoreReasons {
+		if !slices.ContainsFunc(all, func(f rsFn) bool { return f.name == name && f.test && f.miriIgnored }) {
+			t.Errorf("miriIgnoreReasons names %s, which is no test ignored under Miri; drop the entry", name)
+		}
 	}
 	var paths []string
 	for p := range perFile {
@@ -439,10 +469,10 @@ func TestLibTestsThatNeedTheOSAreIgnoredUnderMiri(t *testing.T) {
 	slices.Sort(paths)
 	for _, path := range paths {
 		for _, name := range unignoredOSTests(perFile[path], osFns, types) {
-			t.Errorf("%s: test %s opens a pipe or a Handle (directly or through a helper) but has no #[cfg_attr(miri, ignore)]; the Miri job fails on it", path, name)
+			t.Errorf("%s: test %s makes a call Miri does not model (directly or through a helper) but has no #[cfg_attr(miri, ignore)]; the Miri job fails on it", path, name)
 		}
-		for _, name := range unnecessarilyIgnoredTests(perFile[path], osFns, types) {
-			t.Errorf("%s: test %s carries #[cfg_attr(miri, ignore)] but reaches no OS call; remove the ignore attribute or reduce iteration counts under cfg!(miri)", path, name)
+		for _, name := range unnecessarilyIgnoredTests(perFile[path], osFns, types, miriIgnoreReasons) {
+			t.Errorf("%s: test %s carries #[cfg_attr(miri, ignore)] but reaches no call Miri refuses; remove the ignore, reduce iteration counts under cfg!(miri), or give the reason in miriIgnoreReasons", path, name)
 		}
 	}
 }
@@ -464,7 +494,7 @@ func flaggedUnnecessary(src string) (bad string, attrs, parsed int) {
 	types := map[string]bool{}
 	crateNames(code, types)
 	attrs, parsed = checkTestsParsed(code, fns)
-	return strings.Join(unnecessarilyIgnoredTests(fns, osFunctions(fns, types), types), ","), attrs, parsed
+	return strings.Join(unnecessarilyIgnoredTests(fns, osFunctions(fns, types), types, map[string]string{"ignored_for_a_listed_reason": "too slow"}), ","), attrs, parsed
 }
 
 func TestMiriIgnoreRuleOnFixtures(t *testing.T) {
@@ -472,30 +502,30 @@ func TestMiriIgnoreRuleOnFixtures(t *testing.T) {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn ignored_pipe_test() {
-    let (r, w) = make_pipe();
+    let s = libc::socket(1, 1, 0);
 }
 
 #[test]
 fn pure_test() {
     assert_eq!(1, 1);
-    // make_pipe() in a comment is not a call
-    let s = "make_pipe() in a string is not a call";
+    // libc::socket(1, 1, 0) in a comment is not a call
+    let s = "libc::socket(1, 1, 0) in a string is not a call";
 }
 
 #[test]
 fn planted_pipe_test() {
-    let handle = Handle::open(1, w).must("open");
+    let out = Command::new(exe).output();
 }
 
 #[test]
 #[should_panic]
 fn planted_after_another_attribute() {
-    let (r, w) = make_pipe();
+    let s = libc::socket(1, 1, 0);
 }
 
 fn pipe() -> (i32, i32) {
     let mut fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    assert_eq!(unsafe { libc::setsockopt(fds[0], 1, 1, p, 4) }, 0);
     (fds[0], fds[1])
 }
 
@@ -532,11 +562,11 @@ fn pure_with_a_pure_helper_and_std_paths() {
 }
 
 #[test]
-fn planted_through_the_c_export() {
-    let rc = unsafe { gusset_handle_open(1, fd, &mut h, &mut st) };
+fn planted_append() {
+    set_status(w, base | libc::O_APPEND);
 }
 `
-	if got, a, p := flagged(fixture); got != "planted_pipe_test,planted_after_another_attribute,planted_through_a_helper,planted_through_a_helper_of_a_helper,planted_through_the_c_export" || a != p {
+	if got, a, p := flagged(fixture); got != "planted_pipe_test,planted_after_another_attribute,planted_through_a_helper,planted_through_a_helper_of_a_helper,planted_append" || a != p {
 		t.Fatalf("flagged %q (attrs %d, parsed %d); want exactly the five planted tests", got, a, p)
 	}
 
@@ -548,7 +578,7 @@ fn planted_through_the_c_export() {
 		{"a method on a rig", `
 struct Rig { fd: i32 }
 impl Rig {
-    fn start() -> Rig { let (r, w) = make_pipe(); Rig { fd: w } }
+    fn start() -> Rig { let s = libc::socket(1, 1, 0); Rig { fd: w } }
     fn fd(&self) -> i32 { self.fd }
 }
 #[test]
@@ -558,7 +588,7 @@ fn via_rig_method() { let n = rig.start(); }
 `, "via_rig,via_rig_method"},
 		{"a module path", `
 mod m {
-    pub fn make_rig() { make_pipe(); }
+    pub fn make_rig() { libc::socket(1, 1, 0); }
 }
 #[test]
 fn via_super() { super::m::make_rig(); }
@@ -568,7 +598,7 @@ fn via_self_path() { self::m::make_rig(); }
 fn via_mod_path() { m::make_rig(); }
 `, "via_super,via_self_path,via_mod_path"},
 		{"a turbofish and a function value", `
-fn helper<T>() { make_pipe(); }
+fn helper<T>() { libc::socket(1, 1, 0); }
 fn spawn_with(f: fn()) { f(); }
 #[test]
 fn via_turbofish() { helper::<u8>(); }
@@ -576,7 +606,7 @@ fn via_turbofish() { helper::<u8>(); }
 fn via_value() { spawn_with(helper::<u8>); }
 #[test]
 fn via_map() { let v: Vec<()> = (0..2).map(helper_plain).collect(); }
-fn helper_plain(_: i32) { make_pipe(); }
+fn helper_plain(_: i32) { libc::socket(1, 1, 0); }
 #[test]
 fn via_array() { let fs = [helper_plain, helper_plain]; }
 #[test]
@@ -585,7 +615,7 @@ fn a_binding_named_like_it_is_not_a_value() { let x = helper_plain; }
 		{"a brace in a string", `
 fn helper() {
     let s = "}";
-    make_pipe();
+    libc::socket(1, 1, 0);
 }
 #[test]
 fn closing_brace_in_a_string() { helper(); }
@@ -595,9 +625,9 @@ fn other() {
 #[test]
 fn pure_after_an_open_brace_string() { let x = 1; }
 #[test]
-fn braces_in_chars() { let a = '{'; let b = '}'; make_pipe(); }
+fn braces_in_chars() { let a = '{'; let b = '}'; libc::socket(1, 1, 0); }
 #[test]
-fn braces_in_a_raw_string() { let a = r#"{ } " "#; make_pipe(); }
+fn braces_in_a_raw_string() { let a = r#"{ } " "#; libc::socket(1, 1, 0); }
 #[test]
 fn braces_in_a_comment() { /* { { */ let a = 1; // }
 }
@@ -605,7 +635,7 @@ fn braces_in_a_comment() { /* { { */ let a = 1; // }
 		{"a lifetime is not a char", `
 fn first<'a>(x: &'a str) -> &'a str { x }
 #[test]
-fn with_lifetimes() { let s = first("a"); make_pipe(); }
+fn with_lifetimes() { let s = first("a"); libc::socket(1, 1, 0); }
 `, "with_lifetimes"},
 		{"a multi-line ignore", `
 #[test]
@@ -613,24 +643,24 @@ fn with_lifetimes() { let s = first("a"); make_pipe(); }
     miri,
     ignore
 )]
-fn ignored_across_lines() { make_pipe(); }
+fn ignored_across_lines() { libc::socket(1, 1, 0); }
 #[test]
 #[cfg_attr(miri, ignore = "needs fcntl")]
-fn ignored_with_a_reason() { make_pipe(); }
+fn ignored_with_a_reason() { libc::socket(1, 1, 0); }
 #[test]
 #[ignore]
-fn ignored_always() { make_pipe(); }
+fn ignored_always() { libc::socket(1, 1, 0); }
 `, ""},
 		{"ignored is not ignore", `
 #[test]
 #[cfg_attr(miri, ignored)]
-fn not_ignored() { make_pipe(); }
+fn not_ignored() { libc::socket(1, 1, 0); }
 #[test]
 #[cfg_attr(miri, ignore_this)]
-fn not_ignored_either() { make_pipe(); }
+fn not_ignored_either() { libc::socket(1, 1, 0); }
 #[test]
 #[cfg_attr(not(miri), ignore)]
-fn ignored_off_miri_only() { make_pipe(); }
+fn ignored_off_miri_only() { libc::socket(1, 1, 0); }
 `, "not_ignored,not_ignored_either,ignored_off_miri_only"},
 		{"a multi-line cfg before the test", `
 #[test]
@@ -638,16 +668,16 @@ fn ignored_off_miri_only() { make_pipe(); }
     target_os = "macos",
     target_os = "linux"
 ))]
-fn cfg_across_lines() { make_pipe(); }
+fn cfg_across_lines() { libc::socket(1, 1, 0); }
 #[test]
 #[cfg(any(
     target_os = "macos"
 ))]
 #[cfg_attr(miri, ignore)]
-fn cfg_across_lines_ignored() { make_pipe(); }
+fn cfg_across_lines_ignored() { libc::socket(1, 1, 0); }
 `, "cfg_across_lines"},
 		{"std paths are not crate functions", `
-fn open() { make_pipe(); }
+fn open() { libc::socket(1, 1, 0); }
 #[test]
 fn std_open() { let f = std::fs::File::open("x"); let g = File::open("y"); }
 #[test]
@@ -655,15 +685,53 @@ fn crate_open() { open(); }
 #[test]
 fn crate_open_by_path() { super::open(); }
 `, "crate_open,crate_open_by_path"},
-		{"socketpair", `
+		{"what Miri runs is not flagged", `
 #[test]
-fn via_socketpair() { let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, p) }; }
+fn a_pipe() { let rc = unsafe { libc::pipe(p) }; set_nonblocking(3); }
 #[test]
-fn via_unix_stream() { let (a, b) = UnixStream::pair().unwrap(); }
-fn tiny() -> (i32, i32) { unsafe { libc::socketpair(1, 1, 0, p) }; (0, 0) }
+fn a_handle() { let h = Handle::open(1, w); }
 #[test]
-fn via_socketpair_helper() { let (w, r) = tiny(); }
-`, "via_socketpair,via_unix_stream,via_socketpair_helper"},
+fn a_socketpair() { let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, p) }; }
+#[test]
+fn nonblock_only() { set_status(w, base | libc::O_NONBLOCK); let f = libc::O_APPEND; }
+`, ""},
+		{"each call Miri refuses", `
+#[test]
+fn via_setsockopt() { unsafe { libc::setsockopt(s, 1, 1, p, 4) }; }
+#[test]
+fn via_sigaltstack() { unsafe { libc::sigaltstack(p, q) }; }
+#[test]
+fn via_sigmask() { unsafe { libc::pthread_sigmask(1, p, q) }; }
+#[test]
+fn via_getattr() { unsafe { libc::pthread_getattr_np(t, p) }; }
+#[test]
+fn via_pipe_size() { unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) }; }
+#[test]
+fn via_spawn() { let o = std::process::Command::new(exe).output(); }
+`, "via_setsockopt,via_sigaltstack,via_sigmask,via_getattr,via_pipe_size,via_spawn"},
+		{"a stubbed sys function", `
+pub fn install_sigaltstack() -> i32 {
+    if cfg!(miri) {
+        return 0;
+    }
+    unsafe { libc::sigaltstack(p, q) }
+}
+#[test]
+fn through_the_stub() { install_sigaltstack(); }
+`, ""},
+		{"a sys function that lost its stub", `
+pub fn install_sigaltstack() -> i32 {
+    unsafe { libc::sigaltstack(p, q) }
+}
+fn worker() { install_sigaltstack(); }
+#[test]
+fn through_the_lost_stub() { worker(); }
+`, "through_the_lost_stub"},
+		{"cfg(miri) outside the stub list", `
+fn helper() { let n = if cfg!(miri) { 1 } else { 2 }; unsafe { libc::sigaltstack(p, q) }; }
+#[test]
+fn through_a_helper_that_only_scales() { helper(); }
+`, "through_a_helper_that_only_scales"},
 	}
 	for _, r := range rows {
 		got, a, p := flagged(r.src)
@@ -673,7 +741,7 @@ fn via_socketpair_helper() { let (w, r) = tiny(); }
 	}
 
 	// A one-line `#[test] fn` is not read; the count must say so.
-	if _, a, p := flagged("#[test] fn one_liner() { make_pipe(); }\n"); a == p {
+	if _, a, p := flagged("#[test] fn one_liner() { libc::socket(1, 1, 0); }\n"); a == p {
 		t.Errorf("a one-line #[test] fn was parsed (attrs %d, parsed %d); the parse check cannot see a test the parser lost", a, p)
 	}
 
@@ -709,15 +777,23 @@ fn unignored_pure_test() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn os_ignored_test() {
-    let (r, w) = make_pipe();
+    let s = libc::socket(1, 1, 0);
 }
-fn pipe_helper() { make_pipe(); }
+fn pipe_helper() { libc::socket(1, 1, 0); }
 #[test]
 #[cfg_attr(miri, ignore)]
 fn os_ignored_through_helper() {
     pipe_helper();
 }
 `, "planted_pure_ignored,planted_pure_ignored_with_reason,planted_pure_multiline_ignored"},
+		{"a pipe or a Handle does not excuse ignore, a listed reason does", `
+#[test]
+#[cfg_attr(miri, ignore)]
+fn planted_handle_ignored() { let h = Handle::open(1, w); }
+#[test]
+#[cfg_attr(miri, ignore = "too slow")]
+fn ignored_for_a_listed_reason() { let h = Handle::open(1, w); }
+`, "planted_handle_ignored"},
 		{"pure helper does not excuse ignore", `
 fn pure_helper() -> usize { 42 }
 #[test]
@@ -730,8 +806,8 @@ fn planted_pure_via_helper() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn planted_commented_os() {
-    // make_pipe()
-    let _ = "Handle::open(1, 2)";
+    // libc::socket(1, 1, 0)
+    let _ = "Command::new(1)";
 }
 `, "planted_commented_os"},
 	}

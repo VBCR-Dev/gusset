@@ -38,7 +38,8 @@ jobs:
     with:
       rust_nightly: nightly-2026-12-18
       timeout_minutes: 240
-      min_passed: 40
+      # 138 of the 150 lib tests run under Miri (12 ignored, 2026-12-28).
+      min_passed: 130
       seed_range: '0..32'
 
   sanitizer:

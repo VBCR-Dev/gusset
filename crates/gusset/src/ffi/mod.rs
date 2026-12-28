@@ -1613,7 +1613,6 @@ mod export_panic_poisons_tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn a_panic_caught_in_any_handle_export_poisons_the_handle() {
         let calls: [(&str, Call); 7] = [
             ("gusset_submit", submit),
@@ -1698,7 +1697,6 @@ mod export_panic_poisons_tests {
     /// of every other validation, so a header that would otherwise be refused
     /// as malformed still reads as poisoned.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn submit_after_a_panic_is_refused_with_handle_is_poisoned() {
         // Poisoned by an FFI_PANIC.
         let (handle, r) = open();
@@ -1813,7 +1811,6 @@ mod argument_refusal_tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn open_refuses_its_arguments_as_bad_arg() {
         let (r, w) = pipe();
 
@@ -1864,7 +1861,6 @@ mod argument_refusal_tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn submit_refuses_unknown_flag_bits_as_bad_arg() {
         let (r, w) = pipe();
         let handle = match Handle::open(1, w) {
@@ -1897,7 +1893,6 @@ mod argument_refusal_tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn buf_alloc_refuses_a_bad_length_as_bad_arg() {
         let (r, w) = pipe();
         let handle = match Handle::open(1, w) {
@@ -1937,7 +1932,6 @@ mod argument_refusal_tests {
     /// The change is the enumerated refusals and nothing more: a refusal that
     /// is not the caller's argument stays `FFI_ERR`.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn refusals_outside_the_argument_list_stay_ffi_err() {
         let (r, w) = pipe();
         let handle = match Handle::open(1, w) {
@@ -2283,7 +2277,6 @@ mod take_copy_out_tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn copy_out_flag_copies_directly_falls_back_when_small_and_ignores_unflagged() {
         let (r, w) = make_pipe();
         let mut raw: *mut Handle = ptr::null_mut();

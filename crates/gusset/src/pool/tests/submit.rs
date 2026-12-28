@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// already closed, that insert is a leak the worker will never clear unless
 /// the refused send takes it back out.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn submit_does_not_leave_a_cancel_flag_when_the_sender_is_gone() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -78,7 +77,6 @@ fn ids_stop_at_the_ceiling_instead_of_wrapping() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore)]
 fn tickets_are_unique_across_handles() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let header = CallHeader {
@@ -120,7 +118,6 @@ fn tickets_are_unique_across_handles() {
 /// the cancel-flag leak. `try_send` fails in microseconds and leaves
 /// `in_flight` unchanged.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn submit_on_a_full_queue_fails_without_blocking_or_leaking() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -186,7 +183,6 @@ fn submit_on_a_full_queue_fails_without_blocking_or_leaking() {
 /// `gusset_take` — on the cgo thread, with an M pinned for the memcpy.
 /// Promoting on the worker keeps take() a pointer return (R16 egress).
 #[test]
-#[cfg_attr(miri, ignore)]
 fn large_ok_result_is_promoted_off_the_cgo_thread() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -260,7 +256,6 @@ fn large_ok_result_is_promoted_off_the_cgo_thread() {
 /// returning the id is otherwise accepted, and the waiter's free releases
 /// memory Go still views.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn gusset_buf_alloc_marks_the_buffer_caller_held() {
     use crate::ffi::gusset_buf_alloc;
     use crate::ffi::status::{FFI_OK, FfiStatus};
@@ -345,7 +340,6 @@ fn gusset_buf_alloc_marks_the_buffer_caller_held() {
 /// caller received B's bytes with no error, and A's buffer was never returned.
 /// A foreign id must be unknown on every handle but its own.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_foreign_handles_buffer_id_is_refused_as_an_output() {
     const OPCODE_RETURN_FOREIGN: u32 = 9202;
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
@@ -424,7 +418,6 @@ fn a_foreign_handles_buffer_id_is_refused_as_an_output() {
 /// submit path. The Go side parks an M for the whole cgo call; a 1 MiB copy
 /// here is exactly the long cgo call the submit-and-return contract forbids.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn submit_rejects_inline_input_over_4kib() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -467,7 +460,6 @@ fn submit_rejects_inline_input_over_4kib() {
 /// flag is left for `in_flight` (which `gusset_shutdown` waits on) and no
 /// later submit is accepted.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
     let (r, w) = make_pipe();
     let handle = match Handle::open(2, w) {
@@ -552,7 +544,7 @@ fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
 /// Runs in an isolated child process so the process-global `SHUTTING_DOWN`
 /// latch cannot disturb parallel unit tests in the same binary.
 #[test]
-#[cfg_attr(miri, ignore)]
+#[cfg_attr(miri, ignore = "re-executes itself; Miri cannot spawn")]
 fn shutdown_raced_submit_is_refused_and_enqueues_no_work() {
     const CHILD: &str = "GUSSET_SHUTDOWN_RACE_CHILD";
     if std::env::var_os(CHILD).is_none() {
