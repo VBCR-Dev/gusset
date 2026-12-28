@@ -300,6 +300,23 @@ jobs:
           cargo test --locked -p gusset -Zbuild-std --features tracing \
             --target ${{ matrix.target }} --test rust_tracing
 
+      # Without a planted race TSan must catch, a green run above only shows that
+      # nothing tripped it. This fails if the sanitizer is not instrumenting.
+      - name: TSan negative control (a planted data race must be reported)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=thread ${{ matrix.link_args }}
+          GUSSET_TSAN_EXPECT_RACE: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gusset -Zbuild-std \
+            --target ${{ matrix.target }} \
+            --test tsan_negative_control -- --nocapture | tee tsan_neg.txt
+          if ! grep -qE '^test tsan_detects_planted_data_race \.\.\. ok$' tsan_neg.txt; then
+            echo "::error::tsan_detects_planted_data_race did not run and pass under TSan"
+            exit 1
+          fi
+
   # The chaos hammer runs 2 s in every `go test`; that is a smoke test. Its
   # value is duration: the use-after-free and double-Wait park it found
   # (183b007) showed up a few times per minute, never in 2 s.
