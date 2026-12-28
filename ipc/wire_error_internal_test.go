@@ -1,13 +1,17 @@
 package ipc
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 
 	"github.com/bharathvbcr/gusset"
 	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/gusset/internal/wirecheck"
 )
 
 // A runtime error matches its sentinel through the kind Rust stamped on it, so
@@ -48,5 +52,49 @@ func TestWireError_CarriesDomainCode(t *testing.T) {
 		if !ok || got.DomainCode != code {
 			t.Errorf("DomainCode %d became %+v", code, got)
 		}
+	}
+}
+
+// hop sends err through a response frame, as Serve does.
+func hop(t *testing.T, err error) error {
+	t.Helper()
+	var buf bytes.Buffer
+	if werr := writeFrame(&buf, &response{ID: 1, Err: encodeError(err)}, maxResponseFrame); werr != nil {
+		t.Fatal(werr)
+	}
+	var got response
+	if rerr := readFrame(bufio.NewReader(&buf), maxResponseFrame, &got); rerr != nil {
+		t.Fatal(rerr)
+	}
+	return got.Err.decode()
+}
+
+// A caller of Proc has to match the same sentinels a caller of Handle does. The
+// codec carried only ErrClosed, ErrShutdown and the context errors, and dropped
+// even those when the error also wrapped a *gusset.Error.
+func TestWireError_CarriesEverySentinel(t *testing.T) {
+	wirecheck.Sentinels(t, "../testdata/public_api.txt", hop)
+	wirecheck.HostOnly(t, "ErrBudgetExhausted", "ErrMemoryLimit")
+}
+
+// The other half of a multi-cause error is the *gusset.Error itself.
+func TestWireError_KeepsEngineErrorBesideSentinel(t *testing.T) {
+	in := &gusset.Error{Code: gusset.ErrGeneric.Code, DomainCode: 9, Msg: "engine", File: "e.rs", Line: 4}
+	got, ok := errors.AsType[*gusset.Error](hop(t, fmt.Errorf("%w: %w", gusset.ErrShutdown, in)))
+	if !ok || got.Code != in.Code || got.DomainCode != in.DomainCode || got.Msg != in.Msg || got.File != in.File || got.Line != in.Line {
+		t.Fatalf("*gusset.Error became %+v, want %+v", got, in)
+	}
+}
+
+// A worker built before Sentinels existed sends only the kind, and a newer one
+// may send a tag this host does not know.
+func TestWireError_DecodesOtherRevisions(t *testing.T) {
+	old := (&wireError{Msg: "old worker closed", Kind: kindClosed}).decode()
+	if !errors.Is(old, gusset.ErrClosed) || old.Error() != "old worker closed" {
+		t.Errorf("kind without tags decoded as %v", old)
+	}
+	newer := (&wireError{Msg: "closed", Kind: kindClosed, Sentinels: []string{"from_the_future"}}).decode()
+	if !errors.Is(newer, gusset.ErrClosed) || newer.Error() != "closed" {
+		t.Errorf("unknown tag decoded as %v", newer)
 	}
 }

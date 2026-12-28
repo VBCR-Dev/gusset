@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 
 	"github.com/bharathvbcr/gusset"
 	"github.com/bharathvbcr/gusset/internal/ffi"
@@ -124,9 +125,10 @@ func satAddU64(a, b uint64) uint64 {
 }
 
 // wireError carries a worker-side error across the process boundary while
-// preserving errors.Is targets (*gusset.Error, context errors, ErrClosed,
-// ErrShutdown). FFIKind is the runtime kind Rust stamped on a *gusset.Error;
-// without it a cancelled job would stop matching context.Canceled here.
+// preserving its errors.Is targets. FFIKind is the runtime kind Rust stamped on
+// a *gusset.Error; without it a cancelled job would stop matching
+// context.Canceled here. Sentinels names every wireSentinels entry the error
+// matched on the worker, so one that wraps several causes keeps them all.
 type wireError struct {
 	Code       int    `json:"code,omitempty"`
 	FFIKind    uint32 `json:"ffi_kind,omitempty"`
@@ -135,6 +137,8 @@ type wireError struct {
 	File       string `json:"file,omitempty"`
 	Line       int    `json:"line,omitempty"`
 	Kind       string `json:"kind,omitempty"`
+	// Sentinels is additive: an older peer ignores it and still reads Kind.
+	Sentinels []string `json:"sentinels,omitempty"`
 }
 
 const (
@@ -146,12 +150,43 @@ const (
 	kindOther    = "other"
 )
 
+// wireSentinels is every exported gusset and context sentinel, by the tag it
+// crosses the wire under. The *gusset.Error values (ErrPanic, ErrPoisoned and
+// so on) are not here: they match by Code.
+var wireSentinels = []struct {
+	tag string
+	err error
+}{
+	{kindClosed, gusset.ErrClosed},
+	{kindShutdown, gusset.ErrShutdown},
+	{"shutdown_incomplete", gusset.ErrShutdownIncomplete},
+	{"nil_handle", gusset.ErrNilHandle},
+	{"nil_context", gusset.ErrNilContext},
+	{"nil_buffer", gusset.ErrNilBuffer},
+	{"input_too_large", gusset.ErrInputTooLarge},
+	{"unknown_ticket", gusset.ErrUnknownTicket},
+	{"ticket_busy", gusset.ErrTicketBusy},
+	{"too_many_uncollected", gusset.ErrTooManyUncollected},
+	{"buffer_budget", gusset.ErrBufferBudget},
+	{"buffer_sealed", gusset.ErrBufferSealed},
+	{"buffer_in_flight", gusset.ErrBufferInFlight},
+	{"opcode_not_allowed", gusset.ErrOpcodeNotAllowed},
+	{kindDeadline, context.DeadlineExceeded},
+	{kindCanceled, context.Canceled},
+}
+
 func encodeError(err error) *wireError {
 	if err == nil {
 		return nil
 	}
+	var tags []string
+	for _, s := range wireSentinels {
+		if errors.Is(err, s.err) {
+			tags = append(tags, s.tag)
+		}
+	}
 	if fe, ok := errors.AsType[*gusset.Error](err); ok {
-		return &wireError{Code: fe.Code, FFIKind: ffi.ErrorKind(fe), DomainCode: fe.DomainCode, Msg: fe.Msg, File: fe.File, Line: fe.Line, Kind: kindFFI}
+		return &wireError{Code: fe.Code, FFIKind: ffi.ErrorKind(fe), DomainCode: fe.DomainCode, Msg: fe.Msg, File: fe.File, Line: fe.Line, Kind: kindFFI, Sentinels: tags}
 	}
 	kind := kindOther
 	switch {
@@ -164,28 +199,32 @@ func encodeError(err error) *wireError {
 	case errors.Is(err, context.Canceled):
 		kind = kindCanceled
 	}
-	return &wireError{Msg: err.Error(), Kind: kind}
+	return &wireError{Msg: err.Error(), Kind: kind, Sentinels: tags}
 }
 
 func (w *wireError) decode() error {
-	switch w.Kind {
-	case kindFFI:
-		fe := ffi.NewError(w.Code, w.FFIKind, w.Msg, w.File, w.Line)
-		fe.DomainCode = w.DomainCode
-		return fe
-	case kindClosed:
-		return &remoteError{msg: w.Msg, base: gusset.ErrClosed}
-	case kindShutdown:
-		return &remoteError{msg: w.Msg, base: gusset.ErrShutdown}
-	case kindDeadline:
-		return &remoteError{msg: w.Msg, base: context.DeadlineExceeded}
-	case kindCanceled:
-		return &remoteError{msg: w.Msg, base: context.Canceled}
-	default:
-		return &remoteError{msg: w.Msg}
+	// An older worker sends only Kind, which is itself a tag.
+	var causes []error
+	for _, s := range wireSentinels {
+		if s.tag == w.Kind || slices.Contains(w.Sentinels, s.tag) {
+			causes = append(causes, s.err)
+		}
 	}
+	if w.Kind != kindFFI {
+		return &remoteMultiError{msg: w.Msg, errs: causes}
+	}
+	fe := ffi.NewError(w.Code, w.FFIKind, w.Msg, w.File, w.Line)
+	fe.DomainCode = w.DomainCode
+	// FFIKind already matches a cancelled job's sentinel; only an outer cause
+	// needs the wrapper.
+	causes = slices.DeleteFunc(causes, func(s error) bool { return errors.Is(fe, s) })
+	if len(causes) == 0 {
+		return fe
+	}
+	return &remoteMultiError{msg: fe.Error(), errs: append(causes, fe)}
 }
 
+// remoteError is a host-side error with its own text and one cause.
 type remoteError struct {
 	msg  string
 	base error
@@ -193,6 +232,15 @@ type remoteError struct {
 
 func (e *remoteError) Error() string { return e.msg }
 func (e *remoteError) Unwrap() error { return e.base }
+
+// remoteMultiError keeps the worker's text and every cause it matched there.
+type remoteMultiError struct {
+	msg  string
+	errs []error
+}
+
+func (e *remoteMultiError) Error() string   { return e.msg }
+func (e *remoteMultiError) Unwrap() []error { return e.errs }
 
 // writeFrame writes v as a 4-byte big-endian length followed by a JSON body.
 func writeFrame(w io.Writer, v any, limit int) error {

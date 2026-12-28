@@ -37,6 +37,7 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 - **A wake token whose pipe write failed is counted in bits 1..31 of the ring's `waiting` word, so the reader stops polling for it (`ring.rs`, `ticket_reader.go`, `internal/ffi/gusset.h`).**
 - **The completion pipe is sized in whole pages of inline records.** Linux does not split a small write across two pipe pages, so a pool near a page boundary could find its pipe full and delay a completion until the reader caught up.
 - **`tools/loadgen` reports a failed read of `/proc` or `top` instead of using a truncated one as a measurement.**
+- **An `ipc` worker's error now matches every exported gusset sentinel on the host, including `ErrBufferBudget` and `ErrOpcodeNotAllowed`, and an error with several causes keeps them all (`ipc/wire.go`).** Only `ErrClosed`, `ErrShutdown` and the context errors crossed before. The field is additive, so an older worker or host behaves as it did.
 - **Rust buffers are freed when `Take` or `BufAlloc` refuses the pointer or length it was given (`internal/ffi/ffi.go`).**
 
 ### Changed
