@@ -228,24 +228,22 @@ var wireSentinels = []sentinelEntry{
 	{tag: "unknown_ticket", err: gusset.ErrUnknownTicket},
 	{tag: "ticket_busy", err: gusset.ErrTicketBusy},
 	{tag: "too_many_uncollected", err: gusset.ErrTooManyUncollected},
+	{tag: "buffer_budget", err: gusset.ErrBufferBudget},
+	{tag: "buffer_sealed", err: gusset.ErrBufferSealed},
+	{tag: "buffer_in_flight", err: gusset.ErrBufferInFlight},
+	{tag: "opcode_not_allowed", err: gusset.ErrOpcodeNotAllowed},
 	{tag: kindDeadline, err: contextDeadlineExceeded},
 	{tag: kindCanceled, err: contextCanceled},
 }
 
-var sentinelByTag = map[string]error{
-	kindClosed:             gusset.ErrClosed,
-	kindShutdown:           gusset.ErrShutdown,
-	"shutdown_incomplete":  gusset.ErrShutdownIncomplete,
-	"nil_handle":           gusset.ErrNilHandle,
-	"nil_context":          gusset.ErrNilContext,
-	"nil_buffer":           gusset.ErrNilBuffer,
-	"input_too_large":      gusset.ErrInputTooLarge,
-	"unknown_ticket":       gusset.ErrUnknownTicket,
-	"ticket_busy":          gusset.ErrTicketBusy,
-	"too_many_uncollected": gusset.ErrTooManyUncollected,
-	kindDeadline:           contextDeadlineExceeded,
-	kindCanceled:           contextCanceled,
-}
+// sentinelByTag is wireSentinels for the decoder.
+var sentinelByTag = func() map[string]error {
+	m := make(map[string]error, len(wireSentinels))
+	for _, s := range wireSentinels {
+		m[s.tag] = s.err
+	}
+	return m
+}()
 
 func encodeError(err error) *wireError {
 	if err == nil {

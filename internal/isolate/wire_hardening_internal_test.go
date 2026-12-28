@@ -1,6 +1,7 @@
 package isolate
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/wirecheck"
 )
 
 // blockingCaller is a Caller stub for Serve unit tests. Submit blocks until
@@ -349,4 +351,23 @@ func TestProc_SubmitOpcodeParityWithInProcess(t *testing.T) {
 			t.Fatalf("Proc.Call after opcode tests = %v, %v", out, err)
 		}
 	}
+}
+
+// Both codecs answer to the same list, testdata/public_api.txt. The hand-written
+// list above repeated the codec's own gaps.
+func TestWireError_CarriesEverySentinel(t *testing.T) {
+	wirecheck.Sentinels(t, "../../testdata/public_api.txt", func(t *testing.T, err error) error {
+		t.Helper()
+		var buf bytes.Buffer
+		if werr := writeFrame(&buf, &response{ID: 1, Err: encodeError(err)}, maxResponseFrame); werr != nil {
+			t.Fatal(werr)
+		}
+		var got response
+		if rerr := readFrame(bufio.NewReader(&buf), maxResponseFrame, &got); rerr != nil {
+			t.Fatal(rerr)
+		}
+		return got.Err.decode()
+	})
+	// ErrBufferUnsupported is Submit refusing a Buffer before anything is sent.
+	wirecheck.HostOnly(t, "ErrBudgetExhausted", "ErrBufferUnsupported", "ErrControlUnsupported")
 }
