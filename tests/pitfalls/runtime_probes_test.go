@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
@@ -235,6 +236,13 @@ func TestPitfall_AddCleanupProgressUnderLoweredGOMAXPROCS(t *testing.T) {
 		highProcs, bufferCleanups.Load(), handleCleanups.Load())
 }
 
+// procmemChildEnv makes the test binary re-enter itself to take the procmem
+// measurement rather than to start the process that takes it.
+const procmemChildEnv = "GUSSET_TEST_PROCMEM_CHILD"
+
+// procmemMeasured starts the line the child logs once every assertion has held.
+const procmemMeasured = "procmem: non-Go "
+
 // TestPitfall_ProcmemProfileCorrelatesRustMemory probes Go 1.28's
 // /debug/pprof/procmem profile (Go issues #79179 and #83336).
 //
@@ -243,6 +251,10 @@ func TestPitfall_AddCleanupProgressUnderLoweredGOMAXPROCS(t *testing.T) {
 // that the anonymous non-Go memory in pprof.Lookup("procmem") grows with it,
 // alongside Go heap memory. On Go 1.27 (where procmem does not exist), it skips cleanly unless
 // GUSSET_REQUIRE_PROCMEM_PROFILE=1 is set.
+//
+// The measurement runs in a fresh process. The allocator can keep freed pages
+// resident, so after other tests have freed large buffers the Rust Buffer may
+// reuse those pages and leave the process no larger.
 func TestPitfall_ProcmemProfileCorrelatesRustMemory(t *testing.T) {
 	prof := pprof.Lookup("procmem")
 	if prof == nil {
@@ -250,6 +262,20 @@ func TestPitfall_ProcmemProfileCorrelatesRustMemory(t *testing.T) {
 			t.Fatalf("the procmem profile is unavailable on %s; Go 1.28+ /debug/pprof/procmem probe (Go issues #79179/#83336) cannot run and must not be reported as passing", runtime.Version())
 		}
 		t.Skipf("the procmem profile needs Go 1.28+; %s cannot run this probe (set GUSSET_REQUIRE_PROCMEM_PROFILE=1 to make that a failure)", runtime.Version())
+	}
+
+	if os.Getenv(procmemChildEnv) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run", "^TestPitfall_ProcmemProfileCorrelatesRustMemory$", "-test.v")
+		cmd.Env = append(os.Environ(), procmemChildEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("procmem probe process failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), procmemMeasured) {
+			t.Fatalf("procmem probe process passed without measuring anything:\n%s", out)
+		}
+		t.Logf("%s", out)
+		return
 	}
 
 	h, err := gusset.Open(gusset.WithPoolSize(2))
@@ -302,6 +328,6 @@ func TestPitfall_ProcmemProfileCorrelatesRustMemory(t *testing.T) {
 	if after.goMem < int64(len(goHeap)) {
 		t.Fatalf("procmem reports %d bytes of Go memory; want at least the live %d-byte slice", after.goMem, len(goHeap))
 	}
-	t.Logf("procmem: non-Go %d -> %d, Go %d; Rust LiveBytes delta %d",
+	t.Logf(procmemMeasured+"%d -> %d, Go %d; Rust LiveBytes delta %d",
 		before.nonGo, after.nonGo, after.goMem, during.LiveBytes-beforeLive)
 }
