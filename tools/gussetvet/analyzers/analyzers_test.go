@@ -158,6 +158,42 @@ void c_free_entry(void *p) {
 	}
 }
 
+// TestR5Analyzer_GroupedImportDoc verifies that directives above an import
+// group of several specs, which cmd/cgo does not read, do not count.
+func TestR5Analyzer_GroupedImportDoc(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "go.mod", "module example.com/grouped\n\ngo 1.27\n")
+	writeFile(t, dir, "shim.go", `package grouped
+
+// void gusset_submit(void);
+import "C"
+
+func Run() { C.gusset_submit() }
+`)
+	writeFile(t, dir, "group.go", `package grouped
+
+/*
+#cgo noescape gusset_submit
+#cgo nocallback gusset_submit
+*/
+import (
+	"C"
+	"unsafe"
+)
+
+func Drop(p unsafe.Pointer, _ C.int) {}
+`)
+	joined := strings.Join(runCheckerOnDir(t, dir, analyzers.R5Analyzer), "\n")
+	for _, want := range []string{
+		"R5: missing '#cgo noescape gusset_submit'",
+		"R5: missing '#cgo nocallback gusset_submit'",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in:\n%s", want, joined)
+		}
+	}
+}
+
 // TestR4Allowlist_CgoProbe verifies tests/cgoprobe/probe.go and crossfree.go
 // remain allowlisted for both R4 and R6.
 func TestR4Allowlist_CgoProbe(t *testing.T) {

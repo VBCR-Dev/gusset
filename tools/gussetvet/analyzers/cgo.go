@@ -449,12 +449,9 @@ func extractPreambles(file *ast.File, fset *token.FileSet) []preambleBlock {
 		doc := imp.Doc
 		if doc == nil {
 			for _, d := range file.Decls {
-				if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.IMPORT {
-					for _, sp := range g.Specs {
-						if sp == imp {
-							doc = g.Doc
-						}
-					}
+				// cmd/cgo reads the declaration's doc only when "C" is its one spec.
+				if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.IMPORT && len(g.Specs) == 1 && g.Specs[0] == imp {
+					doc = g.Doc
 				}
 			}
 		}

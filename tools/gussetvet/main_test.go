@@ -287,6 +287,34 @@ func TestR5CommentedDirectiveInBlockCommentIsRejected(t *testing.T) {
 	}
 }
 
+// cmd/cgo reads the comment above an import group only when "C" is the group's
+// one spec. Above a larger group it is prose, and nothing in it is a directive.
+func TestR5RejectsGroupedImportDirectives(t *testing.T) {
+	const directives = "/*\n#cgo noescape gusset_a\n#cgo nocallback gusset_a\n*/\n"
+	for name, tc := range map[string]struct {
+		imports string
+		want    int
+	}{
+		"group of two":           {directives + "import (\n\t\"C\"\n\t\"unsafe\"\n)\nvar _ unsafe.Pointer\n", 2},
+		"group of one":           {directives + "import (\n\t\"C\"\n)\n", 0},
+		"on the spec in a group": {"import (\n\t\"unsafe\"\n" + directives + "\t\"C\"\n)\nvar _ unsafe.Pointer\n", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			// A real preamble elsewhere in the package, so the check has one to read.
+			write(t, dir, "link.go", "package ffi\n// #cgo LDFLAGS: -lgusset\nimport \"C\"\n")
+			write(t, dir, "ffi.go", "package ffi\n"+tc.imports+"func A() { C.gusset_a() }\n")
+			v, err := checkDirectives(buildContext(nil), dir, []string{"gusset_a"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(v) != tc.want {
+				t.Errorf("got %d violations, want %d:\n%s", len(v), tc.want, strings.Join(v, "\n"))
+			}
+		})
+	}
+}
+
 // cmd/cgo merges #cgo directives across the package and only cares about an
 // export a file references. A second file whose only #cgo line is LDFLAGS must
 // not be reported when the directives live with the reference, and a reference

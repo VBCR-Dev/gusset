@@ -1002,19 +1002,15 @@ func formatPreambleAllocViolation(rel string, ref cparse.Ref) string {
 	}
 }
 
-// importDoc returns the comment group attached to imp (either directly on the
-// ImportSpec or on its enclosing single-spec GenDecl).
+// importDoc returns the comment group cmd/cgo reads as imp's preamble: the
+// ImportSpec's own doc, or its GenDecl's when imp is the only spec in it.
 func importDoc(file *ast.File, imp *ast.ImportSpec) *ast.CommentGroup {
 	if imp.Doc != nil {
 		return imp.Doc
 	}
 	for _, d := range file.Decls {
-		if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.IMPORT {
-			for _, sp := range g.Specs {
-				if sp == imp {
-					return g.Doc
-				}
-			}
+		if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.IMPORT && len(g.Specs) == 1 && g.Specs[0] == imp {
+			return g.Doc
 		}
 	}
 	return nil
@@ -1057,18 +1053,7 @@ func extractPreambleBlocks(file *ast.File, fset *token.FileSet) []preambleBlock 
 		if imp.Path.Value != `"C"` {
 			continue
 		}
-		doc := imp.Doc
-		if doc == nil {
-			for _, d := range file.Decls {
-				if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.IMPORT {
-					for _, sp := range g.Specs {
-						if sp == imp {
-							doc = g.Doc
-						}
-					}
-				}
-			}
-		}
+		doc := importDoc(file, imp)
 		if doc == nil || len(doc.List) == 0 {
 			continue
 		}
