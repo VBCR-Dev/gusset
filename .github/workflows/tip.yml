@@ -12,122 +12,17 @@ on:
 permissions:
   contents: read
 
-# Every job: a host-load skip (internal/hostprobe.Skip) fails instead of
-# skipping, so a probe that did not run cannot read as a pass. Set here and
-# nowhere else; tests/ci/workflow_supplychain_test.go enforces both.
-env:
-  GUSSET_REQUIRE_PROBES: '1'
-
 jobs:
+  # Shares Go Tip verification with leading-edge.yml via go-leading-edge-reusable.yml
+  # (procmem/goroutineleak probes, gussetvet, and Go proposal #81450
+  # GOEXPERIMENT=cgobindings checks).
   gotip:
-    name: Go Tip Compatibility (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Rust Stable
-        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
-        with:
-          toolchain: '1.100.1'
-
-      - name: Build Rust static library
-        run: cargo build --locked --release
-
-      # Go tip (1.28) requires a bootstrap >= Go 1.26.0: src/make.bash sets
-      # bootgo=1.26.0, and src/cmd/dist/notgo126.go is //go:build !go1.26.
-      # Run 35594759554 died before any test, bootstrapping from the runner:
-      #   Building Go cmd/dist using /opt/hostedtoolcache/go/1.24.13/x64. (go1.24.13 linux/amd64)
-      #   found packages main (build.go) and building_Go_requires_Go_1_26_0_or_later (notgo126.go) in /home/runner/gotip/src/cmd/dist
-      # make.bash takes the first `go` on PATH when GOROOT_BOOTSTRAP is unset,
-      # and ubuntu-latest still has Go 1.24 in the toolcache. The pin matches
-      # the matrix (1.27.5), which is ahead of that floor.
-      - name: Set up Go bootstrap
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.27.5'
-          cache: false
-
-      - name: Set up Go Tip
-        run: |
-          set -euo pipefail
-          gov="$(go env GOVERSION)"
-          bootstrap="$(go env GOROOT)"
-          echo "bootstrap ${gov} at ${bootstrap}"
-          ver="${gov#go}"
-          major="${ver%%.*}"
-          minor="${ver#*.}"
-          minor="${minor%%.*}"
-          minor="${minor%%[^0-9]*}"
-          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; }; then
-            echo "bootstrap ${gov} is older than Go 1.26.0; src/cmd/dist/notgo126.go will refuse it" >&2
-            exit 1
-          fi
-          git clone --depth=1 https://go.googlesource.com/go "$HOME/gotip"
-          cd "$HOME/gotip/src" && GOROOT_BOOTSTRAP="$bootstrap" ./make.bash
-          echo "$HOME/gotip/bin" >> "$GITHUB_PATH"
-          # Subsequent steps must run this tree, not the bootstrap and not a
-          # toolchain line in go.mod. GITHUB_ENV applies on the next step.
-          echo "GOROOT=$HOME/gotip" >> "$GITHUB_ENV"
-          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
-
-      - name: Confirm the test steps run on tip
-        run: |
-          set -euo pipefail
-          go version
-          case "$(go version)" in
-            *devel*) ;;
-            *)
-              echo "expected a devel toolchain built from tip; got: $(go version)" >&2
-              exit 1
-              ;;
-          esac
-          if [ "${GOROOT:-}" != "$HOME/gotip" ]; then
-            echo "GOROOT=${GOROOT:-<unset>} is not the tip tree at $HOME/gotip" >&2
-            exit 1
-          fi
-
-      # Stages the archive ffi.go links from, with its LTO sections removed: the
-      # go command refuses them in a local -L directory (GO-2026-6853). Runs on
-      # tip, so a change to that check is seen here first.
-      - name: Stage the archive cgo links
-        run: go generate ./internal/ffi
-
-      # The full unit and soak surface, not just `go test ./...`. A toolchain
-      # change that breaks the thread-cap invariant would not show up in the
-      # default run, and I4 is the property most likely to move under a scheduler
-      # or cgo change.
-      - name: Run Tests on Go Tip
-        env:
-          GUSSET_REQUIRE_PROCMEM_PROFILE: '1'
-        run: go test -v -timeout 30m ./...
-
-      - name: Soak on Go Tip
-        env:
-          GUSSET_REQUIRE_LEAK_PROFILE: '1'
-        run: |
-          set -euo pipefail
-          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
-            -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
-            ./tests/pitfalls/
-
-      # Tracks Go issue #81662 (GOEXPERIMENT=cgobindings) against the 17
-      # #cgo noescape and #cgo nocallback exports in internal/ffi/ffi.go.
-      - name: Check GOEXPERIMENT=cgobindings on Go Tip
-        if: success() || failure()
-        env:
-          GOEXPERIMENT: cgobindings
-        run: |
-          set -euo pipefail
-          go vet ./...
-          go -C tools/gussetvet run . "$(pwd)/internal/ffi"
-          go test -v -timeout 20m . ./internal/ffi ./tests/e2e/... ./tests/panic_zoo/...
+    name: Go Tip Compatibility
+    uses: ./.github/workflows/go-leading-edge-reusable.yml
+    with:
+      mode: tip
+      target: linux
+      timeout_minutes: 90
 
   # The matrix said failure here opens an issue tagged `toolchain`. It did not:
   # the job just went red on a schedule nobody watches, which is the same as

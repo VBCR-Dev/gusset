@@ -828,7 +828,7 @@ func TestWorkflowLevelProbeEnv(t *testing.T) {
 		runsGoTest[name] = workflowRunsGoTest(lines)
 	}
 	// Without this the rule passes vacuously if the go test detector breaks.
-	for _, name := range []string{"matrix.yml", "nightly.yml", "tip.yml"} {
+	for _, name := range []string{"matrix.yml", "nightly.yml", "go-leading-edge-reusable.yml", "leading-edge.yml"} {
 		if !runsGoTest[name] {
 			t.Errorf("%s runs go test, but the probe rule did not see it", name)
 		}

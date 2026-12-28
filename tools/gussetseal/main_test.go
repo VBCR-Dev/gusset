@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
 
 // engineC exports one prefixed function and leaks one helper, the shape of a
@@ -58,7 +60,10 @@ func sealable(t *testing.T) {
 	case "darwin":
 		need(t, "cc")
 	case "linux":
-		need(t, "ld", "objcopy")
+		need(t, "ld")
+		if _, err := ltostrip.FindTool(context.Background()); err != nil {
+			t.Skipf("no objcopy available (%v); this check did not run", err)
+		}
 	default:
 		t.Skipf("no sealing recipe for %s; this check did not run", runtime.GOOS)
 	}
