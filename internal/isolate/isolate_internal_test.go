@@ -626,6 +626,32 @@ func TestParity_PanicPoisons(t *testing.T) {
 	})
 }
 
+// Poison refuses new work; a ticket the Caller does not hold is still unknown.
+// A Proc whose worker died answers Wait with that death instead, so this is the
+// engine's panic, which leaves the worker running.
+func TestParity_UnknownTicketOnPoisonedHandle(t *testing.T) {
+	forEachMode(t, func(t *testing.T, c Caller) {
+		spent, err := c.Submit(bg(t), []byte{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Wait(bg(t), spent); !errors.Is(err, gusset.ErrPanic) {
+			t.Fatalf("Wait = %v; want ErrPanic", err)
+		}
+		if _, err := c.Call(bg(t), []byte{0}); !errors.Is(err, gusset.ErrPoisoned) {
+			t.Fatalf("Call after panic = %v; want ErrPoisoned", err)
+		}
+		for _, ticket := range []uint64{1 << 40, spent} {
+			if _, err := c.Wait(bg(t), ticket); !errors.Is(err, gusset.ErrUnknownTicket) {
+				t.Errorf("Wait(%d) = %v; want ErrUnknownTicket", ticket, err)
+			}
+			if err := c.Discard(ticket); !errors.Is(err, gusset.ErrUnknownTicket) {
+				t.Errorf("Discard(%d) = %v; want ErrUnknownTicket", ticket, err)
+			}
+		}
+	})
+}
+
 func TestParity_DiscardSpendsTheTicket(t *testing.T) {
 	forEachMode(t, func(t *testing.T, c Caller) {
 		running, err := c.Submit(bg(t), []byte{9, 10})
