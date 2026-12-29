@@ -104,7 +104,6 @@ type (
 var (
 	ownProcessGroup   = ipccore.OwnProcessGroup
 	ownedGroup        = ipccore.OwnedGroup
-	killTree          = ipccore.KillTree
 	heartbeatInterval = ipccore.HeartbeatInterval
 	workerExitError   = ipccore.WorkerExitError
 	readContext       = ipccore.ReadContext

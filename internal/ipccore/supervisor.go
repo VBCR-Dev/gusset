@@ -115,6 +115,7 @@ var (
 	ErrNilFactory  = errors.New("nil factory")
 	ErrZeroPolicy  = errors.New("zero Policy is refused; pass DefaultPolicy or an explicit budget")
 	ErrNegRestarts = errors.New("MaxRestarts must not be negative")
+	//lint:ignore ST1005 Window is the Policy.Window field name; wrapped with package prefix
 	ErrZeroWindow  = errors.New("Window must be positive")
 	ErrNegTimeout  = errors.New("StartTimeout, StallTimeout, and CloseTimeout must not be negative")
 	ErrBadMaxInput = errors.New("MaxInputBytes must be in [0, gusset.MaxBufferBytes]")

@@ -35,7 +35,6 @@ var ErrBudgetExhausted = errors.New("isolate: restart budget exhausted")
 
 var (
 	errTicketSpace = ipccore.ErrTicketSpaceFor("isolate")
-	errNilFactory  = ipccore.ErrNilFactory
 	errZeroPolicy  = ipccore.ErrZeroPolicy
 	errNegRestarts = ipccore.ErrNegRestarts
 	errZeroWindow  = ipccore.ErrZeroWindow

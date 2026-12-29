@@ -32,14 +32,11 @@ const (
 )
 
 type (
-	request          = ipccore.Request
-	response         = ipccore.Response
-	ctrlPing         = ipccore.CtrlPing
-	ctrlPong         = ipccore.CtrlPong
-	wireError        = ipccore.WireError
-	remoteError      = ipccore.RemoteError
-	remoteMultiError = ipccore.RemoteMultiError
-	frameError       = ipccore.FrameError
+	request    = ipccore.Request
+	response   = ipccore.Response
+	ctrlPong   = ipccore.CtrlPong
+	wireError  = ipccore.WireError
+	frameError = ipccore.FrameError
 )
 
 var (
@@ -47,14 +44,8 @@ var (
 	localBusy        = ipccore.LocalBusy
 	writeFrame       = ipccore.WriteFrame
 	readFrame        = ipccore.ReadFrame
-	writeRequest     = ipccore.WriteRequest
-	writeRequestBuf  = ipccore.WriteRequestBuf
-	readRequest      = ipccore.ReadRequest
 	writeResponse    = ipccore.WriteResponse
 	readResponse     = ipccore.ReadResponse
-	readResponseBuf  = ipccore.ReadResponseBuf
-	writeControlPing = ipccore.WriteControlPing
-	readControlPing  = ipccore.ReadControlPing
 	writeControlPong = ipccore.WriteControlPong
 	readControlPong  = ipccore.ReadControlPong
 )

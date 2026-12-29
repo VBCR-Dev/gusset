@@ -26,7 +26,6 @@ type Telemetry = ipccore.Telemetry
 
 // Internal wire aliases backed by internal/ipccore.
 type (
-	request   = ipccore.Request
 	response  = ipccore.Response
 	wireError = ipccore.WireError
 )
