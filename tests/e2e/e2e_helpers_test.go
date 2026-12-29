@@ -2,8 +2,11 @@ package e2e_test
 
 import (
 	"bytes"
+	"sync"
 	"testing"
 	"unsafe"
+
+	"github.com/bharathvbcr/gusset"
 )
 
 // testTraceCarrier implements gusset.TraceCarrier for end-to-end trace propagation tests.
@@ -74,5 +77,19 @@ func requireNoError(t *testing.T, err error, action string) {
 	t.Helper()
 	if err != nil {
 		t.Fatalf("%s failed: %v", action, err)
+	}
+}
+
+// uncollectedReaches returns a call observer and a channel it closes once n
+// completed results sit uncollected on the handle. The observer runs after the
+// result is stored and its permit returned, so a Submit made after the channel
+// closes finds the WithMaxUncollected(n) ceiling reached.
+func uncollectedReaches(n int) (<-chan struct{}, func(gusset.CallStats)) {
+	reached := make(chan struct{})
+	var once sync.Once
+	return reached, func(st gusset.CallStats) {
+		if st.Uncollected >= n {
+			once.Do(func() { close(reached) })
+		}
 	}
 }
