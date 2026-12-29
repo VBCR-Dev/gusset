@@ -3,6 +3,7 @@ package ci_test
 import (
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -113,7 +114,7 @@ func TestPlantedUnguardedFilteredTestIsCaught(t *testing.T) {
 // requirePassViolations reports each name in a cigate-wrapped `-run 'A|B'`
 // that has no -require-pass of its own. cigate's pass count alone is met by A
 // while a renamed B matches nothing. A name needs '^Name$', or '^Name' when it
-// is a prefix. It also returns the number of alternation filters it read. A
+// is a prefix of no other alternative. It also returns the number of alternation filters it read. A
 // grouped filter (`Test(A|B)`) is reported: spell the names out.
 func requirePassViolations(name string, lines []string) ([]string, int) {
 	var violations []string
@@ -132,9 +133,14 @@ func requirePassViolations(name string, lines []string) ([]string, int) {
 				for _, m := range requirePassFlag.FindAllStringSubmatch(flags, -1) {
 					required[strings.Trim(m[1], `"'`)] = true
 				}
-				for _, alt := range strings.Split(strings.Trim(run[1], `"'`), "|") {
+				alts := strings.Split(strings.Trim(run[1], `"'`), "|")
+				for _, alt := range alts {
 					test := strings.TrimSuffix(strings.TrimPrefix(alt, "^"), "$")
-					if test == "" || (!required["^"+test+"$"] && !required["^"+test]) {
+					// '^TestA' is also met by the alternative TestAB.
+					open := required["^"+test] && !slices.ContainsFunc(alts, func(o string) bool {
+						return o != alt && strings.HasPrefix(strings.TrimPrefix(o, "^"), test)
+					})
+					if test == "" || (!required["^"+test+"$"] && !open) {
 						violations = append(violations, name+":"+strconv.Itoa(b.n)+": -run alternative "+strconv.Quote(alt)+" has no -require-pass '^"+test+"$'")
 					}
 				}
@@ -190,6 +196,7 @@ func TestPlantedAlternationWithoutRequirePassIsCaught(t *testing.T) {
 		{"an unanchored pattern", runStep("", cigate+"-require-pass Test -require-pass Test -- go test -run 'TestA|TestB' ."), 2},
 		{"flags after the separator", runStep("", cigate+"-- go test -require-pass '^TestA$' -require-pass '^TestB$' -run 'TestA|TestB' ."), 2},
 		{"a grouped alternation", runStep("", cigate+"-require-pass '^TestA$' -require-pass '^TestB$' -- go test -run 'Test(A|B)' ."), 2},
+		{"an open pattern another name meets", runStep("", cigate+"-require-pass '^TestA' -require-pass '^TestAB$' -- go test -run 'TestA|TestAB' ."), 1},
 		{"no separator", runStep("", cigate+"go test -run 'TestA|TestB' ."), 2},
 		{"the second call on one line", runStep("", cigate+"-- go test -run TestA . && "+cigate+"-- ./x.test -test.run 'TestA|TestB'"), 2},
 	}

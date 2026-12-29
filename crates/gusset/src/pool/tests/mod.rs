@@ -81,9 +81,6 @@ pub(super) fn spawn_should_fail() -> bool {
 /// drop on a late failure path ran `close()` on a descriptor ownership had never
 /// transferred for. The caller then closed it again, and in a process that had
 /// meanwhile opened a file, the second close landed on an unrelated descriptor.
-///
-/// Miri cannot run pipe(2) or the worker threads, so this is skipped there; the
-/// fd-ownership logic it covers is not the kind Miri checks for.
 #[cfg(not(loom))]
 #[test]
 fn failed_open_leaves_the_completion_fd_with_the_caller() {
@@ -636,11 +633,6 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
 /// regular file or socket took 8-byte tickets that no reader would ever poll.
 /// Each is refused before a thread exists, and the caller's descriptor is
 /// left as it was handed in.
-///
-/// Not under Miri: the refusal reads the descriptor with fcntl(F_GETFL), which
-/// Miri does not support ("unsupported operation"), and the fd checks it covers
-/// are not the kind Miri checks for. No nightly Miri run reached it before
-/// 2026-10-23, because every run since 10-20 was cancelled earlier.
 #[cfg(not(loom))]
 #[test]
 fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {

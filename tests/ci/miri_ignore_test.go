@@ -14,7 +14,7 @@ import (
 // The Miri job runs `cargo miri test -p gusset --lib`. Miri runs pipe(2),
 // O_NONBLOCK, fstat and threads, and pool/sys.rs stubs the four calls a Handle
 // makes that it does not (miriStubs), so a test that opens a pipe or a Handle
-// runs there. What Miri still refuses is listed in needsOS, and a lib test that
+// runs there. The calls Miri is known to refuse are in needsOS, and a lib test that
 // reaches it carries #[cfg_attr(miri, ignore = "why")]. A test added without the
 // ignore fails only in Miri, and only once every earlier Miri step passes: three
 // respawn tests once waited behind a cancelled job for days and then failed with
@@ -39,11 +39,13 @@ import (
 //
 // Seen to fail in nightly-2026-12-18 with "unsupported
 // operation": AF_UNIX socket(2), setsockopt(2) on a socketpair, F_SETFL with
-// O_APPEND, sigaltstack(2), and process spawn (posix_spawnattr_init). The
+// O_APPEND, sigaltstack(2),
+// mprotect(2) to PROT_NONE, and process spawn (posix_spawnattr_init). The
 // pthread and pipe-size calls are the ones the sys.rs stubs replace.
 
-// needsOS names the calls Miri does not model.
-var needsOS = regexp.MustCompile(`\blibc::socket\(|\blibc::setsockopt\(|\blibc::sigaltstack\(|\blibc::pthread_sigmask\(|\blibc::pthread_getattr_np\(|\blibc::F_[GS]ETPIPE_SZ\b|\bCommand::new\(|\bset_status\([^;]*\bO_APPEND\b`)
+// needsOS names the calls Miri was seen to refuse. Another it refuses fails only
+// in the Miri job; add it here then.
+var needsOS = regexp.MustCompile(`\blibc::socket\(|\blibc::setsockopt\(|\blibc::sigaltstack\(|\blibc::mprotect\(|\blibc::pthread_sigmask\(|\blibc::pthread_getattr_np\(|\blibc::F_[GS]ETPIPE_SZ\b|\bCommand::new\(|\bset_status\([^;]*\bO_APPEND\b`)
 
 // miriStubs are the pool/sys.rs functions that make a needsOS call but not under
 // Miri. One that loses its cfg(miri) counts as an OS function again.

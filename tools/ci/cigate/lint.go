@@ -1396,7 +1396,7 @@ func (c *lintConfig) stepCargoDeny() error {
 // resolveCmd finds name on env's PATH, where needTool checked its version.
 // exec.Command alone would search this process's PATH, which lacks GOBIN and can
 // hold another build of the tool. The path is absolute because commands run in
-// other directories.
+// other directories. It does not cover `cargo deny`, which cargo looks up itself.
 func resolveCmd(env []string, name string) string {
 	if strings.ContainsRune(name, filepath.Separator) {
 		return name
