@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/loadharness"
 )
 
 // latencySummary holds standard-library-computed latency percentiles in nanoseconds.
@@ -62,6 +63,42 @@ func reportLatencyPercentiles(b *testing.B, samples []int64) {
 	b.ReportMetric(s.p95, "p95-ns")
 	b.ReportMetric(s.p99, "p99-ns")
 	b.ReportMetric(s.p999, "p99.9-ns")
+}
+
+// reportHistogramPercentiles publishes p50-ns, p95-ns, p99-ns, and p99.9-ns
+// from a shared loadharness.Histogram via b.ReportMetric.
+func reportHistogramPercentiles(b *testing.B, h *loadharness.Histogram) {
+	b.Helper()
+	snap := h.Snapshot()
+	b.ReportMetric(float64(snap.P50), "p50-ns")
+	b.ReportMetric(float64(snap.P95), "p95-ns")
+	b.ReportMetric(float64(snap.P99), "p99-ns")
+	b.ReportMetric(float64(snap.P999), "p99.9-ns")
+}
+
+// reportCPUTime publishes cpu-ns/op measured from cpuStartNS to now via
+// loadharness.CPUTimeNS().
+func reportCPUTime(b *testing.B, cpuStartNS int64) {
+	b.Helper()
+	cpuNS := max(loadharness.CPUTimeNS()-cpuStartNS, 0)
+	b.ReportMetric(float64(cpuNS)/float64(max(b.N, 1)), "cpu-ns/op")
+}
+
+// recordOutcomeLatency records out.LatencyNS into h while excluding errored
+// outcomes from latency percentiles. When requireSucceeded is true, only
+// Succeeded outcomes without UnexpectedError are recorded; otherwise all
+// outcomes without UnexpectedError (such as expected deadline-storm timeouts)
+// are recorded.
+func recordOutcomeLatency(mu *sync.Mutex, h *loadharness.Histogram, out loadharness.RequestOutcome, requireSucceeded bool) {
+	if out.UnexpectedError {
+		return
+	}
+	if requireSucceeded && !out.Succeeded {
+		return
+	}
+	mu.Lock()
+	h.Record(out.LatencyNS)
+	mu.Unlock()
 }
 
 // poolSize returns GOMAXPROCS clamped to [1, gusset.MaxPoolSize].
