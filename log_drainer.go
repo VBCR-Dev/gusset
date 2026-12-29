@@ -5,14 +5,77 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // logDrainerBufSize matches Rust's 64 KiB LOG_RING_CAPACITY so a single
 // DrainLogs call can empty the entire ring without per-poll heap allocations.
 const logDrainerBufSize = 65536
+
+const (
+	// defaultMaxDrainBytes bounds a single Flush/FlushContext/Close drain to
+	// one 64 KiB snapshot matching Rust's LOG_RING_CAPACITY.
+	defaultMaxDrainBytes = logDrainerBufSize
+	// defaultMaxDrainRounds bounds a single default drain to one snapshot round.
+	defaultMaxDrainRounds = 1
+)
+
+var logChunkPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, logDrainerBufSize)
+		return &b
+	},
+}
+
+// LogDrainerOption configures [LogDrainer] draining budgets.
+type LogDrainerOption func(*logDrainerConfig)
+
+type logDrainerConfig struct {
+	maxDrainBytes     int
+	maxDrainBytesSet  bool
+	maxDrainRounds    int
+	maxDrainRoundsSet bool
+}
+
+// WithMaxDrainBytes sets the maximum number of bytes a single [LogDrainer.Flush],
+// [LogDrainer.FlushContext], [LogDrainer.Close], or [LogDrainer.CloseContext]
+// call may drain from the Rust log ring.
+//
+// Non-positive values (n <= 0) are clamped to the default bounded 64 KiB
+// snapshot budget so callers cannot reintroduce an unbounded drain loop.
+func WithMaxDrainBytes(n int) LogDrainerOption {
+	return func(c *logDrainerConfig) {
+		if n <= 0 {
+			c.maxDrainBytes = defaultMaxDrainBytes
+			c.maxDrainBytesSet = false
+			return
+		}
+		c.maxDrainBytes = n
+		c.maxDrainBytesSet = true
+	}
+}
+
+// WithMaxDrainRounds sets the maximum number of drain iterations a single
+// [LogDrainer.Flush], [LogDrainer.FlushContext], [LogDrainer.Close], or
+// [LogDrainer.CloseContext] call may perform.
+//
+// Non-positive values (n <= 0) are clamped to the default single-round snapshot
+// budget so callers cannot reintroduce an unbounded drain loop.
+func WithMaxDrainRounds(n int) LogDrainerOption {
+	return func(c *logDrainerConfig) {
+		if n <= 0 {
+			c.maxDrainRounds = defaultMaxDrainRounds
+			c.maxDrainRoundsSet = false
+			return
+		}
+		c.maxDrainRounds = n
+		c.maxDrainRoundsSet = true
+	}
+}
 
 // optUint64 decodes an optional JSON uint64 without allocating a heap pointer.
 type optUint64 struct {
@@ -73,44 +136,90 @@ type LogDrainer struct {
 	handler slog.Handler
 	drainFn func([]byte) int
 
-	mu    sync.Mutex
-	buf   []byte
-	entry rustLogRecord
+	maxDrainBytes  int
+	maxDrainRounds int
 
-	stopCh    chan struct{}
-	doneCh    chan struct{}
-	closeOnce sync.Once
+	mu  sync.Mutex
+	buf []byte
+
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	doneCh       chan struct{}
+	finalFlushed atomic.Bool
+	closed       atomic.Bool
 }
 
 // NewLogDrainer creates a [LogDrainer] that forwards drained Rust diagnostics
 // to handler. If handler is nil, slog.Default().Handler() is used.
 //
 // When interval > 0, a background goroutine polls [DrainLogs] on that cadence
-// until [LogDrainer.Close] is called. When interval <= 0, no background
-// goroutine is started and callers drive draining via [LogDrainer.Flush] and
-// [LogDrainer.Close].
-func NewLogDrainer(handler slog.Handler, interval time.Duration) *LogDrainer {
-	return newLogDrainer(handler, interval, DrainLogs)
+// until [LogDrainer.Close] or [LogDrainer.CloseContext] is called. When
+// interval <= 0, no background goroutine is started and callers drive draining
+// via [LogDrainer.Flush], [LogDrainer.FlushContext], [LogDrainer.Close], and
+// [LogDrainer.CloseContext].
+//
+// Optional [LogDrainerOption] values bound each drain call. When omitted, each
+// drain defaults to a single 64 KiB snapshot matching Rust's LOG_RING_CAPACITY.
+func NewLogDrainer(handler slog.Handler, interval time.Duration, opts ...LogDrainerOption) *LogDrainer {
+	return newLogDrainer(handler, interval, DrainLogs, opts...)
 }
 
-func newLogDrainer(handler slog.Handler, interval time.Duration, drainFn func([]byte) int) *LogDrainer {
+func newLogDrainer(handler slog.Handler, interval time.Duration, drainFn func([]byte) int, opts ...LogDrainerOption) *LogDrainer {
 	if handler == nil {
 		handler = slog.Default().Handler()
 	}
 	if drainFn == nil {
 		drainFn = DrainLogs
 	}
+	var cfg logDrainerConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	var maxBytes, maxRounds int
+	switch {
+	case !cfg.maxDrainBytesSet && !cfg.maxDrainRoundsSet:
+		maxBytes = defaultMaxDrainBytes
+		maxRounds = defaultMaxDrainRounds
+	case cfg.maxDrainBytesSet && !cfg.maxDrainRoundsSet:
+		maxBytes = cfg.maxDrainBytes
+		// Every non-empty drain round consumes at least 1 byte, so capping
+		// rounds at maxBytes preserves termination without cutting off small
+		// chunks before maxBytes is reached.
+		maxRounds = cfg.maxDrainBytes
+	case !cfg.maxDrainBytesSet && cfg.maxDrainRoundsSet:
+		maxRounds = cfg.maxDrainRounds
+		if maxRounds > math.MaxInt/logDrainerBufSize {
+			maxBytes = math.MaxInt
+		} else {
+			maxBytes = maxRounds * logDrainerBufSize
+		}
+	default:
+		maxBytes = cfg.maxDrainBytes
+		maxRounds = cfg.maxDrainRounds
+	}
+
 	d := &LogDrainer{
-		handler: handler,
-		drainFn: drainFn,
-		buf:     make([]byte, logDrainerBufSize),
+		handler:        handler,
+		drainFn:        drainFn,
+		maxDrainBytes:  maxBytes,
+		maxDrainRounds: maxRounds,
+		buf:            make([]byte, logDrainerBufSize),
+		stopCh:         make(chan struct{}),
 	}
 	if interval > 0 {
-		d.stopCh = make(chan struct{})
 		d.doneCh = make(chan struct{})
 		go d.run(interval)
 	}
 	return d
+}
+
+func (d *LogDrainer) signalStop() {
+	d.stopOnce.Do(func() {
+		close(d.stopCh)
+	})
 }
 
 func (d *LogDrainer) run(interval time.Duration) {
@@ -120,42 +229,81 @@ func (d *LogDrainer) run(interval time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
-			d.Flush()
+			_, _ = d.flush(context.Background(), true)
 		case <-d.stopCh:
 			return
 		}
 	}
 }
 
-// Flush drains all currently buffered lines from the Rust log ring and
-// forwards them to the configured [slog.Handler]. It returns the number of
-// log lines emitted.
+// Flush drains buffered lines from the Rust log ring up to the configured
+// drain budget (defaulting to a single 64 KiB snapshot) and forwards them to
+// the configured [slog.Handler]. It returns the number of log lines emitted.
 //
 // When the ring is empty, Flush performs zero heap allocations.
 func (d *LogDrainer) Flush() int {
+	n, _ := d.FlushContext(context.Background())
+	return n
+}
+
+// FlushContext drains buffered lines from the Rust log ring up to the
+// configured drain budget, until ctx expires, or until the drainer is closed.
+// It passes ctx to the configured [slog.Handler] and returns the number of log
+// lines emitted along with any context error that interrupted draining.
+//
+// When the ring is empty, FlushContext performs zero heap allocations.
+func (d *LogDrainer) FlushContext(ctx context.Context) (int, error) {
 	if d == nil {
-		return 0
+		return 0, nil
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.flushLocked()
+	if ctx == nil {
+		return 0, ErrNilContext
+	}
+	return d.flush(ctx, true)
 }
 
-func (d *LogDrainer) flushLocked() int {
+func (d *LogDrainer) flush(ctx context.Context, honorStop bool) (int, error) {
 	total := 0
-	for {
-		n := d.drainFn(d.buf)
+	bytesDrained := 0
+	for rounds := 0; rounds < d.maxDrainRounds && bytesDrained < d.maxDrainBytes; rounds++ {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		if honorStop {
+			select {
+			case <-d.stopCh:
+				return total, nil
+			default:
+			}
+		}
+
+		readCap := min(len(d.buf), d.maxDrainBytes-bytesDrained)
+
+		d.mu.Lock()
+		n := d.drainFn(d.buf[:readCap])
 		if n <= 0 {
-			return total
+			d.mu.Unlock()
+			return total, nil
 		}
-		if n > len(d.buf) {
-			n = len(d.buf)
+		if n > readCap {
+			n = readCap
 		}
-		total += d.emitChunk(d.buf[:n])
+		bp := logChunkPool.Get().(*[]byte)
+		copy((*bp)[:n], d.buf[:n])
+		d.mu.Unlock()
+
+		bytesDrained += n
+		total += d.emitPooledChunk(ctx, bp, n)
 	}
+	return total, nil
 }
 
-func (d *LogDrainer) emitChunk(chunk []byte) int {
+func (d *LogDrainer) emitPooledChunk(ctx context.Context, bp *[]byte, n int) int {
+	defer logChunkPool.Put(bp)
+	return d.emitChunk(ctx, (*bp)[:n])
+}
+
+func (d *LogDrainer) emitChunk(ctx context.Context, chunk []byte) int {
 	emitted := 0
 	for len(chunk) > 0 {
 		var line []byte
@@ -172,46 +320,45 @@ func (d *LogDrainer) emitChunk(chunk []byte) int {
 		if len(line) == 0 {
 			continue
 		}
-		d.emitLine(line)
+		d.emitLine(ctx, line)
 		emitted++
 	}
 	return emitted
 }
 
-func (d *LogDrainer) emitLine(line []byte) {
-	ctx := context.Background()
+func (d *LogDrainer) emitLine(ctx context.Context, line []byte) {
 	if line[0] == '{' {
-		d.entry = rustLogRecord{}
-		if err := json.Unmarshal(line, &d.entry); err == nil {
-			level := parseRustLogLevel(d.entry.Level)
+		var entry rustLogRecord
+		if err := json.Unmarshal(line, &entry); err == nil {
+			level := parseRustLogLevel(entry.Level)
 			if !d.handler.Enabled(ctx, level) {
 				return
 			}
 			ts := time.Now()
-			if d.entry.TsNS > 0 {
-				ts = time.Unix(0, d.entry.TsNS)
+			if entry.TsNS > 0 {
+				ts = time.Unix(0, entry.TsNS)
 			}
-			rec := slog.NewRecord(ts, level, d.entry.Msg, 0)
+			rec := slog.NewRecord(ts, level, entry.Msg, 0)
 			var attrs [5]slog.Attr
 			n := 0
-			if d.entry.TraceID != "" {
-				attrs[n] = slog.String("trace_id", d.entry.TraceID)
+			if entry.TraceID != "" {
+				attrs[n] = slog.String("trace_id", entry.TraceID)
 				n++
 			}
-			if d.entry.SpanID != "" {
-				attrs[n] = slog.String("span_id", d.entry.SpanID)
+			if entry.SpanID != "" {
+				attrs[n] = slog.String("span_id", entry.SpanID)
 				n++
 			}
-			if d.entry.HandleID.set {
-				attrs[n] = slog.Uint64("handle_id", d.entry.HandleID.v)
+			if entry.HandleID.set {
+				attrs[n] = slog.Uint64("handle_id", entry.HandleID.v)
 				n++
 			}
-			if d.entry.Opcode.set {
-				attrs[n] = slog.Uint64("opcode", uint64(d.entry.Opcode.v))
+			if entry.Opcode.set {
+				attrs[n] = slog.Uint64("opcode", uint64(entry.Opcode.v))
 				n++
 			}
-			if d.entry.Ticket.set {
-				attrs[n] = slog.Uint64("ticket", d.entry.Ticket.v)
+			if entry.Ticket.set {
+				attrs[n] = slog.Uint64("ticket", entry.Ticket.v)
 				n++
 			}
 			if n > 0 {
@@ -244,18 +391,54 @@ func parseRustLogLevel(s string) slog.Level {
 	}
 }
 
-// Close stops the background polling goroutine (if any) and flushes any
-// remaining buffered log records. Calling Close more than once is safe.
+// Close stops the background polling goroutine (if any) and flushes remaining
+// buffered log records up to the configured drain budget. Calling Close more
+// than once is safe.
 func (d *LogDrainer) Close() error {
+	return d.CloseContext(context.Background())
+}
+
+// CloseContext stops the background polling goroutine (if any) and performs a
+// final bounded drain of remaining buffered log records, returning ctx.Err()
+// if ctx expires before the background goroutine exits or the final drain
+// finishes. Calling CloseContext or [LogDrainer.Close] more than once is safe.
+func (d *LogDrainer) CloseContext(ctx context.Context) error {
 	if d == nil {
 		return nil
 	}
-	d.closeOnce.Do(func() {
-		if d.stopCh != nil {
-			close(d.stopCh)
-			<-d.doneCh
+	if ctx == nil {
+		return ErrNilContext
+	}
+	if d.closed.Load() {
+		return nil
+	}
+
+	d.signalStop()
+
+	if d.doneCh != nil {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		d.Flush()
-	})
+		select {
+		case <-d.doneCh:
+		case <-ctx.Done():
+			select {
+			case <-d.doneCh:
+			default:
+				return ctx.Err()
+			}
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if d.finalFlushed.CompareAndSwap(false, true) {
+		if _, err := d.flush(ctx, false); err != nil {
+			return err
+		}
+		d.closed.Store(true)
+	}
 	return nil
 }
