@@ -58,7 +58,7 @@ var (
 // entry that matches no command; delete the entry, and add --locked, once a
 // dispatched nightly shows the combination builds.
 var buildStdExempt = map[string]string{
-	"nightly.yml\x00cargo test -p gusset -Zbuild-std --target x86_64-unknown-linux-gnu": "the ASan Rust suite under -Zbuild-std; --locked together with the build-std sysroot lockfile has not been run on this runner",
+	"nightly.yml\x00cargo test -p gusset -Zbuild-std --target ${{ matrix.target }}": "the ASan Rust suite under -Zbuild-std; --locked together with the build-std sysroot lockfile has not been run on this runner",
 }
 
 // buildStdExemptions returns the buildStdExempt keys that cover seg. Whitespace
@@ -1098,7 +1098,7 @@ func TestPlantedViolationsAreCaught(t *testing.T) {
 			t.Errorf("%s: the compliant form was flagged: %v", c.name, c.good)
 		}
 	}
-	const buildStd = "  cargo test -p gusset -Zbuild-std --target x86_64-unknown-linux-gnu --test a"
+	const buildStd = "  cargo test -p gusset -Zbuild-std --target ${{ matrix.target }} --test a"
 	if len(lockedViolations("nightly.yml", []string{buildStd})) != 0 {
 		t.Error("the listed -Zbuild-std exemption stopped working")
 	}
