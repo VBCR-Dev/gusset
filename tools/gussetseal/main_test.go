@@ -704,6 +704,8 @@ func TestLinuxObjcopyArgs(t *testing.T) {
 			"helper_common",
 			"helper_common",
 			"shared_group_common",
+			"already_owned.ea_",
+			"already_owned.ea_",
 			"___asan_globals_registered",
 			"___asan_globals_registered",
 		},
@@ -723,9 +725,12 @@ func TestLinuxObjcopyArgs(t *testing.T) {
 		"--keep-global-symbol=ea_*",
 		"--redefine-sym=DW.ref.rust_eh_personality=DW.ref.rust_eh_personality.ea_",
 		"--redefine-sym=helper_common=helper_common.ea_",
+		"--keep-global-symbol=helper_common",
 		"--keep-global-symbol=helper_common.ea_",
 		"--redefine-sym=shared_group_common=shared_group_common.ea_",
+		"--keep-global-symbol=shared_group_common",
 		"--keep-global-symbol=shared_group_common.ea_",
+		"--keep-global-symbol=already_owned.ea_",
 		"--keep-global-symbol=___asan_globals_registered",
 	}
 	for _, w := range wantOnce {

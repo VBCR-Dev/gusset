@@ -274,10 +274,13 @@ func linuxObjcopyArgs(prefix string, groups, commons []string, obj string) ([]st
 			addRedefine(g)
 		}
 	}
-	// A common has no section, so objcopy cannot localize it, and the final
-	// link merges same-named commons across engines. Each one is renamed to
-	// a name only this engine has, and kept global so it still has storage;
-	// the image-wide protocol commons are left to merge on purpose.
+	// A common has no section, so GNU objcopy cannot localize it, while
+	// llvm-objcopy localizes unmatched commons into LOCAL COM symbols that get
+	// no storage at final link. The final link merges same-named global commons
+	// across engines, so each non-shared common is renamed under this engine's
+	// prefix and kept global under both its pre-rename name (matched by
+	// llvm-objcopy) and post-rename name (matched by GNU objcopy). Image-wide
+	// protocol commons are left to merge on purpose.
 	for _, c := range commons {
 		if err := validateELFSymbol(c); err != nil {
 			return nil, fmt.Errorf("invalid common symbol name: %w", err)
@@ -287,7 +290,10 @@ func linuxObjcopyArgs(prefix string, groups, commons []string, obj string) ([]st
 			addKeepGlobal(c)
 		case !engineOwned(c, prefix):
 			addRedefine(c)
+			addKeepGlobal(c)
 			addKeepGlobal(c + "." + prefix)
+		case !strings.HasPrefix(c, prefix):
+			addKeepGlobal(c)
 		}
 	}
 	args = append(args, "--", absObj)
