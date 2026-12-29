@@ -29,15 +29,18 @@ func delayMillis(d time.Duration) (int32, error) {
 
 // Function IDs / opcodes for UniFFI dispatch.
 const (
-	FnCalculate               uint8 = 1
-	FnTransformText           uint8 = 2
-	FnExecuteSlowJob          uint8 = 3
-	FnTriggerPanic            uint8 = 4
-	FnStreamBytes             uint8 = 5
-	FnStreamWithRetainedState uint8 = 6
-	FnSingleShotBytes         uint8 = 7
-	FnInvokeHostCallbacks     uint8 = 8
-	FnPanicOnResume           uint8 = 9
+	FnCalculate                      uint8 = 1
+	FnTransformText                  uint8 = 2
+	FnExecuteSlowJob                 uint8 = 3
+	FnTriggerPanic                   uint8 = 4
+	FnHashPayload                    uint8 = 5
+	FnTokenizeText                   uint8 = 6
+	FnStreamBytes                    uint8 = 7
+	FnStreamWithRetainedState        uint8 = 8
+	FnSingleShotBytes                uint8 = 9
+	FnInvokeHostCallbacks            uint8 = 10
+	FnInvokeHostCallbackWithRecovery uint8 = 11
+	FnPanicOnResume                  uint8 = 12
 )
 
 // Status codes returned by the UniFFI engine.
@@ -45,6 +48,426 @@ const (
 	StatusSuccess uint8 = 0
 	StatusError   uint8 = 1
 )
+
+func writeCalculateRequest(w *RustBufferWriter, v CalculateRequest) error {
+	if err := w.WriteString(string(v.Op)); err != nil {
+		return err
+	}
+	w.WriteFloat64(v.A)
+	w.WriteFloat64(v.B)
+	return nil
+}
+
+func readCalculateRequest(r *RustBufferReader) (CalculateRequest, error) {
+	var out CalculateRequest
+	rawfieldOp, err := r.ReadString()
+	if err != nil {
+		return out, err
+	}
+	fieldOp := MathOperation(rawfieldOp)
+	out.Op = fieldOp
+	fieldA, err := r.ReadFloat64()
+	if err != nil {
+		return out, err
+	}
+	out.A = fieldA
+	fieldB, err := r.ReadFloat64()
+	if err != nil {
+		return out, err
+	}
+	out.B = fieldB
+	return out, nil
+}
+
+func writeCalculateResponse(w *RustBufferWriter, v CalculateResponse) error {
+	w.WriteFloat64(v.Result)
+	w.WriteInt64(v.OperationsTotal)
+	return nil
+}
+
+func readCalculateResponse(r *RustBufferReader) (CalculateResponse, error) {
+	var out CalculateResponse
+	fieldResult, err := r.ReadFloat64()
+	if err != nil {
+		return out, err
+	}
+	out.Result = fieldResult
+	fieldOperationsTotal, err := r.ReadInt64()
+	if err != nil {
+		return out, err
+	}
+	out.OperationsTotal = fieldOperationsTotal
+	return out, nil
+}
+
+func writeTextTransformRequest(w *RustBufferWriter, v TextTransformRequest) error {
+	if err := w.WriteString(v.Text); err != nil {
+		return err
+	}
+	w.WriteBool(v.ToUppercase)
+	w.WriteBool(v.Reverse)
+	return nil
+}
+
+func readTextTransformRequest(r *RustBufferReader) (TextTransformRequest, error) {
+	var out TextTransformRequest
+	fieldText, err := r.ReadString()
+	if err != nil {
+		return out, err
+	}
+	out.Text = fieldText
+	fieldToUppercase, err := r.ReadBool()
+	if err != nil {
+		return out, err
+	}
+	out.ToUppercase = fieldToUppercase
+	fieldReverse, err := r.ReadBool()
+	if err != nil {
+		return out, err
+	}
+	out.Reverse = fieldReverse
+	return out, nil
+}
+
+func writeTextTransformResponse(w *RustBufferWriter, v TextTransformResponse) error {
+	if err := w.WriteString(v.Transformed); err != nil {
+		return err
+	}
+	w.WriteInt32(v.Length)
+	return nil
+}
+
+func readTextTransformResponse(r *RustBufferReader) (TextTransformResponse, error) {
+	var out TextTransformResponse
+	fieldTransformed, err := r.ReadString()
+	if err != nil {
+		return out, err
+	}
+	out.Transformed = fieldTransformed
+	fieldLength, err := r.ReadInt32()
+	if err != nil {
+		return out, err
+	}
+	out.Length = fieldLength
+	return out, nil
+}
+
+func writeSlowJobRequest(w *RustBufferWriter, v SlowJobRequest) error {
+	w.WriteInt32(v.DurationMillis)
+	return nil
+}
+
+func readSlowJobRequest(r *RustBufferReader) (SlowJobRequest, error) {
+	var out SlowJobRequest
+	fieldDurationMillis, err := r.ReadInt32()
+	if err != nil {
+		return out, err
+	}
+	out.DurationMillis = fieldDurationMillis
+	return out, nil
+}
+
+func writeSlowJobResponse(w *RustBufferWriter, v SlowJobResponse) error {
+	w.WriteInt64(v.ElapsedMillis)
+	if err := w.WriteString(v.Status); err != nil {
+		return err
+	}
+	return nil
+}
+
+func readSlowJobResponse(r *RustBufferReader) (SlowJobResponse, error) {
+	var out SlowJobResponse
+	fieldElapsedMillis, err := r.ReadInt64()
+	if err != nil {
+		return out, err
+	}
+	out.ElapsedMillis = fieldElapsedMillis
+	fieldStatus, err := r.ReadString()
+	if err != nil {
+		return out, err
+	}
+	out.Status = fieldStatus
+	return out, nil
+}
+
+func writeNestedMeta(w *RustBufferWriter, v NestedMeta) error {
+	w.WriteUint16(v.Count)
+	w.WriteInt8(v.MinByte)
+	w.WriteUint8(v.MaxByte)
+	w.WriteInt16(v.Offset)
+	{
+		n, err := lengthPrefix(len(v.Tags))
+		if err != nil {
+			return err
+		}
+		w.WriteInt32(n)
+		for _, elem := range v.Tags {
+			if err := w.WriteString(elem); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func readNestedMeta(r *RustBufferReader) (NestedMeta, error) {
+	var out NestedMeta
+	fieldCount, err := r.ReadUint16()
+	if err != nil {
+		return out, err
+	}
+	out.Count = fieldCount
+	fieldMinByte, err := r.ReadInt8()
+	if err != nil {
+		return out, err
+	}
+	out.MinByte = fieldMinByte
+	fieldMaxByte, err := r.ReadUint8()
+	if err != nil {
+		return out, err
+	}
+	out.MaxByte = fieldMaxByte
+	fieldOffset, err := r.ReadInt16()
+	if err != nil {
+		return out, err
+	}
+	out.Offset = fieldOffset
+	var fieldTags []string
+	{
+		n, err := r.ReadInt32()
+		if err != nil {
+			return out, err
+		}
+		if n < 0 {
+			return out, ErrBufferUnderflow
+		}
+		capHint := int(n)
+		if capHint > r.Remaining() {
+			capHint = r.Remaining()
+		}
+		fieldTags = make([]string, 0, capHint)
+		for range int(n) {
+			elem, err := r.ReadString()
+			if err != nil {
+				return out, err
+			}
+			fieldTags = append(fieldTags, elem)
+		}
+	}
+	out.Tags = fieldTags
+	return out, nil
+}
+
+func writeHashRequest(w *RustBufferWriter, v HashRequest) error {
+	if err := w.WriteBytes(v.Data); err != nil {
+		return err
+	}
+	w.WriteUint32(v.Rounds)
+	if v.Salt == nil {
+		w.WriteBool(false)
+	} else {
+		w.WriteBool(true)
+		if err := w.WriteString(*v.Salt); err != nil {
+			return err
+		}
+	}
+	w.WriteBool(v.IncludeHex)
+	return nil
+}
+
+func readHashRequest(r *RustBufferReader) (HashRequest, error) {
+	var out HashRequest
+	fieldData, err := r.ReadBytes()
+	if err != nil {
+		return out, err
+	}
+	out.Data = fieldData
+	fieldRounds, err := r.ReadUint32()
+	if err != nil {
+		return out, err
+	}
+	out.Rounds = fieldRounds
+	var fieldSalt *string
+	{
+		hasVal, err := r.ReadBool()
+		if err != nil {
+			return out, err
+		}
+		if hasVal {
+			innerVal, err := r.ReadString()
+			if err != nil {
+				return out, err
+			}
+			fieldSalt = &innerVal
+		}
+	}
+	out.Salt = fieldSalt
+	fieldIncludeHex, err := r.ReadBool()
+	if err != nil {
+		return out, err
+	}
+	out.IncludeHex = fieldIncludeHex
+	return out, nil
+}
+
+func writeHashResponse(w *RustBufferWriter, v HashResponse) error {
+	if err := w.WriteBytes(v.Digest); err != nil {
+		return err
+	}
+	w.WriteUint64(v.Checksum)
+	if v.Hex == nil {
+		w.WriteBool(false)
+	} else {
+		w.WriteBool(true)
+		if err := w.WriteString(*v.Hex); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readHashResponse(r *RustBufferReader) (HashResponse, error) {
+	var out HashResponse
+	fieldDigest, err := r.ReadBytes()
+	if err != nil {
+		return out, err
+	}
+	out.Digest = fieldDigest
+	fieldChecksum, err := r.ReadUint64()
+	if err != nil {
+		return out, err
+	}
+	out.Checksum = fieldChecksum
+	var fieldHex *string
+	{
+		hasVal, err := r.ReadBool()
+		if err != nil {
+			return out, err
+		}
+		if hasVal {
+			innerVal, err := r.ReadString()
+			if err != nil {
+				return out, err
+			}
+			fieldHex = &innerVal
+		}
+	}
+	out.Hex = fieldHex
+	return out, nil
+}
+
+func writeTokenizeRequest(w *RustBufferWriter, v TokenizeRequest) error {
+	if err := w.WriteString(v.Text); err != nil {
+		return err
+	}
+	w.WriteBool(v.Lowercase)
+	{
+		n, err := lengthPrefix(len(v.Weights))
+		if err != nil {
+			return err
+		}
+		w.WriteInt32(n)
+		for k, mv := range v.Weights {
+			if err := w.WriteString(k); err != nil {
+				return err
+			}
+			w.WriteFloat32(mv)
+		}
+	}
+	return nil
+}
+
+func readTokenizeRequest(r *RustBufferReader) (TokenizeRequest, error) {
+	var out TokenizeRequest
+	fieldText, err := r.ReadString()
+	if err != nil {
+		return out, err
+	}
+	out.Text = fieldText
+	fieldLowercase, err := r.ReadBool()
+	if err != nil {
+		return out, err
+	}
+	out.Lowercase = fieldLowercase
+	var fieldWeights map[string]float32
+	{
+		n, err := r.ReadInt32()
+		if err != nil {
+			return out, err
+		}
+		if n < 0 {
+			return out, ErrBufferUnderflow
+		}
+		capHint := int(n)
+		if capHint > r.Remaining() {
+			capHint = r.Remaining()
+		}
+		fieldWeights = make(map[string]float32, capHint)
+		for range int(n) {
+			kVal, err := r.ReadString()
+			if err != nil {
+				return out, err
+			}
+			vVal, err := r.ReadFloat32()
+			if err != nil {
+				return out, err
+			}
+			fieldWeights[kVal] = vVal
+		}
+	}
+	out.Weights = fieldWeights
+	return out, nil
+}
+
+func writeTokenizeResponse(w *RustBufferWriter, v TokenizeResponse) error {
+	{
+		n, err := lengthPrefix(len(v.TokenIds))
+		if err != nil {
+			return err
+		}
+		w.WriteInt32(n)
+		for _, elem := range v.TokenIds {
+			w.WriteUint32(elem)
+		}
+	}
+	if err := writeNestedMeta(w, v.Metadata); err != nil {
+		return err
+	}
+	return nil
+}
+
+func readTokenizeResponse(r *RustBufferReader) (TokenizeResponse, error) {
+	var out TokenizeResponse
+	var fieldTokenIds []uint32
+	{
+		n, err := r.ReadInt32()
+		if err != nil {
+			return out, err
+		}
+		if n < 0 {
+			return out, ErrBufferUnderflow
+		}
+		capHint := int(n)
+		if capHint > r.Remaining() {
+			capHint = r.Remaining()
+		}
+		fieldTokenIds = make([]uint32, 0, capHint)
+		for range int(n) {
+			elem, err := r.ReadUint32()
+			if err != nil {
+				return out, err
+			}
+			fieldTokenIds = append(fieldTokenIds, elem)
+		}
+	}
+	out.TokenIds = fieldTokenIds
+	fieldMetadata, err := readNestedMeta(r)
+	if err != nil {
+		return out, err
+	}
+	out.Metadata = fieldMetadata
+	return out, nil
+}
 
 // Client implements the generated UniFFI client over GussetTransport.
 type Client struct {
@@ -56,14 +479,10 @@ func NewClient(transport Transport) *Client {
 	return &Client{transport: transport}
 }
 
-// RegisterHostCallback registers a Go HostCallback implementation on the underlying FramedTransport.
-func (c *Client) RegisterHostCallback(impl HostCallback) error {
-	ft, ok := c.transport.(FramedTransport)
-	if !ok {
-		return ErrFramedUnsupported
-	}
-	ft.RegisterCallback(IfaceIDHostCallback, func(ctx context.Context, methodID uint32, args []byte) ([]byte, error) {
+func wrapHostCallback(impl HostCallback) CallbackHandler {
+	return func(ctx context.Context, methodID uint32, args []byte) ([]byte, error) {
 		r := NewReader(args)
+		_ = r
 		switch methodID {
 		case 1:
 			key, err := r.ReadString()
@@ -86,7 +505,16 @@ func (c *Client) RegisterHostCallback(impl HostCallback) error {
 		default:
 			return nil, fmt.Errorf("uniffi: unknown HostCallback method %d", methodID)
 		}
-	})
+	}
+}
+
+// RegisterHostCallback registers a default Go HostCallback implementation on the underlying FramedTransport.
+func (c *Client) RegisterHostCallback(impl HostCallback) error {
+	ft, ok := c.transport.(FramedTransport)
+	if !ok {
+		return ErrFramedUnsupported
+	}
+	ft.RegisterCallback(IfaceIDHostCallback, wrapHostCallback(impl))
 	return nil
 }
 
@@ -94,11 +522,9 @@ func (c *Client) RegisterHostCallback(impl HostCallback) error {
 func (c *Client) Calculate(ctx context.Context, req CalculateRequest) (*CalculateResponse, error) {
 	w := NewWriter(32)
 	w.WriteUint8(FnCalculate)
-	if err := w.WriteString(string(req.Op)); err != nil {
+	if err := writeCalculateRequest(w, req); err != nil {
 		return nil, err
 	}
-	w.WriteFloat64(req.A)
-	w.WriteFloat64(req.B)
 	out, err := c.transport.Call(ctx, w.Bytes())
 	if err != nil {
 		var ge *gusset.Error
@@ -108,46 +534,30 @@ func (c *Client) Calculate(ctx context.Context, req CalculateRequest) (*Calculat
 		return nil, err
 	}
 	r := NewReader(out)
-	fieldResult, err := r.ReadFloat64()
+	retVal, err := readCalculateResponse(r)
 	if err != nil {
 		return nil, err
 	}
-	fieldOperationsTotal, err := r.ReadInt64()
-	if err != nil {
-		return nil, err
-	}
-	return &CalculateResponse{
-		Result:          fieldResult,
-		OperationsTotal: fieldOperationsTotal,
-	}, nil
+	return &retVal, nil
 }
 
 // TransformText invokes the transform_text UniFFI function over Gusset.
 func (c *Client) TransformText(ctx context.Context, req TextTransformRequest) (*TextTransformResponse, error) {
 	w := NewWriter(32)
 	w.WriteUint8(FnTransformText)
-	if err := w.WriteString(req.Text); err != nil {
+	if err := writeTextTransformRequest(w, req); err != nil {
 		return nil, err
 	}
-	w.WriteBool(req.ToUppercase)
-	w.WriteBool(req.Reverse)
 	out, err := c.transport.Call(ctx, w.Bytes())
 	if err != nil {
 		return nil, err
 	}
 	r := NewReader(out)
-	fieldTransformed, err := r.ReadString()
+	retVal, err := readTextTransformResponse(r)
 	if err != nil {
 		return nil, err
 	}
-	fieldLength, err := r.ReadInt32()
-	if err != nil {
-		return nil, err
-	}
-	return &TextTransformResponse{
-		Transformed: fieldTransformed,
-		Length:      fieldLength,
-	}, nil
+	return &retVal, nil
 }
 
 // ExecuteSlowJob invokes the execute_slow_job UniFFI function over Gusset.
@@ -164,18 +574,11 @@ func (c *Client) ExecuteSlowJob(ctx context.Context, delay time.Duration) (*Slow
 		return nil, err
 	}
 	r := NewReader(out)
-	fieldElapsedMillis, err := r.ReadInt64()
+	retVal, err := readSlowJobResponse(r)
 	if err != nil {
 		return nil, err
 	}
-	fieldStatus, err := r.ReadString()
-	if err != nil {
-		return nil, err
-	}
-	return &SlowJobResponse{
-		ElapsedMillis: fieldElapsedMillis,
-		Status:        fieldStatus,
-	}, nil
+	return &retVal, nil
 }
 
 // TriggerPanic invokes the trigger_panic UniFFI function over Gusset.
@@ -184,6 +587,44 @@ func (c *Client) TriggerPanic(ctx context.Context) error {
 	w.WriteUint8(FnTriggerPanic)
 	_, err := c.transport.Call(ctx, w.Bytes())
 	return err
+}
+
+// HashPayload invokes the hash_payload UniFFI function over Gusset.
+func (c *Client) HashPayload(ctx context.Context, req HashRequest) (*HashResponse, error) {
+	w := NewWriter(32)
+	w.WriteUint8(FnHashPayload)
+	if err := writeHashRequest(w, req); err != nil {
+		return nil, err
+	}
+	out, err := c.transport.Call(ctx, w.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	r := NewReader(out)
+	retVal, err := readHashResponse(r)
+	if err != nil {
+		return nil, err
+	}
+	return &retVal, nil
+}
+
+// TokenizeText invokes the tokenize_text UniFFI function over Gusset.
+func (c *Client) TokenizeText(ctx context.Context, req TokenizeRequest) (*TokenizeResponse, error) {
+	w := NewWriter(32)
+	w.WriteUint8(FnTokenizeText)
+	if err := writeTokenizeRequest(w, req); err != nil {
+		return nil, err
+	}
+	out, err := c.transport.Call(ctx, w.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	r := NewReader(out)
+	retVal, err := readTokenizeResponse(r)
+	if err != nil {
+		return nil, err
+	}
+	return &retVal, nil
 }
 
 // StreamBytes streams bounded chunks from Rust via Gusset yield-resume continuations.
@@ -229,7 +670,7 @@ func (c *Client) SingleShotBytes(ctx context.Context, totalBytes int32) ([]byte,
 }
 
 // InvokeHostCallbacks executes a framed yield-resume call supporting Go host callbacks.
-func (c *Client) InvokeHostCallbacks(ctx context.Context, key string, count int32) (string, error) {
+func (c *Client) InvokeHostCallbacks(ctx context.Context, callback HostCallback, key string, count int32) (string, error) {
 	ft, ok := c.transport.(FramedTransport)
 	if !ok {
 		return "", ErrFramedUnsupported
@@ -239,7 +680,11 @@ func (c *Client) InvokeHostCallbacks(ctx context.Context, key string, count int3
 		return "", err
 	}
 	w.WriteInt32(count)
-	out, err := ft.CallFramed(ctx, FnInvokeHostCallbacks, w.Bytes(), nil)
+	var perCall map[uint32]CallbackHandler
+	if callback != nil {
+		perCall = map[uint32]CallbackHandler{IfaceIDHostCallback: wrapHostCallback(callback)}
+	}
+	out, err := ft.CallFramed(ctx, FnInvokeHostCallbacks, w.Bytes(), nil, perCall)
 	if err != nil {
 		return "", err
 	}
@@ -254,6 +699,43 @@ func (c *Client) InvokeHostCallbacks(ctx context.Context, key string, count int3
 			return "", err
 		}
 		return "", fmt.Errorf("uniffi invoke_host_callbacks error: %s", msg)
+	}
+	retVal, err := r.ReadString()
+	if err != nil {
+		return "", err
+	}
+	return retVal, nil
+}
+
+// InvokeHostCallbackWithRecovery executes a framed yield-resume call supporting Go host callbacks.
+func (c *Client) InvokeHostCallbackWithRecovery(ctx context.Context, callback HostCallback, key string) (string, error) {
+	ft, ok := c.transport.(FramedTransport)
+	if !ok {
+		return "", ErrFramedUnsupported
+	}
+	w := NewWriter(32)
+	if err := w.WriteString(key); err != nil {
+		return "", err
+	}
+	var perCall map[uint32]CallbackHandler
+	if callback != nil {
+		perCall = map[uint32]CallbackHandler{IfaceIDHostCallback: wrapHostCallback(callback)}
+	}
+	out, err := ft.CallFramed(ctx, FnInvokeHostCallbackWithRecovery, w.Bytes(), nil, perCall)
+	if err != nil {
+		return "", err
+	}
+	r := NewReader(out)
+	status, err := r.ReadUint8()
+	if err != nil {
+		return "", err
+	}
+	if status == StatusError {
+		msg, err := r.ReadString()
+		if err != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("uniffi invoke_host_callback_with_recovery error: %s", msg)
 	}
 	retVal, err := r.ReadString()
 	if err != nil {

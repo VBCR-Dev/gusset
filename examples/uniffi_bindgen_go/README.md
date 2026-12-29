@@ -70,7 +70,7 @@ Default UniFFI Go bindings rely on dynamic loading (`dlopen` / `.so` / `.dylib`)
 UniFFI passes arguments and return values across FFI using a structured buffer of `(capacity, len, data)`. The Rust crate declares that layout as `RustBuffer`; the Go side needs only the serialized bytes, so it has no such type.
 
 The Go package `examples/uniffi_bindgen_go` provides `RustBufferWriter` and `RustBufferReader` implementing UniFFI's big-endian binary encoding:
-- Numeric types are encoded in big-endian order. The methods that exist are `int8`, `int16`, `int32`, `int64`, `uint8`, `uint32` and `float64`, plus `bool` (one byte). There is no `uint16` or `uint64` method.
+- Numeric types are encoded in big-endian order (`int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`, `uint32`, `uint64`, `float32`, `float64`), plus `bool` (one byte). Compound types (`[]byte`, `[]T`, `*T` for `Option<T>`, `map[K]V`, nested records, enums) are encoded using length prefixes and tag bytes matching Rust's generated `uniffi_lower`/`uniffi_lift` codecs.
 - Strings and byte slices are encoded with a 4-byte big-endian length prefix followed by the bytes. `WriteString` and `WriteBytes` return `ErrStringTooLong` (and write nothing) past `math.MaxInt32` bytes, and `ReadString` returns `ErrInvalidEncoding` for bytes that are not valid UTF-8, as the Rust engine does. `ExecuteSlowJob` returns `ErrDelayOutOfRange` for a delay that does not fit the engine's 32-bit millisecond field.
 - Results use a 1-byte status header (`0 = Success`, `1 = Error`) followed by either the return value or a serialized error structure (`code + message`).
 
@@ -160,19 +160,24 @@ The Go test suite covers:
 
 ## 5. Regenerating Bindings (`--transport gusset`)
 
-All Go bindings (`bindings.go`, `client.go`, `rustbuffer.go`, `transport.go`, `engine_link.go`) and Rust scaffolding (`rust/src/scaffolding_gen.rs`) are generated from `#[uniffi::export]` annotations in `rust/src/lib.rs` and `rust/src/yield_resume.rs` using `tools/uniffi-bindgen-go`:
+All Go bindings (`bindings.go`, `client.go`, `rustbuffer.go`, `transport.go`, `engine_link.go`) and Rust scaffolding (`rust/src/scaffolding_gen.rs`) are generated from `#[uniffi::export]` / `#[derive(uniffi::Record | Enum | Error)]` annotations in `rust/src/lib.rs` and `rust/src/yield_resume.rs` via `gusset-uniffi-schema` and `tools/uniffi-bindgen-go`:
 
 ```bash
+cargo run -p gusset-uniffi-schema -- \
+  --namespace uniffi_bindgen_go \
+  --init-symbol init_uniffi_engine \
+  --out examples/uniffi_bindgen_go/schema.json \
+  examples/uniffi_bindgen_go/rust/src/lib.rs \
+  examples/uniffi_bindgen_go/rust/src/yield_resume.rs
+
 go run ./tools/uniffi-bindgen-go \
   --transport gusset \
-  --source examples/uniffi_bindgen_go/rust/src/lib.rs,examples/uniffi_bindgen_go/rust/src/yield_resume.rs \
+  --schema examples/uniffi_bindgen_go/schema.json \
   --go-out examples/uniffi_bindgen_go \
   --go-package uniffi_bindgen_go \
   --rust-out examples/uniffi_bindgen_go/rust/src/scaffolding_gen.rs \
-  --namespace uniffi_bindgen_go \
-  --init-symbol init_uniffi_engine \
   --build-tag gusset_uniffi_engine
 ```
 
-Pass `--check` to verify that committed generated files match the generator output without writing.
+Pass `--check` to verify that committed generated files match the generator output without writing. You can also pass `--source ...` directly to `tools/uniffi-bindgen-go`, which invokes `gusset-uniffi-schema` under the hood.
 

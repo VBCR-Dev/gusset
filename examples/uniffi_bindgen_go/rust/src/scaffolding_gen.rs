@@ -21,31 +21,20 @@ pub const FN_CALCULATE: u8 = 1;
 pub const FN_TRANSFORM_TEXT: u8 = 2;
 pub const FN_EXECUTE_SLOW_JOB: u8 = 3;
 pub const FN_TRIGGER_PANIC: u8 = 4;
-pub const FN_STREAM_BYTES: u8 = 5;
-pub const FN_STREAM_WITH_RETAINED_STATE: u8 = 6;
-pub const FN_SINGLE_SHOT_BYTES: u8 = 7;
-pub const FN_INVOKE_HOST_CALLBACKS: u8 = 8;
-pub const FN_PANIC_ON_RESUME: u8 = 9;
+pub const FN_HASH_PAYLOAD: u8 = 5;
+pub const FN_TOKENIZE_TEXT: u8 = 6;
+pub const FN_STREAM_BYTES: u8 = 7;
+pub const FN_STREAM_WITH_RETAINED_STATE: u8 = 8;
+pub const FN_SINGLE_SHOT_BYTES: u8 = 9;
+pub const FN_INVOKE_HOST_CALLBACKS: u8 = 10;
+pub const FN_INVOKE_HOST_CALLBACK_WITH_RECOVERY: u8 = 11;
+pub const FN_PANIC_ON_RESUME: u8 = 12;
 
 pub const STATUS_SUCCESS: u8 = 0;
 pub const STATUS_ERROR: u8 = 1;
 
 pub const IFACE_ID_HOSTCALLBACK: u32 = 0x30da6d1a;
 pub const METHOD_ID_HOSTCALLBACK_ON_CALL: u32 = 1;
-
-impl crate::MathOperation {
-    pub fn from_wire(s: String) -> Self {
-        match s.as_str() {
-            "Add" => Self::Add,
-            "Subtract" => Self::Subtract,
-            "Multiply" => Self::Multiply,
-            "Divide" => Self::Divide,
-            "Power" => Self::Power,
-            "Sqrt" => Self::Sqrt,
-            _ => Self::Other(s),
-        }
-    }
-}
 
 /// Generates the single C umbrella registration shim for this UniFFI component.
 ///
@@ -91,52 +80,50 @@ pub fn dispatch_direct(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, JobE
     }
     let fn_id = input[0];
     let mut payload = &input[1..];
+    let _ = (ctx, &mut payload);
     match fn_id {
         FN_CALCULATE => {
-            let f_op = crate::MathOperation::from_wire(read_string(&mut payload)?);
-            let f_a = read_f64(&mut payload)?;
-            let f_b = read_f64(&mut payload)?;
-            let req = crate::CalculateRequest {
-                op: f_op,
-                a: f_a,
-                b: f_b,
-            };
+            let req = crate::CalculateRequest::uniffi_lift(&mut payload)?;
             match crate::calculate(req) {
                 Ok(res) => {
                     let mut out = Vec::with_capacity(32);
-                    write_f64(&mut out, res.result);
-                    write_i64(&mut out, res.operations_total);
+                    res.uniffi_lower(&mut out);
                     Ok(out.into())
                 }
                 Err(err) => Err(JobError::new(err.code as u32, err.message)),
             }
         }
         FN_TRANSFORM_TEXT => {
-            let f_text = read_string(&mut payload)?;
-            let f_to_uppercase = read_bool(&mut payload)?;
-            let f_reverse = read_bool(&mut payload)?;
-            let req = crate::TextTransformRequest {
-                text: f_text,
-                to_uppercase: f_to_uppercase,
-                reverse: f_reverse,
-            };
+            let req = crate::TextTransformRequest::uniffi_lift(&mut payload)?;
             let res = crate::transform_text(req);
             let mut out = Vec::with_capacity(32);
-            write_string(&mut out, &res.transformed);
-            write_i32(&mut out, res.length);
+            res.uniffi_lower(&mut out);
             Ok(out.into())
         }
         FN_EXECUTE_SLOW_JOB => {
             let duration_millis = read_i32(&mut payload)?;
             let res = crate::execute_slow_job(ctx, duration_millis)?;
             let mut out = Vec::with_capacity(32);
-            write_i64(&mut out, res.elapsed_millis);
-            write_string(&mut out, &res.status);
+            res.uniffi_lower(&mut out);
             Ok(out.into())
         }
         FN_TRIGGER_PANIC => {
             crate::trigger_panic();
             Ok(Vec::new().into())
+        }
+        FN_HASH_PAYLOAD => {
+            let req = crate::HashRequest::uniffi_lift(&mut payload)?;
+            let res = crate::hash_payload(req);
+            let mut out = Vec::with_capacity(32);
+            res.uniffi_lower(&mut out);
+            Ok(out.into())
+        }
+        FN_TOKENIZE_TEXT => {
+            let req = crate::TokenizeRequest::uniffi_lift(&mut payload)?;
+            let res = crate::tokenize_text(req);
+            let mut out = Vec::with_capacity(32);
+            res.uniffi_lower(&mut out);
+            Ok(out.into())
         }
         unknown => Err(JobError::from(format!(
             "uniffi: unknown function opcode {}",
@@ -170,7 +157,45 @@ fn dispatch_framed_start(
         FN_INVOKE_HOST_CALLBACKS => {
             let key = read_string(&mut payload)?;
             let count = read_i32(&mut payload)?;
-            crate::invoke_host_callbacks(key, count)
+            gusset_core::continuation::drive_future(move |channel| async move {
+                let callback = crate::HostCallbackProxy::new(channel, IFACE_ID_HOSTCALLBACK);
+                match crate::invoke_host_callbacks(callback, key, count).await {
+                    Ok(res) => {
+                        let mut out = Vec::with_capacity(32);
+                        write_u8(&mut out, STATUS_SUCCESS);
+                        write_string(&mut out, &res);
+                        Ok(JobOutput::Bytes(out))
+                    }
+                    Err(msg) => {
+                        let msg_str = msg.to_string();
+                        let mut out = Vec::with_capacity(msg_str.len() + 8);
+                        write_u8(&mut out, STATUS_ERROR);
+                        write_string(&mut out, &msg_str);
+                        Ok(JobOutput::Bytes(out))
+                    }
+                }
+            })
+        }
+        FN_INVOKE_HOST_CALLBACK_WITH_RECOVERY => {
+            let key = read_string(&mut payload)?;
+            gusset_core::continuation::drive_future(move |channel| async move {
+                let callback = crate::HostCallbackProxy::new(channel, IFACE_ID_HOSTCALLBACK);
+                match crate::invoke_host_callback_with_recovery(callback, key).await {
+                    Ok(res) => {
+                        let mut out = Vec::with_capacity(32);
+                        write_u8(&mut out, STATUS_SUCCESS);
+                        write_string(&mut out, &res);
+                        Ok(JobOutput::Bytes(out))
+                    }
+                    Err(msg) => {
+                        let msg_str = msg.to_string();
+                        let mut out = Vec::with_capacity(msg_str.len() + 8);
+                        write_u8(&mut out, STATUS_ERROR);
+                        write_string(&mut out, &msg_str);
+                        Ok(JobOutput::Bytes(out))
+                    }
+                }
+            })
         }
         FN_PANIC_ON_RESUME => crate::panic_on_resume(),
         unknown => Err(format!(
@@ -191,8 +216,33 @@ pub fn read_u8(input: &mut &[u8]) -> Result<u8, String> {
 }
 
 #[allow(dead_code)]
+pub fn read_i8(input: &mut &[u8]) -> Result<i8, String> {
+    Ok(read_u8(input)? as i8)
+}
+
+#[allow(dead_code)]
 pub fn read_bool(input: &mut &[u8]) -> Result<bool, String> {
     Ok(read_u8(input)? != 0)
+}
+
+#[allow(dead_code)]
+pub fn read_i16(input: &mut &[u8]) -> Result<i16, String> {
+    if input.len() < 2 {
+        return Err("underflow reading i16".to_string());
+    }
+    let b = [input[0], input[1]];
+    *input = &input[2..];
+    Ok(i16::from_be_bytes(b))
+}
+
+#[allow(dead_code)]
+pub fn read_u16(input: &mut &[u8]) -> Result<u16, String> {
+    if input.len() < 2 {
+        return Err("underflow reading u16".to_string());
+    }
+    let b = [input[0], input[1]];
+    *input = &input[2..];
+    Ok(u16::from_be_bytes(b))
 }
 
 #[allow(dead_code)]
@@ -206,6 +256,16 @@ pub fn read_i32(input: &mut &[u8]) -> Result<i32, String> {
 }
 
 #[allow(dead_code)]
+pub fn read_u32(input: &mut &[u8]) -> Result<u32, String> {
+    if input.len() < 4 {
+        return Err("underflow reading u32".to_string());
+    }
+    let b = [input[0], input[1], input[2], input[3]];
+    *input = &input[4..];
+    Ok(u32::from_be_bytes(b))
+}
+
+#[allow(dead_code)]
 pub fn read_i64(input: &mut &[u8]) -> Result<i64, String> {
     if input.len() < 8 {
         return Err("underflow reading i64".to_string());
@@ -214,6 +274,27 @@ pub fn read_i64(input: &mut &[u8]) -> Result<i64, String> {
     b.copy_from_slice(&input[..8]);
     *input = &input[8..];
     Ok(i64::from_be_bytes(b))
+}
+
+#[allow(dead_code)]
+pub fn read_u64(input: &mut &[u8]) -> Result<u64, String> {
+    if input.len() < 8 {
+        return Err("underflow reading u64".to_string());
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&input[..8]);
+    *input = &input[8..];
+    Ok(u64::from_be_bytes(b))
+}
+
+#[allow(dead_code)]
+pub fn read_f32(input: &mut &[u8]) -> Result<f32, String> {
+    if input.len() < 4 {
+        return Err("underflow reading f32".to_string());
+    }
+    let b = [input[0], input[1], input[2], input[3]];
+    *input = &input[4..];
+    Ok(f32::from_be_bytes(b))
 }
 
 #[allow(dead_code)]
@@ -245,8 +326,43 @@ pub fn read_string(input: &mut &[u8]) -> Result<String, String> {
 }
 
 #[allow(dead_code)]
+pub fn read_bytes(input: &mut &[u8]) -> Result<Vec<u8>, String> {
+    let raw_len = read_i32(input)?;
+    if raw_len < 0 {
+        return Err("underflow reading bytes".to_string());
+    }
+    let len = raw_len as usize;
+    if input.len() < len {
+        return Err("underflow reading bytes".to_string());
+    }
+    let v = input[..len].to_vec();
+    *input = &input[len..];
+    Ok(v)
+}
+
+#[allow(dead_code)]
 pub fn write_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
+}
+
+#[allow(dead_code)]
+pub fn write_i8(out: &mut Vec<u8>, v: i8) {
+    out.push(v as u8);
+}
+
+#[allow(dead_code)]
+pub fn write_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(if v { 1 } else { 0 });
+}
+
+#[allow(dead_code)]
+pub fn write_i16(out: &mut Vec<u8>, v: i16) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+#[allow(dead_code)]
+pub fn write_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_be_bytes());
 }
 
 #[allow(dead_code)]
@@ -255,7 +371,22 @@ pub fn write_i32(out: &mut Vec<u8>, v: i32) {
 }
 
 #[allow(dead_code)]
+pub fn write_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+#[allow(dead_code)]
 pub fn write_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+#[allow(dead_code)]
+pub fn write_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+#[allow(dead_code)]
+pub fn write_f32(out: &mut Vec<u8>, v: f32) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
@@ -269,4 +400,10 @@ pub fn write_string(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     write_i32(out, bytes.len() as i32);
     out.extend_from_slice(bytes);
+}
+
+#[allow(dead_code)]
+pub fn write_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    write_i32(out, b.len() as i32);
+    out.extend_from_slice(b);
 }

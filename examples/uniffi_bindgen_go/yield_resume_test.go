@@ -75,8 +75,8 @@ func TestYieldResume_HostCallbacks_SequentialAndConcurrent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// 1,000 sequential host callbacks.
-	last, err := client.InvokeHostCallbacks(ctx, "seq", 1000)
+	// 1,000 sequential host callbacks (passing nil uses the registered default callback).
+	last, err := client.InvokeHostCallbacks(ctx, nil, "seq", 1000)
 	if err != nil {
 		t.Fatalf("sequential InvokeHostCallbacks(1000): %v", err)
 	}
@@ -107,7 +107,7 @@ func TestYieldResume_HostCallbacks_SequentialAndConcurrent(t *testing.T) {
 		go func(id, n int) {
 			defer wg.Done()
 			key := fmt.Sprintf("g%d", id)
-			reply, callErr := client.InvokeHostCallbacks(ctx, key, int32(n))
+			reply, callErr := client.InvokeHostCallbacks(ctx, nil, key, int32(n))
 			if callErr != nil {
 				errCh <- fmt.Errorf("goroutine %d: %w", id, callErr)
 				return
@@ -447,11 +447,228 @@ func BenchmarkHostCallbackRoundTrip(b *testing.B) {
 	const batch = 10
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := client.InvokeHostCallbacks(ctx, "bench", batch); err != nil {
+		if _, err := client.InvokeHostCallbacks(ctx, nil, "bench", batch); err != nil {
 			b.Fatal(err)
 		}
 	}
 	b.StopTimer()
 	nsPerCb := float64(b.Elapsed().Nanoseconds()) / (float64(b.N) * batch)
 	b.ReportMetric(nsPerCb, "ns/callback")
+}
+
+// Verifies that compound wire types (Vec<u8>, Vec<T>, Option<T>, HashMap<K, V>,
+// nested records, and all integer/float primitives) round-trip cleanly between
+// Go and the compiled Rust engine.
+func TestCompoundTypes_HashPayloadAndTokenizeText(t *testing.T) {
+	ensureDefaultEngineRegistered(t)
+
+	h, err := gusset.Open(
+		gusset.WithPoolSize(2),
+		gusset.WithOpcode(uniffi.DefaultOpcode),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	client := uniffi.NewClient(uniffi.NewGussetTransport(h))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// HashPayload with Salt present and IncludeHex = true.
+	salt := "pepper"
+	hashResp, err := client.HashPayload(ctx, uniffi.HashRequest{
+		Data:       []byte("hello-gusset"),
+		Rounds:     3,
+		Salt:       &salt,
+		IncludeHex: true,
+	})
+	if err != nil {
+		t.Fatalf("HashPayload(with salt): %v", err)
+	}
+	if len(hashResp.Digest) != 8 {
+		t.Fatalf("Digest len = %d, want 8", len(hashResp.Digest))
+	}
+	if hashResp.Hex == nil || len(*hashResp.Hex) != 16 {
+		t.Fatalf("Hex = %v, want 16-char hex string", hashResp.Hex)
+	}
+	if wantHex := fmt.Sprintf("%016x", hashResp.Checksum); *hashResp.Hex != wantHex {
+		t.Fatalf("Hex = %q, want %q", *hashResp.Hex, wantHex)
+	}
+
+	// HashPayload with Salt == nil and IncludeHex = false.
+	hashRespNoSalt, err := client.HashPayload(ctx, uniffi.HashRequest{
+		Data:       []byte("hello-gusset"),
+		Rounds:     1,
+		Salt:       nil,
+		IncludeHex: false,
+	})
+	if err != nil {
+		t.Fatalf("HashPayload(no salt): %v", err)
+	}
+	if hashRespNoSalt.Hex != nil {
+		t.Fatalf("expected nil Hex when IncludeHex=false, got %q", *hashRespNoSalt.Hex)
+	}
+	if hashRespNoSalt.Checksum == hashResp.Checksum {
+		t.Fatalf("expected salted and unsalted checksums to differ")
+	}
+
+	// TokenizeText with HashMap<String, f32>, Vec<u32>, and nested NestedMeta record.
+	tokResp, err := client.TokenizeText(ctx, uniffi.TokenizeRequest{
+		Text:      "Alpha Beta Gamma",
+		Lowercase: true,
+		Weights: map[string]float32{
+			"alpha": 2.5,
+			"beta":  1.25,
+		},
+	})
+	if err != nil {
+		t.Fatalf("TokenizeText: %v", err)
+	}
+	if len(tokResp.TokenIds) != 3 {
+		t.Fatalf("TokenIds len = %d, want 3", len(tokResp.TokenIds))
+	}
+	if tokResp.Metadata.Count != 3 {
+		t.Fatalf("Metadata.Count = %d, want 3", tokResp.Metadata.Count)
+	}
+	if tokResp.Metadata.MinByte != int8('a') {
+		t.Fatalf("Metadata.MinByte = %d, want %d", tokResp.Metadata.MinByte, int8('a'))
+	}
+	if tokResp.Metadata.MaxByte != byte('t') {
+		t.Fatalf("Metadata.MaxByte = %d, want %d", tokResp.Metadata.MaxByte, byte('t'))
+	}
+	if tokResp.Metadata.Offset != -3 {
+		t.Fatalf("Metadata.Offset = %d, want -3", tokResp.Metadata.Offset)
+	}
+	wantTags := []string{"alpha:2.50", "beta:1.25"}
+	if len(tokResp.Metadata.Tags) != len(wantTags) {
+		t.Fatalf("Metadata.Tags = %v, want %v", tokResp.Metadata.Tags, wantTags)
+	}
+	for i, w := range wantTags {
+		if tokResp.Metadata.Tags[i] != w {
+			t.Fatalf("Metadata.Tags[%d] = %q, want %q", i, tokResp.Metadata.Tags[i], w)
+		}
+	}
+}
+
+type taggedHostCallback struct {
+	tag   string
+	calls atomic.Int64
+}
+
+func (cb *taggedHostCallback) OnCall(_ context.Context, key string, seq int32) (string, error) {
+	cb.calls.Add(1)
+	return fmt.Sprintf("[%s]%s:%d", cb.tag, key, seq), nil
+}
+
+// Verifies that concurrent calls on the same client can supply distinct per-call
+// HostCallback implementations without cross-talk or data races.
+func TestPerCallCallbacks_ConcurrentDistinctImplementations(t *testing.T) {
+	ensureDefaultEngineRegistered(t)
+
+	h, err := gusset.Open(
+		gusset.WithPoolSize(4),
+		gusset.WithOpcode(uniffi.DefaultOpcode),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	client := uniffi.NewClient(uniffi.NewGussetTransport(h))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const goroutines = 16
+	const callsPerGoroutine = 25
+	var wg sync.WaitGroup
+	errCh := make(chan error, goroutines)
+
+	for g := range goroutines {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			cb := &taggedHostCallback{tag: fmt.Sprintf("cb-%d", id)}
+			key := fmt.Sprintf("req-%d", id)
+			got, callErr := client.InvokeHostCallbacks(ctx, cb, key, callsPerGoroutine)
+			if callErr != nil {
+				errCh <- fmt.Errorf("goroutine %d: %w", id, callErr)
+				return
+			}
+			want := fmt.Sprintf("[cb-%d]req-%d:%d", id, id, callsPerGoroutine-1)
+			if got != want {
+				errCh <- fmt.Errorf("goroutine %d: got %q, want %q", id, got, want)
+				return
+			}
+			if n := cb.calls.Load(); n != callsPerGoroutine {
+				errCh <- fmt.Errorf("goroutine %d: callback count = %d, want %d", id, n, callsPerGoroutine)
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+
+	for callErr := range errCh {
+		t.Error(callErr)
+	}
+}
+
+type failingThenRecoveringCallback struct {
+	failSeq int32
+}
+
+func (cb *failingThenRecoveringCallback) OnCall(_ context.Context, key string, seq int32) (string, error) {
+	if seq == cb.failSeq {
+		return "", fmt.Errorf("simulated host failure on seq %d", seq)
+	}
+	return fmt.Sprintf("ok:%s:%d", key, seq), nil
+}
+
+// Verifies that Go callback errors propagate cleanly into Rust as Err(String)
+// and that Rust async functions can either propagate them or recover and issue
+// subsequent callback turns without poisoning the handle.
+func TestHostCallback_ErrorPropagationAndRecovery(t *testing.T) {
+	ensureDefaultEngineRegistered(t)
+
+	h, err := gusset.Open(
+		gusset.WithPoolSize(2),
+		gusset.WithOpcode(uniffi.DefaultOpcode),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	client := uniffi.NewClient(uniffi.NewGussetTransport(h))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Error propagation: InvokeHostCallbacks uses `?` and returns the error.
+	cbFail := &failingThenRecoveringCallback{failSeq: 1}
+	_, err = client.InvokeHostCallbacks(ctx, cbFail, "prop", 3)
+	if err == nil {
+		t.Fatalf("expected error from InvokeHostCallbacks, got nil")
+	}
+	if errors.Is(err, uniffi.ErrHandlePoisoned) || errors.Is(err, uniffi.ErrEnginePanic) {
+		t.Fatalf("callback error must not poison handle, got: %v", err)
+	}
+
+	// 2. Recovery: InvokeHostCallbackWithRecovery catches seq=0 error and calls seq=1.
+	cbRecover := &failingThenRecoveringCallback{failSeq: 0}
+	got, err := client.InvokeHostCallbackWithRecovery(ctx, cbRecover, "rec")
+	if err != nil {
+		t.Fatalf("InvokeHostCallbackWithRecovery: %v", err)
+	}
+	if want := "recovered(simulated host failure on seq 0)->ok:fallback:rec:1"; got != want {
+		t.Fatalf("InvokeHostCallbackWithRecovery = %q, want %q", got, want)
+	}
+
+	// 3. Handle remains completely healthy after callback errors.
+	calcResp, err := client.Calculate(ctx, uniffi.CalculateRequest{Op: uniffi.OpAdd, A: 2, B: 3})
+	if err != nil {
+		t.Fatalf("Calculate after callback error: %v", err)
+	}
+	if calcResp.Result != 5 {
+		t.Fatalf("Calculate result = %v, want 5", calcResp.Result)
+	}
 }

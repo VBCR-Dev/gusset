@@ -1,0 +1,18 @@
+[package]
+name = "gusset-uniffi-schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+description = "AST-based UniFFI schema validation and deterministic JSON metadata extraction for Gusset."
+
+[dependencies]
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "parsing"] }
+
+[lints]
+workspace = true

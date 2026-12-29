@@ -21,8 +21,11 @@ use crate::alloc::BufferAlloc;
 use crate::header::JobContext;
 use crate::pool::{JobOutput, MAX_INLINE_INPUT};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 /// Default maximum number of live continuations permitted per handle.
@@ -51,6 +54,14 @@ pub const FRAME_RESP_CHUNK: u8 = 0x01;
 /// Response frame tag: host callback invocation
 /// (`[0x02][token: u64 BE][iface_id: u32 BE][method_id: u32 BE][args_len: u32 BE][args...]`).
 pub const FRAME_RESP_HOST_CALL: u8 = 0x02;
+
+/// Status prefix byte inside a `FRAME_REQ_RESUME` reply payload indicating a
+/// successful Go callback return (`[0x00][serialized_return_bytes...]`).
+pub const HOST_REPLY_OK: u8 = 0x00;
+
+/// Status prefix byte inside a `FRAME_REQ_RESUME` reply payload indicating a
+/// Go callback error (`[0x01][utf8_error_message...]`).
+pub const HOST_REPLY_ERR: u8 = 0x01;
 
 /// Deterministic nonzero engine opcode derived from a UniFFI component namespace.
 ///
@@ -404,6 +415,185 @@ where
     }
 }
 
+struct PendingHostCall {
+    iface_id: u32,
+    method_id: u32,
+    args: Vec<u8>,
+}
+
+struct HostCallSlot {
+    pending_call: Option<PendingHostCall>,
+    reply: Option<Result<Vec<u8>, String>>,
+}
+
+/// Handle passed to generated Rust callback proxy structs to yield
+/// [`TurnOutput::HostCall`] turns from inside an `async` function without
+/// spawning OS threads, using `thread_local!`, or blocking a worker thread.
+#[derive(Clone)]
+pub struct HostCallChannel {
+    slot: Arc<Mutex<HostCallSlot>>,
+}
+
+impl std::fmt::Debug for HostCallChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostCallChannel").finish_non_exhaustive()
+    }
+}
+
+impl HostCallChannel {
+    /// Creates a new unbound channel for one [`FutureContinuation`].
+    pub fn new() -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(HostCallSlot {
+                pending_call: None,
+                reply: None,
+            })),
+        }
+    }
+
+    /// Returns a [`HostCallFuture`] that yields a [`TurnOutput::HostCall`] on
+    /// its first poll and resolves to Go's reply bytes (or error message) on the
+    /// resumed continuation turn.
+    pub fn call(&self, iface_id: u32, method_id: u32, args: Vec<u8>) -> HostCallFuture {
+        HostCallFuture {
+            channel: self.clone(),
+            call: Some(PendingHostCall {
+                iface_id,
+                method_id,
+                args,
+            }),
+        }
+    }
+
+    fn submit_call(&self, call: PendingHostCall) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_call = Some(call);
+        guard.reply = None;
+    }
+
+    fn take_pending_call(&self) -> Option<PendingHostCall> {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_call.take()
+    }
+
+    fn deliver_reply(&self, reply: Result<Vec<u8>, String>) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reply = Some(reply);
+    }
+
+    fn take_reply(&self) -> Option<Result<Vec<u8>, String>> {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reply.take()
+    }
+}
+
+impl Default for HostCallChannel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Future returned by [`HostCallChannel::call`].
+pub struct HostCallFuture {
+    channel: HostCallChannel,
+    call: Option<PendingHostCall>,
+}
+
+impl std::fmt::Debug for HostCallFuture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostCallFuture").finish_non_exhaustive()
+    }
+}
+
+impl Future for HostCallFuture {
+    type Output = Result<Vec<u8>, String>;
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(call) = self.call.take() {
+            self.channel.submit_call(call);
+            return Poll::Pending;
+        }
+        if let Some(reply) = self.channel.take_reply() {
+            return Poll::Ready(reply);
+        }
+        Poll::Pending
+    }
+}
+
+/// A `Send` [`Continuation`] adapter that drives a Rust `Future` across
+/// Gusset yield-resume turns whenever it awaits a [`HostCallFuture`].
+pub struct FutureContinuation {
+    future: Pin<Box<dyn Future<Output = Result<JobOutput, String>> + Send>>,
+    channel: HostCallChannel,
+}
+
+impl FutureContinuation {
+    /// Polls the underlying future once and converts the result into a
+    /// [`TurnOutput::Final`] or [`TurnOutput::HostCall`].
+    fn step(mut self: Box<Self>) -> Result<TurnOutput, String> {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match self.future.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(output)) => Ok(TurnOutput::Final(output)),
+            Poll::Ready(Err(err)) => Err(err),
+            Poll::Pending => match self.channel.take_pending_call() {
+                Some(call) => Ok(TurnOutput::HostCall {
+                    iface_id: call.iface_id,
+                    method_id: call.method_id,
+                    args: call.args,
+                    next: self,
+                }),
+                None => Err(
+                    "gusset: async continuation yielded Pending without issuing a HostCall"
+                        .to_string(),
+                ),
+            },
+        }
+    }
+}
+
+impl Continuation for FutureContinuation {
+    fn resume(self: Box<Self>, ctx: &JobContext, input: &[u8]) -> Result<TurnOutput, String> {
+        ctx.check()?;
+        if input.is_empty() {
+            return Err("gusset: empty host call reply frame".to_string());
+        }
+        let reply = match input[0] {
+            HOST_REPLY_OK => Ok(input[1..].to_vec()),
+            HOST_REPLY_ERR => {
+                let msg = std::str::from_utf8(&input[1..])
+                    .map_err(|e| format!("gusset: invalid UTF-8 in host callback error: {e}"))?
+                    .to_string();
+                Err(msg)
+            }
+            other => {
+                return Err(format!(
+                    "gusset: unknown host call reply status tag 0x{other:02x}"
+                ));
+            }
+        };
+        self.channel.deliver_reply(reply);
+        self.step()
+    }
+}
+
+/// Starts driving an `async` computation that may issue zero or more Go host
+/// callbacks via [`HostCallChannel`], returning the first [`TurnOutput`].
+///
+/// The future is polled synchronously on the current worker thread until it
+/// either completes ([`TurnOutput::Final`]) or awaits a [`HostCallFuture`]
+/// ([`TurnOutput::HostCall`]), releasing the worker thread immediately.
+pub fn drive_future<F, Fut>(build: F) -> Result<TurnOutput, String>
+where
+    F: FnOnce(HostCallChannel) -> Fut,
+    Fut: Future<Output = Result<JobOutput, String>> + Send + 'static,
+{
+    let channel = HostCallChannel::new();
+    let future = Box::pin(build(channel.clone()));
+    let cont = Box::new(FutureContinuation { future, channel });
+    cont.step()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,5 +764,72 @@ mod tests {
         assert_eq!(&final_out[5..], b"\x09ok");
         assert!(store.is_empty());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn future_continuation_yields_host_calls_and_handles_error_recovery() {
+        let store = Arc::new(ContinuationStore::default());
+        let ctx = JobContext::with_continuations(
+            CallHeader::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&store),
+        );
+
+        let turn0 = drive_future(|ch| async move {
+            let first = ch.call(0x11, 1, b"hello".to_vec()).await?;
+            let second = match ch.call(0x11, 2, first).await {
+                Ok(v) => v,
+                Err(msg) => format!("recovered:{msg}").into_bytes(),
+            };
+            Ok(JobOutput::Bytes(second))
+        });
+
+        let (tok1, next1) = match turn0 {
+            Ok(TurnOutput::HostCall {
+                iface_id: 0x11,
+                method_id: 1,
+                args,
+                next,
+            }) => {
+                assert_eq!(args, b"hello");
+                let tok = match store.insert(next, None) {
+                    Ok(t) => t,
+                    Err(e) => panic!("insert failed: {e}"),
+                };
+                (tok, store.take(tok))
+            }
+            other => panic!("unexpected turn0: {}", std::any::type_name_of_val(&other)),
+        };
+        let _ = tok1;
+        let cont1 = match next1 {
+            Some(c) => c,
+            None => panic!("expected continuation 1"),
+        };
+
+        // Resume turn 1 with HOST_REPLY_OK + "world".
+        let mut ok_reply = vec![HOST_REPLY_OK];
+        ok_reply.extend_from_slice(b"world");
+        let cont2 = match cont1.resume(&ctx, &ok_reply) {
+            Ok(TurnOutput::HostCall {
+                iface_id: 0x11,
+                method_id: 2,
+                args,
+                next,
+            }) => {
+                assert_eq!(args, b"world");
+                next
+            }
+            _ => panic!("expected second HostCall"),
+        };
+
+        // Resume turn 2 with HOST_REPLY_ERR + "boom"; future recovers and returns Final.
+        let mut err_reply = vec![HOST_REPLY_ERR];
+        err_reply.extend_from_slice(b"boom");
+        match cont2.resume(&ctx, &err_reply) {
+            Ok(TurnOutput::Final(JobOutput::Bytes(bytes))) => {
+                assert_eq!(bytes, b"recovered:boom");
+            }
+            _ => panic!("expected Final recovered output"),
+        }
     }
 }

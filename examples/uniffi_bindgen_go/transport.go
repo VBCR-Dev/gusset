@@ -24,6 +24,10 @@ const (
 	FrameRespChunk    uint8 = 0x01
 	FrameRespHostCall uint8 = 0x02
 
+	// Status prefix bytes inside a FrameReqResume reply payload for HostCall turns.
+	HostReplyOk  uint8 = 0x00
+	HostReplyErr uint8 = 0x01
+
 	maxInlineTurnBytes = 4096
 )
 
@@ -59,7 +63,7 @@ type CallbackHandler func(ctx context.Context, methodID uint32, args []byte) ([]
 // streaming and host-callback turns over Handle.CallBuffer / Handle.WaitBuffer.
 type FramedTransport interface {
 	Transport
-	CallFramed(ctx context.Context, fnID uint8, args []byte, onChunk func([]byte) error) ([]byte, error)
+	CallFramed(ctx context.Context, fnID uint8, args []byte, onChunk func([]byte) error, callbacks ...map[uint32]CallbackHandler) ([]byte, error)
 	RegisterCallback(ifaceID uint32, handler CallbackHandler)
 	UnregisterCallback(ifaceID uint32)
 }
@@ -85,7 +89,7 @@ func (g *GussetTransport) Handle() *gusset.Handle {
 	return g.handle
 }
 
-// RegisterCallback registers a Go foreign callback interface handler by ifaceID.
+// RegisterCallback registers a default Go foreign callback interface handler by ifaceID.
 func (g *GussetTransport) RegisterCallback(ifaceID uint32, handler CallbackHandler) {
 	g.cbMu.Lock()
 	defer g.cbMu.Unlock()
@@ -102,7 +106,14 @@ func (g *GussetTransport) UnregisterCallback(ifaceID uint32) {
 	delete(g.callbacks, ifaceID)
 }
 
-func (g *GussetTransport) lookupCallback(ifaceID uint32) (CallbackHandler, bool) {
+func (g *GussetTransport) lookupCallback(ifaceID uint32, perCall []map[uint32]CallbackHandler) (CallbackHandler, bool) {
+	for _, m := range perCall {
+		if m != nil {
+			if h, ok := m[ifaceID]; ok {
+				return h, true
+			}
+		}
+	}
 	g.cbMu.RLock()
 	defer g.cbMu.RUnlock()
 	h, ok := g.callbacks[ifaceID]
@@ -211,10 +222,11 @@ func (g *GussetTransport) cancelContinuation(token uint64) {
 //
 // Each Chunk frame is delivered to onChunk and its backing *gusset.Buffer is freed
 // immediately before pulling the next turn. Each HostCall frame invokes the
-// registered Go callback interface on the caller's goroutine (never holding a Rust
-// worker thread) and submits a Resume frame with the serialized reply. Context
-// cancellation or callback errors send a Cancel frame to release Rust state.
-func (g *GussetTransport) CallFramed(ctx context.Context, fnID uint8, args []byte, onChunk func([]byte) error) ([]byte, error) {
+// per-call (or globally registered) Go callback interface on the caller's goroutine
+// (never holding a Rust worker thread) and submits a status-prefixed Resume frame
+// ([HostReplyOk][bytes...] or [HostReplyErr][utf8 msg...]) so Rust code can inspect,
+// recover from, or propagate Go callback errors without canceling the job.
+func (g *GussetTransport) CallFramed(ctx context.Context, fnID uint8, args []byte, onChunk func([]byte) error, callbacks ...map[uint32]CallbackHandler) ([]byte, error) {
 	if g.handle == nil {
 		return nil, ErrTransportClosed
 	}
@@ -314,25 +326,32 @@ func (g *GussetTransport) CallFramed(ctx context.Context, fnID uint8, args []byt
 			_ = outBuf.Free()
 
 			activeToken = token
-			handler, ok := g.lookupCallback(ifaceID)
+			handler, ok := g.lookupCallback(ifaceID, callbacks)
 			if !ok {
 				g.cancelContinuation(token)
 				return nil, fmt.Errorf("%w: iface_id=0x%08x", ErrUnknownCallback, ifaceID)
 			}
 			reply, cbErr := handler(ctx, methodID, callArgs)
-			if cbErr != nil {
-				g.cancelContinuation(token)
-				return nil, cbErr
-			}
 			if err := ctx.Err(); err != nil {
 				g.cancelContinuation(token)
 				return nil, err
 			}
-			resume := make([]byte, 13+len(reply))
+			var framedReply []byte
+			if cbErr != nil {
+				errMsg := cbErr.Error()
+				framedReply = make([]byte, 1+len(errMsg))
+				framedReply[0] = HostReplyErr
+				copy(framedReply[1:], errMsg)
+			} else {
+				framedReply = make([]byte, 1+len(reply))
+				framedReply[0] = HostReplyOk
+				copy(framedReply[1:], reply)
+			}
+			resume := make([]byte, 13+len(framedReply))
 			resume[0] = FrameReqResume
 			binary.BigEndian.PutUint64(resume[1:9], token)
-			binary.BigEndian.PutUint32(resume[9:13], uint32(len(reply)))
-			copy(resume[13:], reply)
+			binary.BigEndian.PutUint32(resume[9:13], uint32(len(framedReply)))
+			copy(resume[13:], framedReply)
 			req = resume
 
 		default:

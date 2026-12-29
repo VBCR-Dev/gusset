@@ -8,10 +8,19 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation.workspace = true
-description = "Zero-dependency pass-through UniFFI attribute and derive macros for Gusset codegen."
+description = "AST-validating UniFFI attribute and derive macros with wire codecs and Rust callback proxies for Gusset."
 
 [lib]
 proc-macro = true
+
+[dependencies]
+gusset-uniffi-schema = { version = "0.1.0", path = "../gusset-uniffi-schema" }
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "parsing"] }
+
+[dev-dependencies]
+gusset_core = { package = "gusset", path = "../gusset" }
 
 [lints]
 workspace = true

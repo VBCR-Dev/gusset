@@ -87,7 +87,8 @@ pub use alloc::{
     any(panic = "unwind", kani)
 ))]
 pub use continuation::{
-    Continuation, ContinuationStore, TurnOutput, component_opcode, dispatch_framed,
+    Continuation, ContinuationStore, FutureContinuation, HOST_REPLY_ERR, HOST_REPLY_OK,
+    HostCallChannel, HostCallFuture, TurnOutput, component_opcode, dispatch_framed, drive_future,
     encode_turn_output,
 };
 #[cfg(all(

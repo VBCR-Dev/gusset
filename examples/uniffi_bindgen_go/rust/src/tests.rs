@@ -169,3 +169,44 @@ fn guard_ffi_init_catches_ordinary_and_drop_bomb_panics() {
     });
     assert_eq!(rc, gusset_core::FFI_PANIC);
 }
+
+#[test]
+fn compound_wire_round_trip_hash_and_tokenize() {
+    use super::scaffolding_gen::{FN_HASH_PAYLOAD, FN_TOKENIZE_TEXT};
+    use super::{HashRequest, HashResponse, TokenizeRequest, TokenizeResponse};
+    use std::collections::HashMap;
+
+    let req = HashRequest {
+        data: b"gusset".to_vec(),
+        rounds: 2,
+        salt: Some("salty".to_string()),
+        include_hex: true,
+    };
+    let mut payload = vec![FN_HASH_PAYLOAD];
+    req.uniffi_lower(&mut payload);
+    let out = run(&payload);
+    let mut slice = out.as_slice();
+    let resp = HashResponse::uniffi_lift(&mut slice)
+        .unwrap_or_else(|e| panic!("HashResponse lift failed: {e}"));
+    assert!(slice.is_empty());
+    assert_eq!(resp.digest.len(), 8);
+    assert_eq!(resp.hex, Some(format!("{:016x}", resp.checksum)));
+
+    let mut weights = HashMap::new();
+    weights.insert("hello".to_string(), 1.5_f32);
+    let tok_req = TokenizeRequest {
+        text: "Hello World".to_string(),
+        lowercase: true,
+        weights,
+    };
+    let mut tok_payload = vec![FN_TOKENIZE_TEXT];
+    tok_req.uniffi_lower(&mut tok_payload);
+    let tok_out = run(&tok_payload);
+    let mut tok_slice = tok_out.as_slice();
+    let tok_resp = TokenizeResponse::uniffi_lift(&mut tok_slice)
+        .unwrap_or_else(|e| panic!("TokenizeResponse lift failed: {e}"));
+    assert!(tok_slice.is_empty());
+    assert_eq!(tok_resp.token_ids.len(), 2);
+    assert_eq!(tok_resp.metadata.count, 2);
+    assert_eq!(tok_resp.metadata.tags, vec!["hello:1.50"]);
+}

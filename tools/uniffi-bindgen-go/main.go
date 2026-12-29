@@ -1,10 +1,11 @@
 // Command uniffi-bindgen-go generates Go bindings and Rust Gusset scaffolding
-// from Rust domain crates annotated with #[uniffi::export].
+// from validated UniFFI JSON schema metadata emitted by gusset-uniffi-schema /
+// gusset-uniffi-macros.
 //
 // Usage:
 //
 //	go run ./tools/uniffi-bindgen-go --transport gusset \
-//	  --source examples/uniffi_bindgen_go/rust/src/lib.rs \
+//	  --schema examples/uniffi_bindgen_go/schema.json \
 //	  --go-out examples/uniffi_bindgen_go \
 //	  --go-package uniffi_bindgen_go \
 //	  --rust-out examples/uniffi_bindgen_go/rust/src/scaffolding_gen.rs \
@@ -31,12 +32,14 @@ func main() {
 
 type config struct {
 	transport  string
+	schema     string
 	source     string
 	goOut      string
 	goPackage  string
 	rustOut    string
 	namespace  string
 	initSymbol string
+	clientName string
 	buildTag   string
 	check      bool
 }
@@ -45,12 +48,14 @@ func run(args []string) error {
 	fs := flag.NewFlagSet("uniffi-bindgen-go", flag.ContinueOnError)
 	var cfg config
 	fs.StringVar(&cfg.transport, "transport", "", "transport backend to generate (supported: gusset)")
-	fs.StringVar(&cfg.source, "source", "", "path to Rust source file with #[uniffi::export] items")
+	fs.StringVar(&cfg.schema, "schema", "", "path to validated JSON component schema metadata file")
+	fs.StringVar(&cfg.source, "source", "", "comma-separated Rust source files (extracted via gusset-uniffi-schema when --schema is omitted)")
 	fs.StringVar(&cfg.goOut, "go-out", "", "output directory for generated Go bindings")
 	fs.StringVar(&cfg.goPackage, "go-package", "", "Go package name (defaults to --go-out base name)")
 	fs.StringVar(&cfg.rustOut, "rust-out", "", "output file path for generated Rust scaffolding")
 	fs.StringVar(&cfg.namespace, "namespace", "", "UniFFI component namespace (used for deterministic opcode)")
 	fs.StringVar(&cfg.initSymbol, "init-symbol", "", "C init symbol name (defaults to init_<namespace>_engine)")
+	fs.StringVar(&cfg.clientName, "client-name", "", "Go client interface name (defaults to <NamespacePascal>Client)")
 	fs.StringVar(&cfg.buildTag, "build-tag", "", "optional Go build tag for engine_link.go")
 	fs.BoolVar(&cfg.check, "check", false, "verify generated files match disk without writing")
 
@@ -60,8 +65,8 @@ func run(args []string) error {
 	if cfg.transport != "gusset" {
 		return fmt.Errorf("unsupported --transport %q (expected \"gusset\")", cfg.transport)
 	}
-	if cfg.source == "" {
-		return fmt.Errorf("--source is required")
+	if cfg.schema == "" && cfg.source == "" {
+		return fmt.Errorf("either --schema or --source is required")
 	}
 	if cfg.goOut == "" && cfg.rustOut == "" {
 		return fmt.Errorf("at least one of --go-out or --rust-out is required")
@@ -69,34 +74,47 @@ func run(args []string) error {
 	if cfg.goPackage == "" && cfg.goOut != "" {
 		cfg.goPackage = filepath.Base(filepath.Clean(cfg.goOut))
 	}
-	if cfg.namespace == "" {
-		if cfg.goPackage != "" {
-			cfg.namespace = cfg.goPackage
-		} else {
-			cfg.namespace = "uniffi_component"
-		}
-	}
-	if cfg.initSymbol == "" {
-		cfg.initSymbol = "init_" + cfg.namespace + "_engine"
-	}
 
-	var combined strings.Builder
-	for _, p := range strings.Split(cfg.source, ",") {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
+	var (
+		meta *ComponentMetadata
+		err  error
+	)
+	if cfg.schema != "" {
+		raw, readErr := os.ReadFile(cfg.schema)
+		if readErr != nil {
+			return fmt.Errorf("read schema %s: %w", cfg.schema, readErr)
 		}
-		srcBytes, err := os.ReadFile(p)
+		meta, err = loadSchemaJSON(raw, cfg.namespace, cfg.initSymbol, cfg.clientName)
 		if err != nil {
-			return fmt.Errorf("read source %s: %w", p, err)
+			return fmt.Errorf("load schema %s: %w", cfg.schema, err)
 		}
-		combined.Write(srcBytes)
-		combined.WriteByte('\n')
-	}
-
-	meta, err := parseRustSource(combined.String(), cfg.namespace, cfg.initSymbol)
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", cfg.source, err)
+	} else {
+		ns := cfg.namespace
+		if ns == "" {
+			if cfg.goPackage != "" {
+				ns = cfg.goPackage
+			} else {
+				ns = "uniffi_component"
+			}
+		}
+		initSym := cfg.initSymbol
+		if initSym == "" {
+			initSym = "init_" + ns + "_engine"
+		}
+		var sources []string
+		for _, p := range strings.Split(cfg.source, ",") {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				sources = append(sources, p)
+			}
+		}
+		if len(sources) == 0 {
+			return fmt.Errorf("--source contains no file paths")
+		}
+		meta, err = extractSchemaFromSources(sources, ns, initSym, cfg.clientName)
+		if err != nil {
+			return fmt.Errorf("extract schema from %s: %w", cfg.source, err)
+		}
 	}
 
 	files := map[string][]byte{}

@@ -1,0 +1,285 @@
+{
+  "schema_version": 1,
+  "namespace": "uniffi_bindgen_go",
+  "init_symbol": "init_uniffi_engine",
+  "opcode": 1652640383,
+  "enums": [
+    {
+      "name": "MathOperation",
+      "variants": ["Add", "Subtract", "Multiply", "Divide", "Power", "Sqrt"],
+      "catch_all_variant": "Other"
+    }
+  ],
+  "errors": [
+    {
+      "name": "MathErrorCode",
+      "code_prefix": "MathError",
+      "variants": [
+        {"name": "UnknownOp", "value": 1},
+        {"name": "DivisionByZero", "value": 2},
+        {"name": "NegativeRoot", "value": 3},
+        {"name": "Overflow", "value": 4}
+      ]
+    }
+  ],
+  "records": [
+    {
+      "name": "CalculateRequest",
+      "fields": [
+        {"name": "op", "type": {"kind": "enum", "name": "MathOperation"}},
+        {"name": "a", "type": {"kind": "f64"}},
+        {"name": "b", "type": {"kind": "f64"}}
+      ]
+    },
+    {
+      "name": "CalculateResponse",
+      "fields": [
+        {"name": "result", "type": {"kind": "f64"}},
+        {"name": "operations_total", "type": {"kind": "i64"}}
+      ]
+    },
+    {
+      "name": "TextTransformRequest",
+      "fields": [
+        {"name": "text", "type": {"kind": "string"}},
+        {"name": "to_uppercase", "type": {"kind": "bool"}},
+        {"name": "reverse", "type": {"kind": "bool"}}
+      ]
+    },
+    {
+      "name": "TextTransformResponse",
+      "fields": [
+        {"name": "transformed", "type": {"kind": "string"}},
+        {"name": "length", "type": {"kind": "i32"}}
+      ]
+    },
+    {
+      "name": "SlowJobRequest",
+      "fields": [
+        {"name": "duration_millis", "type": {"kind": "i32"}}
+      ]
+    },
+    {
+      "name": "SlowJobResponse",
+      "fields": [
+        {"name": "elapsed_millis", "type": {"kind": "i64"}},
+        {"name": "status", "type": {"kind": "string"}}
+      ]
+    },
+    {
+      "name": "NestedMeta",
+      "fields": [
+        {"name": "count", "type": {"kind": "u16"}},
+        {"name": "min_byte", "type": {"kind": "i8"}},
+        {"name": "max_byte", "type": {"kind": "u8"}},
+        {"name": "offset", "type": {"kind": "i16"}},
+        {"name": "tags", "type": {"kind": "vec", "elem": {"kind": "string"}}}
+      ]
+    },
+    {
+      "name": "HashRequest",
+      "fields": [
+        {"name": "data", "type": {"kind": "bytes"}},
+        {"name": "rounds", "type": {"kind": "u32"}},
+        {"name": "salt", "type": {"kind": "option", "elem": {"kind": "string"}}},
+        {"name": "include_hex", "type": {"kind": "bool"}}
+      ]
+    },
+    {
+      "name": "HashResponse",
+      "fields": [
+        {"name": "digest", "type": {"kind": "bytes"}},
+        {"name": "checksum", "type": {"kind": "u64"}},
+        {"name": "hex", "type": {"kind": "option", "elem": {"kind": "string"}}}
+      ]
+    },
+    {
+      "name": "TokenizeRequest",
+      "fields": [
+        {"name": "text", "type": {"kind": "string"}},
+        {"name": "lowercase", "type": {"kind": "bool"}},
+        {"name": "weights", "type": {"kind": "map", "key": {"kind": "string"}, "value": {"kind": "f32"}}}
+      ]
+    },
+    {
+      "name": "TokenizeResponse",
+      "fields": [
+        {"name": "token_ids", "type": {"kind": "vec", "elem": {"kind": "u32"}}},
+        {"name": "metadata", "type": {"kind": "record", "name": "NestedMeta"}}
+      ]
+    }
+  ],
+  "callback_interfaces": [
+    {
+      "name": "HostCallback",
+      "iface_id": 819621146,
+      "methods": [
+        {
+          "name": "on_call",
+          "method_id": 1,
+          "params": [{"name": "key", "type": {"kind": "string"}}, {"name": "seq", "type": {"kind": "i32"}}],
+          "return_type": {"kind": "string"},
+          "fallible": true
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "calculate",
+      "fn_id": 1,
+      "mode": "direct",
+      "is_async": false,
+      "has_ctx": false,
+      "duration_millis": false,
+      "params": [{"name": "req", "type": {"kind": "record", "name": "CalculateRequest"}}],
+      "return_type": {"kind": "record", "name": "CalculateResponse"},
+      "error_type": "MathError",
+      "callback_param": "",
+      "callback_type": ""
+    },
+    {
+      "name": "transform_text",
+      "fn_id": 2,
+      "mode": "direct",
+      "is_async": false,
+      "has_ctx": false,
+      "duration_millis": false,
+      "params": [{"name": "req", "type": {"kind": "record", "name": "TextTransformRequest"}}],
+      "return_type": {"kind": "record", "name": "TextTransformResponse"},
+      "error_type": "",
+      "callback_param": "",
+      "callback_type": ""
+    },
+    {
+      "name": "execute_slow_job",
+      "fn_id": 3,
+      "mode": "direct",
+      "is_async": false,
+      "has_ctx": true,
+      "duration_millis": true,
+      "params": [{"name": "duration_millis", "type": {"kind": "i32"}}],
+      "return_type": {"kind": "record", "name": "SlowJobResponse"},
+      "error_type": "String",
+      "callback_param": "",
+      "callback_type": ""
+    },
+    {
+      "name": "trigger_panic",
+      "fn_id": 4,
+      "mode": "direct",
+      "is_async": false,
+      "has_ctx": false,
+      "duration_millis": false,
+      "params": [],
+      "return_type": {"kind": "void"},
+      "error_type": "",
+      "callback_param": "",
+      "callback_type": ""
+    },
+    {
+      "name": "hash_payload",
+      "fn_id": 5,
+      "mode": "direct",
+      "is_async": false,
+      "has_ctx": false,
+      "duration_millis": false,
+      "params": [{"name": "req", "type": {"kind": "record", "name": "HashRequest"}}],
+      "return_type": {"kind": "record", "name": "HashResponse"},
+      "error_type": "",
+      "callback_param": "",
+      "callback_type": ""
+    },
+    {
+      "name": "tokenize_text",
+      "fn_id": 6,
+      "mode": "direct",
+      "is_async": false,
+      "has_ctx": false,
+      "duration_millis": false,
+      "params": [{"name": "req", "type": {"kind": "record", "name": "TokenizeRequest"}}],
+      "return_type": {"kind": "record", "name": "TokenizeResponse"},
+      "error_type": "",
+      "callback_param": "",
+      "callback_type": ""
+    },
+    {
+      "name": "stream_bytes",
+      "fn_id": 7,
+      "mode": "streaming",
+      "is_async": false,
+      "has_ctx": false,
+      "duration_millis": false,
+      "params": [{"name": "total_bytes", "type": {"kind": "i32"}}, {"name": "chunk_size", "type": {"kind": "i32"}}],
+      "return_type": {"kind": "bytes"},
+      "error_type": "String",
+      "callback_param": "",
+      "callback_type": ""
+    },
+    {
+      "name": "stream_with_retained_state",
+      "fn_id": 8,
+      "mode": "streaming",
+      "is_async": false,
+      "has_ctx": false,
+      "duration_millis": false,
+      "params": [{"name": "total_bytes", "type": {"kind": "i32"}}, {"name": "chunk_size", "type": {"kind": "i32"}}, {"name": "retained_bytes", "type": {"kind": "i32"}}],
+      "return_type": {"kind": "bytes"},
+      "error_type": "String",
+      "callback_param": "",
+      "callback_type": ""
+    },
+    {
+      "name": "single_shot_bytes",
+      "fn_id": 9,
+      "mode": "framed",
+      "is_async": false,
+      "has_ctx": false,
+      "duration_millis": false,
+      "params": [{"name": "total_bytes", "type": {"kind": "i32"}}],
+      "return_type": {"kind": "bytes"},
+      "error_type": "String",
+      "callback_param": "",
+      "callback_type": ""
+    },
+    {
+      "name": "invoke_host_callbacks",
+      "fn_id": 10,
+      "mode": "framed",
+      "is_async": true,
+      "has_ctx": false,
+      "duration_millis": false,
+      "params": [{"name": "key", "type": {"kind": "string"}}, {"name": "count", "type": {"kind": "i32"}}],
+      "return_type": {"kind": "string"},
+      "error_type": "String",
+      "callback_param": "callback",
+      "callback_type": "HostCallback"
+    },
+    {
+      "name": "invoke_host_callback_with_recovery",
+      "fn_id": 11,
+      "mode": "framed",
+      "is_async": true,
+      "has_ctx": false,
+      "duration_millis": false,
+      "params": [{"name": "key", "type": {"kind": "string"}}],
+      "return_type": {"kind": "string"},
+      "error_type": "String",
+      "callback_param": "callback",
+      "callback_type": "HostCallback"
+    },
+    {
+      "name": "panic_on_resume",
+      "fn_id": 12,
+      "mode": "streaming",
+      "is_async": false,
+      "has_ctx": false,
+      "duration_millis": false,
+      "params": [],
+      "return_type": {"kind": "bytes"},
+      "error_type": "String",
+      "callback_param": "",
+      "callback_type": ""
+    }
+  ]
+}

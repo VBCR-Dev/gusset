@@ -1,10 +1,6 @@
 //! Yield-resume streaming, foreign callback interface, and panic-on-resume
 //! continuations demonstrating non-blocking Rust workers over Gusset.
 
-use crate::scaffolding_gen::{
-    IFACE_ID_HOSTCALLBACK, METHOD_ID_HOSTCALLBACK_ON_CALL, STATUS_SUCCESS, read_string, write_i32,
-    write_string, write_u8,
-};
 use gusset_core::alloc::{count_buffer_alloc, count_buffer_dealloc};
 use gusset_core::{Continuation, JobContext, JobOutput, TurnOutput};
 
@@ -126,62 +122,34 @@ pub fn single_shot_bytes(total_bytes: i32) -> Result<TurnOutput, String> {
     Ok(TurnOutput::Final(JobOutput::Bytes(data)))
 }
 
-struct CallbackLoopCont {
+#[uniffi::export]
+pub async fn invoke_host_callbacks(
+    callback: impl HostCallback,
     key: String,
-    remaining: i32,
-    seq: i32,
-    last_reply: String,
-}
-
-impl CallbackLoopCont {
-    fn make_host_call(self) -> TurnOutput {
-        let mut args = Vec::with_capacity(self.key.len() + 8);
-        write_string(&mut args, &self.key);
-        write_i32(&mut args, self.seq);
-        TurnOutput::HostCall {
-            iface_id: IFACE_ID_HOSTCALLBACK,
-            method_id: METHOD_ID_HOSTCALLBACK_ON_CALL,
-            args,
-            next: Box::new(self),
-        }
-    }
-}
-
-impl Continuation for CallbackLoopCont {
-    fn resume(
-        mut self: Box<Self>,
-        ctx: &JobContext,
-        mut input: &[u8],
-    ) -> Result<TurnOutput, String> {
-        ctx.check()?;
-        self.last_reply = read_string(&mut input)?;
-        self.remaining -= 1;
-        self.seq += 1;
-        if self.remaining <= 0 {
-            let mut out = Vec::with_capacity(self.last_reply.len() + 8);
-            write_u8(&mut out, STATUS_SUCCESS);
-            write_string(&mut out, &self.last_reply);
-            return Ok(TurnOutput::Final(JobOutput::Bytes(out)));
-        }
-        Ok((*self).make_host_call())
-    }
-}
-
-#[uniffi::export(framed, returns = "String")]
-pub fn invoke_host_callbacks(key: String, count: i32) -> Result<TurnOutput, String> {
+    count: i32,
+) -> Result<String, String> {
     if count <= 0 {
-        let mut out = Vec::with_capacity(8);
-        write_u8(&mut out, STATUS_SUCCESS);
-        write_string(&mut out, "");
-        return Ok(TurnOutput::Final(JobOutput::Bytes(out)));
+        return Ok(String::new());
     }
-    let cont = CallbackLoopCont {
-        key,
-        remaining: count,
-        seq: 0,
-        last_reply: String::new(),
-    };
-    Ok(cont.make_host_call())
+    let mut last_reply = String::new();
+    for seq in 0..count {
+        last_reply = callback.on_call(key.clone(), seq).await?;
+    }
+    Ok(last_reply)
+}
+
+#[uniffi::export]
+pub async fn invoke_host_callback_with_recovery(
+    callback: impl HostCallback,
+    key: String,
+) -> Result<String, String> {
+    match callback.on_call(key.clone(), 0).await {
+        Ok(v) => Ok(format!("ok:{v}")),
+        Err(err) => {
+            let fallback = callback.on_call(format!("fallback:{key}"), 1).await?;
+            Ok(format!("recovered({err})->{fallback}"))
+        }
+    }
 }
 
 struct PanicOnResumeCont;
