@@ -57,6 +57,7 @@ for sha in "${commits[@]}"; do
   fi
 done
 
+# A Go test cannot define the ABI version, only name it.
 diff_text="$(git diff -U0 "${BASE_REF}...${HEAD_REF}" -- .)"
 breaking_reasons=()
 
@@ -77,7 +78,7 @@ if printf '%s\n' "$diff_text" | awk '
 fi
 
 if printf '%s\n' "$diff_text" | awk '
-  /^diff --git / { in_src = ($0 ~ /\.(rs|h|go)$/); next }
+  /^diff --git / { in_src = ($0 ~ /\.(rs|h|go)$/ && $0 !~ /_test\.go$/); next }
   in_src && /^[+-].*[^A-Za-z0-9_]GUSSET_ABI_VERSION([^A-Za-z0-9_]|$)/ { found = 1 }
   END { exit(found ? 0 : 1) }
 '; then
