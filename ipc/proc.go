@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -28,10 +29,7 @@ const defaultCloseBudget = 5 * time.Second
 var errProcClosed error = &remoteError{msg: "gusset: handle closed", base: gusset.ErrClosed}
 
 const (
-	waitDelay        = 500 * time.Millisecond
-	protocolDrain    = 200 * time.Millisecond
-	queuedFrameProbe = 50 * time.Millisecond
-	cancelSendBudget = time.Second
+	waitDelay = 500 * time.Millisecond
 )
 
 // StartOptions configures an individual *Proc started via StartWithOptions.
@@ -47,19 +45,54 @@ type StartOptions struct {
 }
 
 type result struct {
-	out    []byte
-	shmRef *shmRef
-	err    error
+	out        []byte
+	hasSlab    bool
+	slabArena  uint64 // 0 = generation respSlab, >0 = overflow w-<pid>-<slabArena>.shm
+	slabOffset uint64
+	slabLen    uint64
+	err        error
 }
 
 type ticketState struct {
-	res       *result
-	waiter    chan result
+	res       result
+	hasRes    bool
+	ch        chan result
+	waiting   bool
 	abandoned bool
 	cancelled bool
 	// tempBuf is an internal shm buffer created when bridging a *gusset.Buffer
-	// input; freed once the ticket finishes, is abandoned, or the Proc closes.
+	// or foreign *Buffer input; freed once the ticket finishes, is abandoned,
+	// or the Proc closes.
 	tempBuf *Buffer
+}
+
+var ticketPool = sync.Pool{
+	New: func() any {
+		return &ticketState{
+			ch: make(chan result, 1),
+		}
+	},
+}
+
+func getTicketState(tempBuf *Buffer) *ticketState {
+	ts := ticketPool.Get().(*ticketState)
+	ts.res = result{}
+	ts.hasRes = false
+	ts.waiting = false
+	ts.abandoned = false
+	ts.cancelled = false
+	ts.tempBuf = tempBuf
+	return ts
+}
+
+func putTicketState(ts *ticketState) {
+	ts.res = result{}
+	ts.hasRes = false
+	ts.waiting = false
+	ts.abandoned = false
+	ts.cancelled = false
+	ts.tempBuf = nil
+	ticketPool.Put(ts)
 }
 
 // Proc is the out-of-process Handle: the Caller and BufferCaller contract
@@ -67,15 +100,22 @@ type ticketState struct {
 type Proc struct {
 	cmd    *exec.Cmd
 	stdin  *os.File
-	rd     *os.File // data/protocol pipe read end
+	rd     *os.File // protocol handshake pipe read end
 	ctrlRd *os.File // dedicated control/telemetry pipe read end
 	sem    chan struct{}
 
-	shm     *shmPool
-	ownShm  bool   // true when Proc owns shm and closes it on Close/exit
-	wPrefix string // "w-<pid>-" prefix for cleaning worker-created shm files
+	shm      *shmPool
+	ownShm   bool   // true when Proc owns shm and closes it on Close/exit
+	wPrefix  string // "w-<pid>-" prefix for cleaning worker-created overflow files
+	ring     *shmRing
+	respSlab *respSlab
+	reqDB    *doorbell
+	respDB   *doorbell
 
-	writeMu chan struct{}
+	reqMu          sync.Mutex
+	ringClosed     bool
+	respMu         sync.Mutex
+	respRingClosed bool
 
 	mu       sync.Mutex
 	next     uint64
@@ -166,17 +206,71 @@ func start(
 		_ = stdin.Close()
 		return nil, err
 	}
+
+	genID := shm.genSeq.Add(1)
+	ringFile := fmt.Sprintf("ring-%d.shm", genID)
+	ring, err := createShmRing(shm.dir, ringFile)
+	if err != nil {
+		_ = rd.Close()
+		_ = wr.Close()
+		_ = ctrlRd.Close()
+		_ = ctrlWr.Close()
+		_ = stdin.Close()
+		return nil, err
+	}
+	respSlabFile := fmt.Sprintf("w-slab-%d.shm", genID)
+	rslab, err := createRespSlab(shm.dir, respSlabFile, ring)
+	if err != nil {
+		ring.close(true)
+		_ = rd.Close()
+		_ = wr.Close()
+		_ = ctrlRd.Close()
+		_ = ctrlWr.Close()
+		_ = stdin.Close()
+		return nil, err
+	}
+	reqDB, reqChild, err := newDoorbellPair("req")
+	if err != nil {
+		rslab.detachRing()
+		ring.close(true)
+		_ = rd.Close()
+		_ = wr.Close()
+		_ = ctrlRd.Close()
+		_ = ctrlWr.Close()
+		_ = stdin.Close()
+		return nil, err
+	}
+	respDB, respChild, err := newDoorbellPair("resp")
+	if err != nil {
+		_ = reqDB.Close()
+		_ = reqChild.Close()
+		rslab.detachRing()
+		ring.close(true)
+		_ = rd.Close()
+		_ = wr.Close()
+		_ = ctrlRd.Close()
+		_ = ctrlWr.Close()
+		_ = stdin.Close()
+		return nil, err
+	}
+
 	if cmd.Env == nil {
 		cmd.Env = os.Environ()
 	}
 	protoFD := 3 + len(cmd.ExtraFiles)
 	ctrlFD := protoFD + 1
+	reqDoorFD := protoFD + 2
+	respDoorFD := protoFD + 3
+
 	cmd.Env = replaceEnv(cmd.Env, EnvProtocolFD, strconv.Itoa(protoFD))
 	cmd.Env = replaceEnv(cmd.Env, EnvControlFD, strconv.Itoa(ctrlFD))
-	if shm != nil {
-		cmd.Env = replaceEnv(cmd.Env, EnvShmDir, shm.dir)
-	}
-	cmd.ExtraFiles = append(cmd.ExtraFiles, wr, ctrlWr)
+	cmd.Env = replaceEnv(cmd.Env, EnvShmDir, shm.dir)
+	cmd.Env = replaceEnv(cmd.Env, envRingFile, ringFile)
+	cmd.Env = replaceEnv(cmd.Env, envRespSlabFile, respSlabFile)
+	cmd.Env = replaceEnv(cmd.Env, envReqDoorbellFD, strconv.Itoa(reqDoorFD))
+	cmd.Env = replaceEnv(cmd.Env, envRespDoorbellFD, strconv.Itoa(respDoorFD))
+
+	cmd.ExtraFiles = append(cmd.ExtraFiles, wr, ctrlWr, reqChild, respChild)
 	if cmd.WaitDelay == 0 {
 		cmd.WaitDelay = waitDelay
 	}
@@ -184,7 +278,13 @@ func start(
 	err = cmd.Start()
 	_ = wr.Close()
 	_ = ctrlWr.Close()
+	_ = reqChild.Close()
+	_ = respChild.Close()
 	if err != nil {
+		_ = reqDB.Close()
+		_ = respDB.Close()
+		rslab.detachRing()
+		ring.close(true)
 		_ = rd.Close()
 		_ = ctrlRd.Close()
 		_ = stdin.Close()
@@ -213,6 +313,10 @@ func start(
 		_ = ctrlRd.Close()
 		_ = stdin.Close()
 		_ = cmd.Wait()
+		_ = reqDB.Close()
+		_ = respDB.Close()
+		rslab.detachRing()
+		ring.close(true)
 		return nil, fmt.Errorf("ipc: worker handshake: %w", err)
 	}
 
@@ -230,8 +334,11 @@ func start(
 		shm:         shm,
 		ownShm:      ownShm,
 		wPrefix:     wPrefix,
-		writeMu:     make(chan struct{}, 1),
-		tickets:     make(map[uint64]*ticketState),
+		ring:        ring,
+		respSlab:    rslab,
+		reqDB:       reqDB,
+		respDB:      respDB,
+		tickets:     make(map[uint64]*ticketState, h.PoolSize*2),
 		onTelemetry: onTelemetry,
 		readerDone:  make(chan struct{}),
 		controlDone: make(chan struct{}),
@@ -243,7 +350,7 @@ func start(
 		pgid:        pgid,
 	}
 	go p.waitProc()
-	go p.read(br)
+	go p.readRing()
 	go p.readControl()
 	return p, nil
 }
@@ -260,7 +367,7 @@ func (p *Proc) Telemetry() Telemetry {
 }
 
 // readControl reads periodic Telemetry frames from the dedicated control pipe
-// without ever contending with the data pipe reader.
+// without ever contending with the shared-memory data rings.
 func (p *Proc) readControl() {
 	defer close(p.controlDone)
 	defer func() { _ = p.ctrlRd.Close() }()
@@ -288,29 +395,11 @@ func (p *Proc) waitProc() {
 	p.waitErr = err
 	p.mu.Unlock()
 	close(p.procExited)
-
-	seen := p.frames.Load()
-	timer := time.NewTimer(protocolDrain)
-	defer timer.Stop()
-	for {
-		select {
-		case <-p.readerDone:
-			p.cleanupWorkerShm()
-			return
-		case <-timer.C:
-		}
-		if n := p.frames.Load(); n != seen {
-			seen = n
-			timer.Reset(protocolDrain)
-			continue
-		}
-		if derr := p.rd.SetReadDeadline(time.Now()); derr != nil {
-			_ = p.rd.Close()
-		}
-		<-p.readerDone
-		p.cleanupWorkerShm()
-		return
-	}
+	// Wake readRing immediately so it drains any final published response slots
+	// and fails remaining in-flight tickets with ErrPoisoned.
+	p.respDB.Signal()
+	<-p.readerDone
+	p.cleanupWorkerShm()
 }
 
 func (p *Proc) cleanupWorkerShm() {
@@ -319,47 +408,188 @@ func (p *Proc) cleanupWorkerShm() {
 	}
 }
 
-func (p *Proc) read(initial *bufio.Reader) {
-	src := &streamSrc{r: p.rd}
-	br := detachBufio(initial, src)
-	var cause error
-	probed := false
-	for {
-		var resp response
-		err := readFrame(br, maxResponseFrame, &resp)
-		if err != nil && !probed && errors.Is(err, os.ErrDeadlineExceeded) {
-			probed = true
-			var incomplete *frameError
-			errors.As(err, &incomplete)
-			br = detachBufio(br, src)
-			if incomplete != nil && len(incomplete.consumed) > 0 {
-				kept := make([]byte, len(incomplete.consumed)+len(src.pending))
-				copy(kept, incomplete.consumed)
-				copy(kept[len(incomplete.consumed):], src.pending)
-				src.pending = kept
+func (p *Proc) releaseResultSlab(res *result) {
+	if !res.hasSlab {
+		return
+	}
+	if res.slabArena == 0 {
+		if res.slabLen > 0 && res.slabLen <= slabArenaSize {
+			p.respSlab.returnBlock(res.slabOffset, sizeToOrder(int(res.slabLen)))
+		}
+		return
+	}
+	if p.shm != nil && p.wPrefix != "" {
+		name := fmt.Sprintf("%s%d.shm", p.wPrefix, res.slabArena)
+		_ = os.Remove(filepath.Join(p.shm.dir, name))
+	}
+}
+
+const (
+	// ringPollBudget is the maximum duration a ring reader polls with
+	// runtime.Gosched() after recent activity before parking on the OS
+	// doorbell (0% CPU when idle).
+	ringPollBudget = 1 * time.Millisecond
+)
+
+// drainRespRingLocked drains all currently published response ring slots while
+// holding p.respMu. If waitTicket != 0 and that ticket completes, its result
+// is returned directly in (got, true, nil) without touching t.ch.
+func (p *Proc) drainRespRingLocked(waitTicket uint64) (got result, found bool, cause error) {
+	if p.respRingClosed {
+		return result{}, false, nil
+	}
+	hdr := p.ring.hdr
+	tail := hdr.respTail.Load()
+	head := hdr.respHead.Load()
+	if tail == head {
+		return result{}, false, nil
+	}
+	if head < tail || head-tail > uint64(ringRespCap) {
+		p.killIfAlive()
+		return result{}, false, errors.New("ipc: response ring index overflow")
+	}
+
+	for tail < head {
+		slot := &p.ring.resp[tail&ringRespMask]
+		ticketID := slot.ticketID
+		var res result
+		var protocolErr error
+		switch slot.status {
+		case respStatusOK:
+			if slot.flags&respFlagHasSlab != 0 {
+				if slot.slabLen > gusset.MaxBufferBytes {
+					protocolErr = fmt.Errorf("ipc: invalid response slab length %d", slot.slabLen)
+				} else {
+					res = result{
+						hasSlab:    true,
+						slabArena:  slot.slabArena,
+						slabOffset: slot.slabOffset,
+						slabLen:    slot.slabLen,
+					}
+				}
+			} else {
+				n := slot.inlineLen
+				if n > maxInlineInput {
+					protocolErr = fmt.Errorf("ipc: invalid inline response length %d", n)
+				} else if n > 0 {
+					out := make([]byte, n)
+					copy(out, slot.inline[:n])
+					res.out = out
+				}
 			}
-			_ = p.rd.SetReadDeadline(time.Now().Add(queuedFrameProbe))
-			continue
+		case respStatusError:
+			res.err = decodeRingError(slot)
+		default:
+			protocolErr = fmt.Errorf("ipc: unknown response status %d", slot.status)
 		}
-		if err != nil {
-			cause = err
+
+		tail++
+		hdr.respTail.Store(tail)
+
+		if protocolErr != nil {
 			p.killIfAlive()
-			break
+			return result{}, false, protocolErr
 		}
-		if !p.deliver(resp) {
-			cause = fmt.Errorf("ipc: worker answered unknown id %d", resp.ID)
+		if waitTicket != 0 && ticketID == waitTicket {
+			if p.claimDirectResult(ticketID, res) {
+				p.frames.Add(1)
+				got = res
+				found = true
+				continue
+			}
+			p.releaseResultSlab(&res)
 			p.killIfAlive()
-			break
+			return result{}, false, fmt.Errorf("ipc: worker answered unknown id %d", ticketID)
+		}
+		if !p.deliverResult(ticketID, res) {
+			p.releaseResultSlab(&res)
+			p.killIfAlive()
+			return result{}, false, fmt.Errorf("ipc: worker answered unknown id %d", ticketID)
 		}
 		p.frames.Add(1)
-		if probed {
-			_ = p.rd.SetReadDeadline(time.Now().Add(queuedFrameProbe))
-		}
 	}
+	return got, found, nil
+}
+
+// claimDirectResult completes waitTicket directly for the caller goroutine
+// without waking a channel. Returns (true, true) when claimed by the direct
+// waiter, (false, true) when the ticket was valid in p.tickets but not waiting
+// (unreachable for direct waiter), or (false, false) for an unknown ticket ID.
+func (p *Proc) claimDirectResult(id uint64, res result) bool {
+	var tempToFree *Buffer
+	p.mu.Lock()
+	t, ok := p.tickets[id]
+	if !ok {
+		p.mu.Unlock()
+		return false
+	}
+	if t.tempBuf != nil {
+		tempToFree = t.tempBuf
+		t.tempBuf = nil
+	}
+	if errors.Is(res.err, gusset.ErrPoisoned) {
+		p.poisoned = true
+		p.notifyRetireLocked("poisoned")
+	}
+	t.waiting = false
+	delete(p.tickets, id)
+	<-p.sem
+	p.mu.Unlock()
+	if tempToFree != nil {
+		_ = tempToFree.Free()
+	}
+	if res.err == nil {
+		putTicketState(t)
+	}
+	return true
+}
+
+func (p *Proc) readRing() {
+	var cause error
+	for {
+		p.respMu.Lock()
+		_, _, ferr := p.drainRespRingLocked(0)
+		if ferr != nil {
+			cause = ferr
+			p.respMu.Unlock()
+			break
+		}
+		if p.exited() || p.ring.hdr.workerClosed.Load() != 0 {
+			_, _, ferr = p.drainRespRingLocked(0)
+			if ferr != nil {
+				cause = ferr
+			}
+			p.respMu.Unlock()
+			break
+		}
+		p.ring.hdr.hostSleeping.Store(1)
+		if p.ring.hdr.respTail.Load() != p.ring.hdr.respHead.Load() || p.exited() || p.ring.hdr.workerClosed.Load() != 0 {
+			p.ring.hdr.hostSleeping.Store(0)
+			p.respMu.Unlock()
+			continue
+		}
+		p.respMu.Unlock()
+
+		if err := p.respDB.Wait(); err != nil {
+			p.ring.hdr.hostSleeping.Store(0)
+			break
+		}
+		p.ring.hdr.hostSleeping.Store(0)
+	}
+
 	_ = p.rd.Close()
 	<-p.procExited
 
+	// Final drain before unmapping the ring.
+	p.respMu.Lock()
+	if cause == nil {
+		_, _, _ = p.drainRespRingLocked(0)
+	}
+	p.respRingClosed = true
+	p.respMu.Unlock()
+
 	var toFree []*Buffer
+	var dropSlabs []result
 	p.mu.Lock()
 	waitErr := p.waitErr
 	if !p.closed {
@@ -370,25 +600,43 @@ func (p *Proc) read(initial *bufio.Reader) {
 			toFree = append(toFree, t.tempBuf)
 			t.tempBuf = nil
 		}
-		if t.waiter != nil {
+		if t.waiting {
 			err := p.dead
 			if err == nil {
 				err = errProcClosed
 			}
-			t.waiter <- result{err: err}
-		}
-		if t.res != nil && !t.abandoned && !p.closed {
+			t.waiting = false
+			delete(p.tickets, id)
+			t.ch <- result{err: err}
 			continue
 		}
-		if t.res != nil && t.res.shmRef != nil && p.shm != nil {
-			_ = os.Remove(p.shm.dir + "/" + t.res.shmRef.File)
+		if t.hasRes && !t.abandoned && !p.closed {
+			continue
+		}
+		if t.hasRes && t.res.hasSlab {
+			dropSlabs = append(dropSlabs, t.res)
 		}
 		delete(p.tickets, id)
 	}
 	p.mu.Unlock()
+
 	for _, b := range toFree {
 		_ = b.Free()
 	}
+	for i := range dropSlabs {
+		p.releaseResultSlab(&dropSlabs[i])
+	}
+
+	// Ensure no concurrent sendRequest or late Buffer.Free can touch the ring
+	// after it is unmapped.
+	p.reqMu.Lock()
+	p.ringClosed = true
+	p.reqMu.Unlock()
+
+	p.respSlab.detachRing()
+	p.ring.close(true)
+	_ = p.reqDB.Close()
+	_ = p.respDB.Close()
 	close(p.readerDone)
 }
 
@@ -447,32 +695,6 @@ func (p *Proc) killTree() {
 	killTree(p.cmd, p.pgid)
 }
 
-type streamSrc struct {
-	pending []byte
-	r       io.Reader
-}
-
-func (s *streamSrc) Read(p []byte) (int, error) {
-	if len(s.pending) > 0 {
-		n := copy(p, s.pending)
-		s.pending = s.pending[n:]
-		return n, nil
-	}
-	return s.r.Read(p)
-}
-
-func detachBufio(br *bufio.Reader, src *streamSrc) *bufio.Reader {
-	if n := br.Buffered(); n > 0 {
-		if peeked, _ := br.Peek(n); len(peeked) > 0 {
-			kept := make([]byte, len(peeked)+len(src.pending))
-			copy(kept, peeked)
-			copy(kept[len(peeked):], src.pending)
-			src.pending = kept
-		}
-	}
-	return bufio.NewReader(src)
-}
-
 func workerExitError(cause, waitErr error) error {
 	state := "exited"
 	if waitErr != nil {
@@ -488,11 +710,11 @@ func workerExitError(cause, waitErr error) error {
 	}
 }
 
-func (p *Proc) deliver(resp response) bool {
+func (p *Proc) deliverResult(ticketID uint64, res result) bool {
 	var tempToFree *Buffer
 	p.mu.Lock()
-	t, ok := p.tickets[resp.ID]
-	if !ok || t.res != nil {
+	t, ok := p.tickets[ticketID]
+	if !ok || t.hasRes {
 		p.mu.Unlock()
 		return false
 	}
@@ -501,31 +723,31 @@ func (p *Proc) deliver(resp response) bool {
 		tempToFree = t.tempBuf
 		t.tempBuf = nil
 	}
-	res := result{out: resp.Out, shmRef: resp.Shm}
-	if resp.Err != nil {
-		res.err = resp.Err.decode()
+	if res.err != nil {
 		if errors.Is(res.err, gusset.ErrPanic) || errors.Is(res.err, gusset.ErrPoisoned) {
 			p.poisoned = true
 			p.notifyRetireLocked("engine poison")
 		}
 	}
-	var dropShm *shmRef
+	var dropSlab bool
 	switch {
 	case t.abandoned:
-		dropShm = res.shmRef
-		delete(p.tickets, resp.ID)
-	case t.waiter != nil:
-		t.waiter <- res
-		delete(p.tickets, resp.ID)
+		dropSlab = res.hasSlab
+		delete(p.tickets, ticketID)
+	case t.waiting:
+		t.waiting = false
+		delete(p.tickets, ticketID)
+		t.ch <- res
 	default:
-		t.res = &res
+		t.res = res
+		t.hasRes = true
 	}
 	p.mu.Unlock()
 	if tempToFree != nil {
 		_ = tempToFree.Free()
 	}
-	if dropShm != nil && p.shm != nil && validateShmName(dropShm.File) == nil {
-		_ = os.Remove(p.shm.dir + "/" + dropShm.File)
+	if dropSlab {
+		p.releaseResultSlab(&res)
 	}
 	return true
 }
@@ -560,7 +782,7 @@ func (p *Proc) Call(ctx context.Context, in []byte) ([]byte, error) {
 }
 
 // CallBuffer submits a shared-memory *Buffer and returns the response as a
-// shared-memory *Buffer (zero base64 JSON copying for large payloads).
+// shared-memory *Buffer (zero-copy over pre-mapped shared-memory slabs).
 func (p *Proc) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 	if p == nil {
 		return nil, gusset.ErrNilHandle
@@ -571,7 +793,7 @@ func (p *Proc) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 	if in == nil {
 		return nil, gusset.ErrNilBuffer
 	}
-	ticket, err := p.Submit(ctx, in)
+	ticket, _, err := p.submitBufferCounted(ctx, in)
 	if err != nil {
 		return nil, err
 	}
@@ -590,58 +812,93 @@ func (p *Proc) Submit(ctx context.Context, in any) (uint64, error) {
 		return 0, gusset.ErrNilContext
 	}
 	id, _, err := p.submitAnyCounted(ctx, in)
+	if err == nil {
+		// Async Submit callers may not call Wait immediately (or may call
+		// Discard); ensure the worker wakes readRing when this ticket finishes.
+		p.respMu.Lock()
+		if !p.respRingClosed {
+			p.ring.hdr.hostSleeping.Store(1)
+			if p.ring.hdr.respTail.Load() != p.ring.hdr.respHead.Load() {
+				p.respDB.Signal()
+			}
+		}
+		p.respMu.Unlock()
+	}
 	return id, err
 }
 
+type submitPayload struct {
+	inline     []byte
+	hasSlab    bool
+	slabArena  uint64
+	slabOffset uint64
+	slabLen    uint64
+	tempBuf    *Buffer
+}
+
 func (p *Proc) submitBytes(ctx context.Context, in []byte) (uint64, error) {
-	id, _, err := p.submitAnyCounted(ctx, in)
+	if len(in) > maxInlineInput {
+		return 0, gusset.ErrInputTooLarge
+	}
+	id, _, err := p.submitPrepared(ctx, submitPayload{inline: in})
 	return id, err
+}
+
+func (p *Proc) submitBufferCounted(ctx context.Context, v *Buffer) (uint64, bool, error) {
+	if v == nil {
+		return 0, true, gusset.ErrNilBuffer
+	}
+	if err := p.refusal(); err != nil {
+		return 0, true, err
+	}
+	var sp submitPayload
+	v.mu.Lock()
+	if v.freed.Load() {
+		v.mu.Unlock()
+		return 0, true, gusset.ErrNilBuffer
+	}
+	if p.shm != nil && v.pool == p.shm && (v.hostSlab || v.mapped) {
+		sp.hasSlab = true
+		sp.slabArena = v.arena
+		sp.slabOffset = v.offset
+		sp.slabLen = uint64(len(v.data))
+		v.mu.Unlock()
+	} else {
+		data := v.data
+		v.mu.Unlock()
+		if len(data) <= maxInlineInput {
+			sp.inline = data
+		} else if p.shm != nil {
+			tb, aerr := p.shm.adoptBytes(data)
+			if aerr != nil {
+				return 0, true, aerr
+			}
+			sp.tempBuf = tb
+			sp.hasSlab = true
+			sp.slabArena = tb.arena
+			sp.slabOffset = tb.offset
+			sp.slabLen = uint64(len(data))
+		} else {
+			return 0, true, gusset.ErrInputTooLarge
+		}
+	}
+	return p.submitPrepared(ctx, sp)
 }
 
 func (p *Proc) submitAnyCounted(ctx context.Context, in any) (id uint64, unsent bool, err error) {
 	if err := p.refusal(); err != nil {
 		return 0, true, err
 	}
-	var (
-		inline  []byte
-		ref     *shmRef
-		tempBuf *Buffer
-	)
+	var sp submitPayload
 	switch v := in.(type) {
 	case nil:
 	case []byte:
 		if len(v) > maxInlineInput {
 			return 0, true, gusset.ErrInputTooLarge
 		}
-		inline = v
+		sp.inline = v
 	case *Buffer:
-		if v == nil {
-			return 0, true, gusset.ErrNilBuffer
-		}
-		v.mu.Lock()
-		if v.freed.Load() {
-			v.mu.Unlock()
-			return 0, true, gusset.ErrNilBuffer
-		}
-		if v.file != "" && p.shm != nil && v.pool == p.shm {
-			ref = &shmRef{File: v.file, Len: len(v.data)}
-			v.mu.Unlock()
-		} else {
-			data := v.data
-			v.mu.Unlock()
-			if len(data) <= maxInlineInput {
-				inline = data
-			} else if p.shm != nil {
-				tb, aerr := p.shm.adoptBytes(data)
-				if aerr != nil {
-					return 0, true, aerr
-				}
-				tempBuf = tb
-				ref = &shmRef{File: tb.file, Len: len(data)}
-			} else {
-				return 0, true, gusset.ErrInputTooLarge
-			}
-		}
+		return p.submitBufferCounted(ctx, v)
 	case *gusset.Buffer:
 		if v == nil {
 			return 0, true, gusset.ErrNilBuffer
@@ -653,7 +910,7 @@ func (p *Proc) submitAnyCounted(ctx context.Context, in any) (id uint64, unsent 
 			}
 			seen = true
 			if len(data) <= maxInlineInput {
-				inline = append([]byte(nil), data...)
+				sp.inline = append([]byte(nil), data...)
 				return nil
 			}
 			if p.shm == nil {
@@ -663,12 +920,14 @@ func (p *Proc) submitAnyCounted(ctx context.Context, in any) (id uint64, unsent 
 			if aerr != nil {
 				return aerr
 			}
-			tempBuf = tb
-			ref = &shmRef{File: tb.file, Len: len(data)}
+			sp.tempBuf = tb
+			sp.hasSlab = true
+			sp.slabArena = tb.arena
+			sp.slabOffset = tb.offset
+			sp.slabLen = uint64(len(data))
 			return nil
 		})
 		if !seen {
-			// Freed, closed or empty: refused as before.
 			return 0, true, gusset.ErrNilBuffer
 		}
 		if rerr != nil {
@@ -677,58 +936,79 @@ func (p *Proc) submitAnyCounted(ctx context.Context, in any) (id uint64, unsent 
 	default:
 		return 0, true, errors.New("gusset: input must be []byte or *Buffer")
 	}
+	return p.submitPrepared(ctx, sp)
+}
 
-	req := request{Op: opSubmit, In: inline, Shm: ref}
-	if err := readContext(ctx, &req); err != nil {
-		if tempBuf != nil {
-			_ = tempBuf.Free()
+type reqCtxMeta struct {
+	flags  uint32
+	opcode uint32
+	trace  [24]byte
+}
+
+func (p *Proc) submitPrepared(ctx context.Context, sp submitPayload) (id uint64, unsent bool, err error) {
+	if err := p.refusal(); err != nil {
+		if sp.tempBuf != nil {
+			_ = sp.tempBuf.Free()
 		}
 		return 0, true, err
+	}
+	var meta reqCtxMeta
+	if err := readContextMeta(ctx, &meta); err != nil {
+		if sp.tempBuf != nil {
+			_ = sp.tempBuf.Free()
+		}
+		return 0, true, err
+	}
+	if sp.hasSlab {
+		meta.flags |= reqFlagHasSlab
 	}
 
 	select {
 	case p.sem <- struct{}{}:
 	case <-ctx.Done():
-		if tempBuf != nil {
-			_ = tempBuf.Free()
+		if sp.tempBuf != nil {
+			_ = sp.tempBuf.Free()
 		}
 		return 0, true, ctx.Err()
 	case <-p.readerDone:
-		if tempBuf != nil {
-			_ = tempBuf.Free()
+		if sp.tempBuf != nil {
+			_ = sp.tempBuf.Free()
 		}
 		return 0, true, p.refusal()
 	}
-	req.TimeoutNS = relativeTimeout(ctx)
+	timeoutNS := relativeTimeout(ctx)
 
 	p.mu.Lock()
 	if err := p.refusalLocked(); err != nil {
 		p.mu.Unlock()
 		<-p.sem
-		if tempBuf != nil {
-			_ = tempBuf.Free()
+		if sp.tempBuf != nil {
+			_ = sp.tempBuf.Free()
 		}
 		return 0, true, err
 	}
 	p.next++
-	req.ID = p.next
-	p.tickets[req.ID] = &ticketState{tempBuf: tempBuf}
+	ticketID := p.next
+	p.tickets[ticketID] = getTicketState(sp.tempBuf)
 	p.mu.Unlock()
 
-	if err := p.send(ctx, &req); err != nil {
+	if err := p.enqueueRequest(ctx, ticketID, timeoutNS, &meta, &sp); err != nil {
 		var toFree *Buffer
 		p.mu.Lock()
-		if t, ok := p.tickets[req.ID]; ok && t.res == nil {
+		if t, ok := p.tickets[ticketID]; ok && !t.hasRes {
 			if t.tempBuf != nil {
 				toFree = t.tempBuf
 				t.tempBuf = nil
 			}
-			if t.waiter != nil {
-				t.waiter <- result{err: err}
-				t.waiter = nil
+			if t.waiting {
+				t.waiting = false
+				delete(p.tickets, ticketID)
+				<-p.sem
+				t.ch <- result{err: err}
+			} else {
+				delete(p.tickets, ticketID)
+				<-p.sem
 			}
-			delete(p.tickets, req.ID)
-			<-p.sem
 		}
 		p.mu.Unlock()
 		if toFree != nil {
@@ -736,9 +1016,6 @@ func (p *Proc) submitAnyCounted(ctx context.Context, in any) (id uint64, unsent 
 		}
 		if cerr := ctx.Err(); cerr != nil {
 			return 0, false, cerr
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			return 0, false, err
 		}
 		select {
 		case <-p.readerDone:
@@ -750,77 +1027,93 @@ func (p *Proc) submitAnyCounted(ctx context.Context, in any) (id uint64, unsent 
 		}
 		return 0, false, err
 	}
-	return req.ID, false, nil
+	return ticketID, false, nil
 }
 
-func (p *Proc) send(ctx context.Context, req *request) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	select {
-	case p.writeMu <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	defer func() { <-p.writeMu }()
-	return p.writeLocked(ctx, req)
-}
-
-var internalWriteDeadline = 24 * time.Hour
-
-func (p *Proc) writeLocked(ctx context.Context, req *request) error {
+func (p *Proc) enqueueRequest(ctx context.Context, ticketID, timeoutNS uint64, meta *reqCtxMeta, sp *submitPayload) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	arm := false
-	if d, ok := ctx.Deadline(); ok {
-		if err := p.stdin.SetWriteDeadline(d); err != nil {
+	p.reqMu.Lock()
+	defer p.reqMu.Unlock()
+	if p.ringClosed {
+		return errProcClosed
+	}
+	hdr := p.ring.hdr
+	head := hdr.reqHead.Load()
+	for head-hdr.reqTail.Load() >= uint64(ringReqCap) {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		arm = true
-	} else if ctx.Done() != nil {
-		if err := p.stdin.SetWriteDeadline(time.Now().Add(internalWriteDeadline)); err != nil {
-			return err
+		if p.exited() || p.ringClosed {
+			return errProcClosed
 		}
-		arm = true
-	}
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	if ctx.Done() != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case <-ctx.Done():
-				_ = p.stdin.SetWriteDeadline(time.Unix(1, 0))
-			case <-stop:
-			}
-		}()
-	}
-	err := writeFrame(p.stdin, req, maxRequestFrame)
-	close(stop)
-	wg.Wait()
-	if arm {
-		_ = p.stdin.SetWriteDeadline(time.Time{})
-	}
-	if err != nil && (ctx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded)) {
-		p.poisonStream()
-		if ctx.Err() != nil {
-			return ctx.Err()
+		p.reqDB.Signal()
+		p.reqMu.Unlock()
+		time.Sleep(50 * time.Microsecond)
+		p.reqMu.Lock()
+		if p.ringClosed {
+			return errProcClosed
 		}
-		return context.DeadlineExceeded
+		head = hdr.reqHead.Load()
 	}
-	return err
+
+	slot := &p.ring.reqs[head&ringReqMask]
+	slot.ticketID = ticketID
+	slot.timeoutNS = timeoutNS
+	slot.op = ringOpSubmit
+	slot.flags = meta.flags
+	slot.opcode = meta.opcode
+	if meta.flags&reqFlagHasTrace != 0 {
+		slot.trace = meta.trace
+	}
+	if sp.hasSlab {
+		slot.inlineLen = 0
+		slot.slabArena = sp.slabArena
+		slot.slabOffset = sp.slabOffset
+		slot.slabLen = sp.slabLen
+	} else {
+		slot.slabArena = 0
+		slot.slabOffset = 0
+		slot.slabLen = 0
+		slot.inlineLen = uint32(len(sp.inline))
+		if len(sp.inline) > 0 {
+			copy(slot.inline[:len(sp.inline)], sp.inline)
+		}
+	}
+	hdr.reqHead.Store(head + 1)
+	if hdr.workerSleeping.Load() != 0 {
+		p.reqDB.Signal()
+	}
+	return nil
 }
 
-func (p *Proc) poisonStream() {
-	p.mu.Lock()
-	if !p.closed {
-		p.poisoned = true
+func (p *Proc) sendCancel(ticketID uint64) {
+	p.reqMu.Lock()
+	defer p.reqMu.Unlock()
+	if p.ringClosed || p.exited() {
+		return
 	}
-	p.notifyRetireLocked("cut frame")
-	p.mu.Unlock()
-	p.closeStdin()
+	hdr := p.ring.hdr
+	head := hdr.reqHead.Load()
+	if head-hdr.reqTail.Load() >= uint64(ringReqCap) {
+		// Ring is momentarily full; signal worker and skip blocking cancel.
+		p.reqDB.Signal()
+		return
+	}
+	slot := &p.ring.reqs[head&ringReqMask]
+	slot.ticketID = ticketID
+	slot.timeoutNS = 0
+	slot.op = ringOpCancel
+	slot.flags = 0
+	slot.inlineLen = 0
+	slot.slabArena = 0
+	slot.slabOffset = 0
+	slot.slabLen = 0
+	hdr.reqHead.Store(head + 1)
+	if hdr.workerSleeping.Load() != 0 {
+		p.reqDB.Signal()
+	}
 }
 
 func (p *Proc) notifyRetireLocked(cause string) {
@@ -871,7 +1164,7 @@ func (p *Proc) armStallLocked() {
 func (p *Proc) stalledLocked() bool {
 	n := 0
 	for _, t := range p.tickets {
-		if t.cancelled && t.res == nil {
+		if t.cancelled && !t.hasRes {
 			n++
 		}
 	}
@@ -942,21 +1235,90 @@ func (p *Proc) waitRaw(ctx context.Context, ticket uint64) (result, error) {
 	case !ok || t.abandoned:
 		p.mu.Unlock()
 		return result{}, gusset.ErrUnknownTicket
-	case t.waiter != nil:
+	case t.waiting:
 		p.mu.Unlock()
 		return result{}, gusset.ErrTicketBusy
-	case t.res != nil:
-		res := *t.res
+	case t.hasRes:
+		res := t.res
 		delete(p.tickets, ticket)
 		p.mu.Unlock()
+		putTicketState(t)
 		return res, nil
 	}
-	ch := make(chan result, 1)
-	t.waiter = ch
+	t.waiting = true
+	ch := t.ch
 	p.mu.Unlock()
 
+	// Fast path: if no other goroutine is currently draining the response ring,
+	// poll respHead directly on the caller goroutine for up to ringPollBudget.
+	// This avoids waking a second OS thread (readRing) and eliminates the t.ch
+	// futex handoff on hot serial calls, keeping host CPU usage to 1 thread.
+	if p.respMu.TryLock() {
+		if !p.respRingClosed && !p.exited() {
+			hdr := p.ring.hdr
+			hdr.hostSleeping.Store(0)
+			done := ctx.Done()
+			var pollStart time.Time
+			for i := 0; ; i++ {
+				if hdr.respTail.Load() != hdr.respHead.Load() {
+					got, found, ferr := p.drainRespRingLocked(ticket)
+					if ferr != nil {
+						hdr.hostSleeping.Store(1)
+						p.respMu.Unlock()
+						p.respDB.Signal()
+						break
+					}
+					if found {
+						if len(p.sem) > 0 {
+							hdr.hostSleeping.Store(1)
+						}
+						p.respMu.Unlock()
+						return got, nil
+					}
+				}
+				if i&63 == 63 {
+					if p.exited() || hdr.workerClosed.Load() != 0 {
+						hdr.hostSleeping.Store(1)
+						p.respMu.Unlock()
+						p.respDB.Signal()
+						break
+					}
+					select {
+					case <-done:
+						hdr.hostSleeping.Store(1)
+						p.respMu.Unlock()
+						goto parkWait
+					default:
+					}
+					if pollStart.IsZero() {
+						pollStart = time.Now()
+					} else if time.Since(pollStart) >= ringPollBudget {
+						hdr.hostSleeping.Store(1)
+						got, found, ferr := p.drainRespRingLocked(ticket)
+						p.respMu.Unlock()
+						if ferr != nil {
+							p.respDB.Signal()
+							break
+						}
+						if found {
+							return got, nil
+						}
+						break
+					}
+					runtime.Gosched()
+				}
+			}
+		} else {
+			p.respMu.Unlock()
+		}
+	}
+
+parkWait:
 	select {
 	case r := <-ch:
+		if r.err == nil {
+			putTicketState(t)
+		}
 		return r, nil
 	case <-ctx.Done():
 	}
@@ -964,20 +1326,19 @@ func (p *Proc) waitRaw(ctx context.Context, ticket uint64) (result, error) {
 	select {
 	case r := <-ch:
 		p.mu.Unlock()
+		if r.err == nil {
+			putTicketState(t)
+		}
 		return r, nil
 	default:
 	}
-	t.waiter = nil
+	t.waiting = false
 	t.abandoned = true
 	t.cancelled = true
 	p.judgeStallLocked()
 	p.mu.Unlock()
 
-	go func() {
-		cctx, cancel := context.WithTimeout(context.Background(), cancelSendBudget)
-		defer cancel()
-		_ = p.send(cctx, &request{Op: opCancel, ID: ticket})
-	}()
+	p.sendCancel(ticket)
 	return result{}, ctx.Err()
 }
 
@@ -990,17 +1351,24 @@ func (p *Proc) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	if r.shmRef != nil {
+	if r.hasSlab {
+		if r.slabArena == 0 {
+			return p.respSlab.readBytes(r.slabOffset, r.slabLen)
+		}
 		if p.shm == nil {
 			return nil, errors.New("ipc: received shm response without shm pool")
 		}
-		return p.shm.readWorkerShmBytes(r.shmRef)
+		return p.shm.readWorkerShmBytes(&shmRef{
+			File: fmt.Sprintf("%s%d.shm", p.wPrefix, r.slabArena),
+			Len:  int(r.slabLen),
+		})
 	}
 	return r.out, nil
 }
 
-// WaitBuffer waits for ticket's result and returns it as a *Buffer (mapped
-// directly from shared memory when large, or Go-heap backed when small).
+// WaitBuffer waits for ticket's result and returns it as a *Buffer (backed
+// directly by the pre-mapped response slab when large, or Go-heap backed when
+// small).
 func (p *Proc) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error) {
 	r, err := p.waitRaw(ctx, ticket)
 	if err != nil {
@@ -1009,11 +1377,17 @@ func (p *Proc) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	if r.shmRef != nil {
+	if r.hasSlab {
+		if r.slabArena == 0 {
+			return p.respSlab.wrapBuffer(p.shm, r.slabOffset, r.slabLen)
+		}
 		if p.shm == nil {
 			return nil, errors.New("ipc: received shm response without shm pool")
 		}
-		return p.shm.openWorkerShm(r.shmRef)
+		return p.shm.openWorkerShm(&shmRef{
+			File: fmt.Sprintf("%s%d.shm", p.wPrefix, r.slabArena),
+			Len:  int(r.slabLen),
+		})
 	}
 	return newHeapBuffer(r.out), nil
 }
@@ -1023,7 +1397,8 @@ func (p *Proc) Discard(ticket uint64) error {
 	if p == nil {
 		return gusset.ErrNilHandle
 	}
-	var dropShm *shmRef
+	var dropRes result
+	var hasDrop bool
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -1034,19 +1409,33 @@ func (p *Proc) Discard(ticket uint64) error {
 	case !ok || t.abandoned:
 		p.mu.Unlock()
 		return gusset.ErrUnknownTicket
-	case t.waiter != nil:
+	case t.waiting:
 		p.mu.Unlock()
 		return gusset.ErrTicketBusy
-	case t.res != nil:
-		dropShm = t.res.shmRef
+	case t.hasRes:
+		dropRes = t.res
+		hasDrop = dropRes.hasSlab
 		delete(p.tickets, ticket)
+		p.mu.Unlock()
+		putTicketState(t)
+		if hasDrop {
+			p.releaseResultSlab(&dropRes)
+		}
+		return nil
 	default:
 		t.abandoned = true
 	}
 	p.mu.Unlock()
-	if dropShm != nil && p.shm != nil && validateShmName(dropShm.File) == nil {
-		_ = os.Remove(p.shm.dir + "/" + dropShm.File)
+	// Ensure readRing wakes to drain and release the semaphore for this
+	// abandoned ticket even if a prior synchronous Call left hostSleeping==0.
+	p.respMu.Lock()
+	if !p.respRingClosed {
+		p.ring.hdr.hostSleeping.Store(1)
+		if p.ring.hdr.respTail.Load() != p.ring.hdr.respHead.Load() {
+			p.respDB.Signal()
+		}
 	}
+	p.respMu.Unlock()
 	return nil
 }
 
@@ -1069,6 +1458,7 @@ func (p *Proc) CloseWithTimeout(budget time.Duration) error {
 		budget = defaultCloseBudget
 	}
 	var toFree []*Buffer
+	var dropSlabs []result
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -1081,16 +1471,18 @@ func (p *Proc) CloseWithTimeout(budget time.Duration) error {
 			toFree = append(toFree, t.tempBuf)
 			t.tempBuf = nil
 		}
-		if t.res != nil {
-			if t.res.shmRef != nil && p.shm != nil && validateShmName(t.res.shmRef.File) == nil {
-				_ = os.Remove(p.shm.dir + "/" + t.res.shmRef.File)
+		if t.hasRes {
+			if t.res.hasSlab {
+				dropSlabs = append(dropSlabs, t.res)
 			}
 			delete(p.tickets, id)
 			continue
 		}
-		if t.waiter != nil {
-			t.waiter <- result{err: errProcClosed}
-			t.waiter = nil
+		if t.waiting {
+			t.waiting = false
+			t.abandoned = true
+			t.ch <- result{err: errProcClosed}
+			continue
 		}
 		t.abandoned = true
 	}
@@ -1098,17 +1490,29 @@ func (p *Proc) CloseWithTimeout(budget time.Duration) error {
 	for _, b := range toFree {
 		_ = b.Free()
 	}
+	for i := range dropSlabs {
+		p.releaseResultSlab(&dropSlabs[i])
+	}
 	defer close(p.closeDone)
+
+	// Signal graceful shutdown to the worker over the ring + doorbell.
+	p.reqMu.Lock()
+	if !p.ringClosed {
+		p.ring.hdr.hostClosed.Store(1)
+		p.reqDB.Signal()
+	}
+	p.reqMu.Unlock()
+	p.closeStdin()
 
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
-	p.closeStdin()
 	select {
 	case <-p.readerDone:
 	case <-timer.C:
 		p.killTree()
 		_ = p.rd.Close()
 		_ = p.ctrlRd.Close()
+		_ = p.respDB.Close()
 		<-p.readerDone
 		p.closeErr = fmt.Errorf("ipc: worker did not exit within %v of Close and was killed", budget)
 	}
@@ -1122,9 +1526,8 @@ func (p *Proc) CloseWithTimeout(budget time.Duration) error {
 	return p.closeErr
 }
 
-func readContext(ctx context.Context, req *request) error {
+func readContextMeta(ctx context.Context, meta *reqCtxMeta) error {
 	if sc, ok := ctx.Value(gusset.SpanContextKey).(gusset.TraceCarrier); ok && sc != nil {
-		var trace [24]byte
 		err := func() (err error) {
 			defer func() {
 				if r := recover(); r != nil {
@@ -1132,21 +1535,22 @@ func readContext(ctx context.Context, req *request) error {
 				}
 			}()
 			tid, sid := sc.TraceID(), sc.SpanID()
-			copy(trace[:16], tid[:])
-			copy(trace[16:], sid[:])
+			copy(meta.trace[:16], tid[:])
+			copy(meta.trace[16:], sid[:])
 			return nil
 		}()
 		if err != nil {
 			return err
 		}
-		req.Trace = &trace
+		meta.flags |= reqFlagHasTrace
 	}
 	if v := ctx.Value(gusset.OpcodeContextKey); v != nil {
 		op, ok := v.(uint32)
 		if !ok {
 			return fmt.Errorf("ipc: opcode context value must be uint32 (gusset.ContextWithOpcode), got %T", v)
 		}
-		req.Opcode = &op
+		meta.opcode = op
+		meta.flags |= reqFlagHasOpcode
 	}
 	return nil
 }
