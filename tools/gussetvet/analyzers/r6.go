@@ -5,6 +5,7 @@ import (
 	"go/token"
 	"go/types"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -690,8 +691,7 @@ func checkReentrantCallbackCall(pass *analysis.Pass, call *ast.CallExpr, activeC
 			if recvObj == nil {
 				return
 			}
-			for i := len(activeCallbacks) - 1; i >= 0; i-- {
-				cb := activeCallbacks[i]
+			for _, cb := range slices.Backward(activeCallbacks) {
 				if cb.bufObj != nil && cb.bufObj == recvObj {
 					pass.Reportf(call.Pos(), "R16: re-entrant %s.%s() inside Buffer.%s callback will deadlock", recvObj.Name(), method, cb.methodName)
 					return

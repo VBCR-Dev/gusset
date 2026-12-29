@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -634,24 +633,6 @@ func packageFiles(ctx *build.Context, dir string) ([]string, error) {
 			files = append(files, filepath.Join(dir, name))
 		}
 	}
-	return files, nil
-}
-
-// siblingCFiles returns the C sources and headers of dir, sorted.
-func siblingCFiles(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("cannot read %s: %w", dir, err)
-	}
-	var files []string
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !analyzers.IsCSource(name) || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
-			continue
-		}
-		files = append(files, filepath.Join(dir, name))
-	}
-	sort.Strings(files)
 	return files, nil
 }
 
