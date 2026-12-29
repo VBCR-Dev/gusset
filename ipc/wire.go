@@ -129,6 +129,7 @@ func satAddU64(a, b uint64) uint64 {
 // a *gusset.Error; without it a cancelled job would stop matching
 // context.Canceled here. Sentinels names every wireSentinels entry the error
 // matched on the worker, so one that wraps several causes keeps them all.
+// Of several *gusset.Error values only the first crosses.
 type wireError struct {
 	Code       int    `json:"code,omitempty"`
 	FFIKind    uint32 `json:"ffi_kind,omitempty"`
