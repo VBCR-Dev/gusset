@@ -15,7 +15,8 @@ import (
 // resultSizes straddle every egress boundary a successful result crosses:
 //
 //	0       an empty result (no buffer at all)
-//	48      a small inline result (historical 64-byte alignment case)
+//	48, 49  small inline results (retained for baseline continuity across the
+//	        historical 48/49B inline boundary and 64-byte alignment case)
 //	80      the largest result carried whole in the completion record
 //	        (INLINE_RESULT_MAX): no gusset_take, no registry buffer
 //	81      the smallest result that is stored and fetched with gusset_take
@@ -28,7 +29,7 @@ import (
 // Each size is a sub-benchmark named "<n>B" so benchstat can compare one size
 // across two recordings (`benchstat -filter '/1024B'`) and a boundary pair
 // side by side (`-col /size`).
-var resultSizes = []int{0, 48, 80, 81, 256, 1024, 4096, 4097}
+var resultSizes = []int{0, 48, 49, 80, 81, 256, 1024, 4096, 4097}
 
 // maxInlineInput is MAX_INLINE_INPUT: the largest input copied during
 // gusset_submit. A request over it must travel in a Rust-owned Buffer.
