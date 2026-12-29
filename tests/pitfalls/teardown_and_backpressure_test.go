@@ -358,10 +358,12 @@ func TestUncollected_MaxUncollectedBackpressureAndLimit(t *testing.T) {
 	}
 
 	const maxUncollected = 5
+	full, observe := uncollectedReaches(maxUncollected)
 	h, err := gusset.Open(
 		gusset.WithPoolSize(2),
 		gusset.WithDiagnosticEngine(),
 		gusset.WithMaxUncollected(maxUncollected),
+		gusset.WithCallObserver(observe),
 	)
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
@@ -380,7 +382,12 @@ func TestUncollected_MaxUncollectedBackpressureAndLimit(t *testing.T) {
 		initialTickets = append(initialTickets, ticket)
 	}
 
-	time.Sleep(100 * time.Millisecond)
+	// The ceiling counts completed results, not submitted tickets.
+	select {
+	case <-full:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%d uncollected results did not land within 30s", maxUncollected)
+	}
 
 	// 1. Attempting 6th submission with a short timeout must block and fail with ErrTooManyUncollected.
 	timeoutCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -731,5 +738,19 @@ func TestUncollected_DeadlineTurnsTheBlockAtTheCeilingIntoErrTooManyUncollected(
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("third Submit = %v, want errors.Is(err, context.DeadlineExceeded)", err)
+	}
+}
+
+// uncollectedReaches returns a call observer and a channel it closes once n
+// completed results sit uncollected on the handle. The observer runs after the
+// result is stored and its permit returned, so a Submit made after the channel
+// closes finds the WithMaxUncollected(n) ceiling reached.
+func uncollectedReaches(n int) (<-chan struct{}, func(gusset.CallStats)) {
+	reached := make(chan struct{})
+	var once sync.Once
+	return reached, func(st gusset.CallStats) {
+		if st.Uncollected >= n {
+			once.Do(func() { close(reached) })
+		}
 	}
 }

@@ -659,10 +659,12 @@ func TestTier5_Adversarial_PanicFirewall_DeepStressAndDropBombs(t *testing.T) {
 // results backpressure mechanism under saturation, cancellation, and discard storms.
 func TestTier5_Adversarial_MaxUncollected_BackpressureDeadlockDefense(t *testing.T) {
 	const maxUncollected = 2
+	full, observe := uncollectedReaches(maxUncollected)
 	h, err := gusset.Open(
 		gusset.WithPoolSize(2),
 		gusset.WithDiagnosticEngine(),
 		gusset.WithMaxUncollected(maxUncollected),
+		gusset.WithCallObserver(observe),
 	)
 	requireNoError(t, err, "gusset.Open")
 	defer h.Close()
@@ -675,11 +677,16 @@ func TestTier5_Adversarial_MaxUncollected_BackpressureDeadlockDefense(t *testing
 	ticket2, err := h.Submit(ctx, []byte{0, 2})
 	requireNoError(t, err, "submit 2")
 
-	// Wait for completions to land in handle completed map
-	time.Sleep(20 * time.Millisecond)
+	// The ceiling counts completed results, not submitted tickets, so the third
+	// Submit is throttled only once both results have landed.
+	select {
+	case <-full:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%d uncollected results did not land within 30s", maxUncollected)
+	}
 
-	// 2. Third submission with tight deadline must be throttled with ErrTooManyUncollected
-	ctxTimeout, cancelTimeout := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	// 2. Third submission with a deadline must be throttled with ErrTooManyUncollected
+	ctxTimeout, cancelTimeout := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	_, errThrottled := h.Submit(ctxTimeout, []byte{0, 3})
 	cancelTimeout()
 
