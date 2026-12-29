@@ -1307,3 +1307,108 @@ func TestWaitInternalFastPathSkipsCancelWhenResultReady(t *testing.T) {
 		}
 	})
 }
+
+func TestCall_AcquiresHandleMutexAtMostTwice(t *testing.T) {
+	t.Run("synchronous Call acquires s.mu at most twice", func(t *testing.T) {
+		h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		ctx := context.Background()
+		// Warm up channel pool and reader.
+		if _, err := h.Call(ctx, []byte{0}); err != nil {
+			t.Fatal(err)
+		}
+
+		var callerLocks int64
+		countHook := func() {
+			var pcs [16]uintptr
+			n := runtime.Callers(2, pcs[:])
+			frames := runtime.CallersFrames(pcs[:n])
+			for {
+				f, more := frames.Next()
+				if strings.Contains(f.Function, "drainPipe") {
+					return
+				}
+				if !more {
+					break
+				}
+			}
+			callerLocks++
+		}
+		h.state.mu.onLock.Store(&countHook)
+		defer h.state.mu.onLock.Store(nil)
+
+		// Mode 9 sleeps 10 ms in the worker so the caller always registers
+		// before deliver runs, exercising the normal (non-fast-race) wait path.
+		if _, err := h.Call(ctx, []byte{9, 1}); err != nil {
+			t.Fatalf("Call(sleep): %v", err)
+		}
+		if callerLocks > 2 {
+			t.Fatalf("synchronous Call acquired s.mu %d times, want <= 2", callerLocks)
+		}
+
+		// Also verify fast noop calls.
+		callerLocks = 0
+		if _, err := h.Call(ctx, []byte{0}); err != nil {
+			t.Fatalf("Call(noop): %v", err)
+		}
+		if callerLocks > 2 {
+			t.Fatalf("fast synchronous Call acquired s.mu %d times, want <= 2", callerLocks)
+		}
+
+		// Also verify synchronous CallBuffer acquires s.mu at most twice.
+		inBuf, err := h.NewBuffer(64 << 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inBuf.Free()
+		if err := inBuf.Write(func(dst []byte) error {
+			dst[0] = 0 // echo
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		callerLocks = 0
+		outBuf, err := h.CallBuffer(ctx, inBuf)
+		if err != nil {
+			t.Fatalf("CallBuffer: %v", err)
+		}
+		_ = outBuf.Free()
+		if callerLocks > 2 {
+			t.Fatalf("synchronous CallBuffer acquired s.mu %d times, want <= 2", callerLocks)
+		}
+	})
+
+	t.Run("maxUncollected backpressure still blocks with ErrTooManyUncollected", func(t *testing.T) {
+		h, err := Open(WithPoolSize(2), WithMaxUncollected(1), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		tk, err := h.Submit(context.Background(), []byte{0})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		discardTestWait(t, h.state, "uncollected completion stored", func() bool {
+			return len(h.state.completed) == 1 && len(h.state.sem) == 0
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if _, err := h.Call(ctx, []byte{0}); !errors.Is(err, ErrTooManyUncollected) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Call at maxUncollected ceiling = %v, want ErrTooManyUncollected + DeadlineExceeded", err)
+		}
+
+		// Collecting the uncollected ticket must allow Call to proceed immediately.
+		if _, err := h.Wait(context.Background(), tk); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		if _, err := h.Call(context.Background(), []byte{0}); err != nil {
+			t.Fatalf("Call after collecting uncollected ticket = %v, want nil", err)
+		}
+	})
+}
