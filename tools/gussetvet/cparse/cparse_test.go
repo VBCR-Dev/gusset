@@ -212,6 +212,16 @@ func TestFallback_FindsCallsInOrdinaryCxx(t *testing.T) {
 		"digit separator":    "constexpr int k = 1'000;\nconstexpr int h = 0xff'ff;\nauto c = u8'a';\nvoid go_t(void *p) { gusset_submit(); std::free(p); }\n",
 		"raw string":         "auto s = R\"(a \" b)\"; auto d = R\"x(\n)\" ')x\";\nvoid go_t(void *p) { gusset_submit(); free(p); }\n",
 		"stray quote":        "using X = int;\n#error don't\nvoid go_t(void *p) { gusset_submit(); free(p); }\n",
+		"move assignment":    "Buf &Buf::operator=(Buf &&o) { gusset_submit(); free(p); return *this; }\n",
+		"braced member init": "Buf::Buf() : a_{1}, n_{0} { gusset_submit(); free(p); }\n",
+		"lambda variable":    "static auto go_t = [](void *p) { gusset_submit(); free(p); };\n",
+		"lambda argument":    "static std::unique_ptr<char, D> g(make(), [](char *p) noexcept { gusset_submit(); free(p); });\n",
+		"specialisation":     "template <> void go_t<Foo>(Foo *p) { gusset_submit(); free(p); }\n",
+		"template default":   "template <class T, int N = 16> void go_t(T *p) { gusset_submit(); free(p); }\n",
+		"macro above":        "using X = int;\nFFI_ATTR(nonnull)\nstatic void go_t(void *p) { gusset_submit(); free(p); }\n",
+		"K&R":                "vendor_t x;\nint go_t(p, n) char *p; int n; { gusset_submit(); free(p); }\n",
+		"struct in params":   "using X = int;\nvoid go_t(struct T { int a; } *p) { gusset_submit(); free(p); }\n",
+		"macro after params": "using X = int;\nvoid go_t(void *p) NOTHROW { gusset_submit(); free(p); }\n",
 		"multi-line macro":   "using X = int;\n#define OPEN(x) \\\n  if (x) {\nvoid go_t(void *p) { gusset_submit(); free(p); }\n",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -220,8 +230,12 @@ func TestFallback_FindsCallsInOrdinaryCxx(t *testing.T) {
 				t.Fatal("cc/v4 parsed this, so the fallback is not under test")
 			}
 			tr := Merge(u).FindTrampolines(map[string]bool{"gusset_submit": true})
-			if len(tr) != 1 || tr[0].Name != "go_t" {
-				t.Errorf("trampolines = %+v, want go_t alone", tr)
+			want := map[string]string{"move assignment": "operator", "braced member init": "Buf", "lambda argument": "g"}[name]
+			if want == "" {
+				want = "go_t"
+			}
+			if len(tr) != 1 || tr[0].Name != want {
+				t.Errorf("trampolines = %+v, want %s alone", tr, want)
 			}
 			if len(u.AllocRefs) != 1 || !strings.Contains(strings.Split(src, "\n")[u.AllocRefs[0].Line-1], "free(p)") {
 				t.Errorf("free references = %+v, want the one call", u.AllocRefs)
@@ -241,6 +255,14 @@ func TestFallback_DeclarationsAreNotUses(t *testing.T) {
   void (*free)(void *);
   auto free() { return 0; }
 };
+template <typename T, int N = 16> class Slab {
+ public:
+  void free(T *p);
+  template <class U = int> U *realloc(U *p, int n);
+};
+extern void
+free (void *p);
+extern void __attribute__((nothrow)) free(void *p);
 `
 	if u := ParsePreamble("x.cc", decls, ParseOptions{}); !u.UsedFallback || len(u.AllocRefs) != 0 {
 		t.Errorf("fallback=%v, declarations reported: %+v", u.UsedFallback, u.AllocRefs)
@@ -251,6 +273,14 @@ func TestFallback_DeclarationsAreNotUses(t *testing.T) {
 		"ops o = {\n.f = free };",
 		"static T x = pick(free);",
 		"using std::free;",
+		"REGISTER_CLEANUP(&free);",
+		"REGISTER_CLEANUP(*free);",
+		"Buf::Buf(void *p) : p_(p), del_(&free) {}",
+		"Buf::Buf(void *p) : p_(p), del_(*free) {}",
+		"std::unique_ptr<char, decltype(&free)> p;",
+		"static G g(make(), [](char *p) mutable { free(p); });",
+		"#ifdef A\n#  define DROP(p) \\\n  free(p)\n#endif",
+		"#\tdefine\tDROP free",
 		"void f(T *p) { return free(p); }",
 		"void f(T *p) { if (p) free(p); else free(p); }",
 		"C::C(T *p) { UNUSED free(p); }",

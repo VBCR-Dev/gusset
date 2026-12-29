@@ -6,11 +6,13 @@
 package cparse
 
 import (
+	"cmp"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -821,11 +823,10 @@ func parseFallback(u *Unit, src string, lineOffset int) {
 	lines := joinDirectives(strings.Split(src, "\n"))
 	for idx, raw := range lines {
 		lineNo := idx + 1 + lineOffset
-		t := strings.TrimSpace(raw)
-		if !strings.HasPrefix(t, "#define ") {
+		rest, ok := defineBody(raw)
+		if !ok {
 			continue
 		}
-		rest := strings.TrimSpace(strings.TrimPrefix(t, "#define "))
 		// Extract macro name (stopping at space or '(')
 		end := 0
 		for end < len(rest) && (isIdentByte(rest[end])) {
@@ -897,11 +898,15 @@ func parseFallback(u *Unit, src string, lineOffset int) {
 		scopes   []scopeKind
 		funcAt   int // len(scopes) outside curFunc's body
 		stmtLine int
+		header   string // the last flushed statement's function name, for K&R C
 	)
+	// Only file, namespace and class scope hold declarations.
+	declScope := func() bool {
+		return !slices.ContainsFunc(scopes, func(k scopeKind) bool { return k != scopeMembers })
+	}
 	flush := func() {
 		for _, t := range pending {
-			// In a declaration, `T *free(...)` and `(*free)(...)` declare a name.
-			if !t.isDecl || slices.Contains(scopes, scopeOther) {
+			if !t.isDecl {
 				emit(t)
 			}
 		}
@@ -930,7 +935,7 @@ func parseFallback(u *Unit, src string, lineOffset int) {
 				}
 				if !(c >= '0' && c <= '9') && !isMemberAccess(before) {
 					if curFunc == "" {
-						pending = append(pending, token{sym: sym, line: lineNo, isDecl: namesDeclaration(before)})
+						pending = append(pending, token{sym: sym, line: lineNo, isDecl: declScope() && namesDeclaration(before, l[j:])})
 					} else if !declaredVoid(before) {
 						emit(token{sym: sym, line: lineNo})
 					}
@@ -941,11 +946,14 @@ func parseFallback(u *Unit, src string, lineOffset int) {
 			switch {
 			case c == '{' && curFunc != "":
 				scopes = append(scopes, scopeOther)
-			case c == '{' && strings.Count(stmt.String(), "(") > strings.Count(stmt.String(), ")"):
-				// A braced argument or default value: the statement goes on.
-				scopes = append(scopes, scopeArgument)
 			case c == '{':
-				kind, fn := classifyBrace(stmt.String())
+				kind, fn := classifyBrace(stmt.String(), header)
+				if kind == scopeArgument {
+					// The statement goes on after the matching '}'.
+					stmt.WriteByte(c)
+					scopes = append(scopes, kind)
+					break
+				}
 				funcAt = len(scopes)
 				if fn != "" {
 					curFunc = fn
@@ -960,7 +968,9 @@ func parseFallback(u *Unit, src string, lineOffset int) {
 				if len(scopes) > 0 {
 					kind = scopes[len(scopes)-1]
 				}
-				if curFunc == "" && kind != scopeArgument {
+				if kind == scopeArgument {
+					stmt.WriteByte(c)
+				} else if curFunc == "" {
 					flush()
 				}
 				if len(scopes) > 0 {
@@ -969,7 +979,12 @@ func parseFallback(u *Unit, src string, lineOffset int) {
 				if curFunc != "" && len(scopes) <= funcAt {
 					curFunc = ""
 				}
+			case c == ';' && len(scopes) > 0 && scopes[len(scopes)-1] == scopeArgument:
+				stmt.WriteByte(' ') // a struct defined in a parameter list
 			case c == ';' && curFunc == "":
+				if fn := guessFuncName(stmt.String()); fn != "" {
+					header = fn
+				}
 				flush()
 			case curFunc == "":
 				stmt.WriteByte(c)
@@ -991,11 +1006,41 @@ const (
 	scopeArgument                  // a braced value inside parentheses
 )
 
+// unnamedFunction is the caller of code whose function the fallback cannot
+// name, so that a trampoline there is still reported.
+const unnamedFunction = "(unnamed function)"
+
+var (
+	// beforeBody matches what stands between a parameter list, or a lambda's
+	// capture, and the code.
+	beforeBody = regexp.MustCompile(`(?:[)\]]|\b(?:const|volatile|noexcept|override|final|mutable|try)|->[^;{}()]*)$`)
+	// memberInit matches a constructor's initializer list cut at `name{`.
+	memberInit = regexp.MustCompile(`\)\s*(?:noexcept\s*)?:[^:](?s:.*)[\w>]$|\)\s*(?:noexcept\s*)?:\s*\w$`)
+)
+
 // classifyBrace says what a '{' after stmt opens, and names the function when
-// it opens a function body. String literals in stmt are already blanked.
-func classifyBrace(stmt string) (scopeKind, string) {
+// it opens a function body. String literals in stmt are already blanked. header
+// is the last declared function: K&R C puts `;` between it and its body.
+func classifyBrace(stmt, header string) (scopeKind, string) {
+	stmt = strings.TrimSpace(dropTemplateHead(stmt))
+	if stmt == "" {
+		return scopeOther, cmp.Or(header, unnamedFunction)
+	}
+	isBody := beforeBody.MatchString(stmt)
+	if strings.Count(stmt, "(") > strings.Count(stmt, ")") {
+		if isBody {
+			return scopeOther, cmp.Or(guessFuncName(stmt), unnamedFunction) // a lambda argument
+		}
+		return scopeArgument, ""
+	}
+	if !isBody && memberInit.MatchString(stmt) {
+		return scopeArgument, "" // C::C() : a{1} {
+	}
 	if fn := guessFuncName(stmt); fn != "" {
 		return scopeOther, fn
+	}
+	if isBody && strings.Contains(stmt, "(") && !strings.HasPrefix(stmt, "extern") {
+		return scopeOther, unnamedFunction
 	}
 	words := scanIdents(stmt)
 	if len(words) == 0 || strings.Contains(stmt, "=") {
@@ -1013,6 +1058,20 @@ func classifyBrace(stmt string) (scopeKind, string) {
 		}
 	}
 	return scopeOther, ""
+}
+
+// defineBody returns what follows `#define` on line, whatever blanks surround
+// the '#' and the word.
+func defineBody(line string) (string, bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(line), "#")
+	if !ok {
+		return "", false
+	}
+	rest, ok = strings.CutPrefix(strings.TrimSpace(rest), "define")
+	if !ok || rest == "" || isIdentByte(rest[0]) {
+		return "", false
+	}
+	return strings.TrimSpace(rest), true
 }
 
 // joinDirectives folds a preprocessor directive's backslash continuations into
@@ -1085,27 +1144,76 @@ var expressionWords = map[string]bool{
 	"sizeof": true, "throw": true, "new": true, "delete": true, "using": true,
 	"co_return": true, "co_yield": true, "co_await": true, "typeid": true,
 	"and": true, "or": true, "not": true, "xor": true, "operator": true,
+	"if": true, "while": true, "for": true, "switch": true, "NULL": true,
+	"true": true, "false": true,
 }
 
-// namesDeclaration reports whether the identifier after before, in text outside
-// every function body, is the name being declared: on the same line it follows a
-// type, any `*` and `&`, or the `(*` of a function pointer. C++ headers always take the
-// fallback, and a class may well have a member of its own called free.
-func namesDeclaration(before string) bool {
+// namesDeclaration reports whether the identifier between before and after, at
+// file, namespace or class scope, is the name being declared: it follows a type
+// and any `*` and `&`, or is the `(*name)(` of a function pointer. C++ headers
+// always take the fallback, and a class may well have its own member called
+// free. Anything unclear is a use: a wrong report is seen, a missed one is not.
+func namesDeclaration(before, after string) bool {
+	before = dropTemplateHead(before)
+	if strings.Contains(before, "=") {
+		return false
+	}
 	trimmed := strings.TrimRight(before, " \t")
 	head := strings.TrimRight(trimmed, " \t*&")
-	if head != trimmed && strings.HasSuffix(head, "(") {
-		// `(*free)(...)` after a type, not the `= (*free)` of an initializer.
-		return !strings.Contains(head, "=")
+	if typ, ok := strings.CutSuffix(head, "("); ok {
+		if ptr := trimmed[len(head):]; !strings.Contains(ptr, "*") || strings.Contains(ptr, "&") {
+			return false // f(free), f(&free)
+		}
+		rest, ok := strings.CutPrefix(strings.TrimSpace(after), ")")
+		return ok && strings.HasPrefix(strings.TrimSpace(rest), "(") &&
+			lastWord(strings.TrimRight(typ, " \t*&>")) != ""
 	}
-	if strings.Contains(head, "=") {
-		return false
+	if at := strings.LastIndex(head, "__attribute__"); at >= 0 && strings.HasSuffix(head, "))") {
+		head = strings.TrimRight(head[:at], " \t*&")
 	}
 	if strings.HasSuffix(head, ">") && !strings.HasSuffix(head, "->") {
 		return true // vector<T> free(...)
 	}
 	w := lastWord(head)
+	if w == "" { // GNU style puts the return type on its own line.
+		w = lastWord(strings.TrimRight(head, " \t\n*"))
+		return isCKeyword(w) && !expressionWords[w]
+	}
 	return isCIdent(w) && !expressionWords[w]
+}
+
+// dropTemplateHead removes access labels and `template <...>` from the front of
+// stmt; a default argument there is no initializer.
+func dropTemplateHead(stmt string) string {
+	for {
+		t := strings.TrimLeft(stmt, " \t\r\n")
+		for _, label := range []string{"public", "protected", "private"} {
+			if rest, ok := strings.CutPrefix(t, label); ok {
+				if rest, ok = strings.CutPrefix(strings.TrimLeft(rest, " \t"), ":"); ok {
+					t = strings.TrimLeft(rest, " \t\r\n")
+				}
+			}
+		}
+		rest, ok := strings.CutPrefix(t, "template")
+		if !ok || !strings.HasPrefix(strings.TrimSpace(rest), "<") {
+			return t
+		}
+		end := -1
+		for i, depth := 0, 0; i < len(rest); i++ {
+			if rest[i] == '<' {
+				depth++
+			} else if rest[i] == '>' {
+				if depth--; depth == 0 {
+					end = i + 1
+					break
+				}
+			}
+		}
+		if end < 0 {
+			return t
+		}
+		stmt = rest[end:]
+	}
 }
 
 // notFunctionNames precede a parenthesis in a declaration without naming it.
@@ -1114,25 +1222,77 @@ var notFunctionNames = map[string]bool{
 	"noexcept": true, "explicit": true, "requires": true, "__extension__": true,
 }
 
-// guessFuncName returns the name before the first parenthesis of stmt that
-// could be a parameter list, or "".
+// afterParams can follow a parameter list. Another word there means that the
+// parentheses belong to a macro, as in `ATTR(x) void f(void)`, or to K&R C.
+var afterParams = map[string]bool{
+	"const": true, "volatile": true, "noexcept": true, "override": true,
+	"final": true, "try": true, "requires": true, "throw": true, "mutable": true,
+	"__attribute__": true, "asm": true, "__asm__": true,
+}
+
+// guessFuncName returns the name of the function stmt declares, or "".
 func guessFuncName(stmt string) string {
+	stmt = dropTemplateHead(stmt)
+	first, name := "", ""
 	depth := 0
 	for i := 0; i < len(stmt); i++ {
 		switch stmt[i] {
 		case '(':
 			if depth == 0 {
-				name := lastWord(strings.TrimSpace(stmt[:i]))
-				if isCIdent(name) && !isCKeyword(name) && !notFunctionNames[name] {
-					return name
-				}
+				name = calleeName(stmt[:i])
+				first = cmp.Or(first, name)
 			}
 			depth++
 		case ')':
-			depth--
+			if depth--; depth != 0 || name == "" {
+				continue
+			}
+			rest := strings.TrimSpace(stmt[i+1:])
+			end := 0
+			for end < len(rest) && isIdentByte(rest[end]) {
+				end++
+			}
+			if end == 0 || afterParams[rest[:end]] {
+				return name
+			}
 		}
 	}
-	return ""
+	return first
+}
+
+// calleeName returns the function name that before, the text up to a parameter
+// list, ends in, or "".
+func calleeName(before string) string {
+	before = strings.TrimSpace(before)
+	if lastWord(strings.TrimRight(before, "=<>!+-*/%&|^~[], \t")) == "operator" {
+		return "operator"
+	}
+	if strings.HasSuffix(before, "]") { // auto name = [](...)
+		if at := strings.LastIndex(before, "["); at >= 0 {
+			if v, ok := strings.CutSuffix(strings.TrimSpace(before[:at]), "="); ok {
+				return cmp.Or(lastWord(strings.TrimSpace(v)), unnamedFunction)
+			}
+		}
+		return unnamedFunction
+	}
+	if strings.HasSuffix(before, ">") { // name<T>(...)
+		depth := 0
+		for i := len(before) - 1; i >= 0; i-- {
+			if before[i] == '>' {
+				depth++
+			} else if before[i] == '<' {
+				if depth--; depth == 0 {
+					before = strings.TrimSpace(before[:i])
+					break
+				}
+			}
+		}
+	}
+	name := lastWord(before)
+	if !isCIdent(name) || isCKeyword(name) || notFunctionNames[name] {
+		return ""
+	}
+	return name
 }
 
 // stripCCommentsAndStrings blanks comments and string and character literals,
