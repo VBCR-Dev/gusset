@@ -149,12 +149,12 @@ func TestWaitBuffer_EverySizeIsAlignedAndCorrectWhetherAdoptedOrCopied(t *testin
 			t.Fatal(err)
 		}
 	}
-	// Both arms must have run, or this test proved nothing about one of them.
-	// A result of 4096 bytes is a whole size class and lands on a page-aligned
-	// span, so the adopting arm always runs; the sizes between 64-byte classes
-	// are placed at 16-byte multiples and so exercise the copying arm.
-	if adopted == 0 || copied == 0 {
-		t.Fatalf("adopted %d, copied %d: the sweep did not exercise both arms", adopted, copied)
+	// Every ring completion in 1..=MaxInlineBytes is allocated 64-byte aligned
+	// (deliver aligns 1..=80B inline copies; drainPipe allocates exact aligned
+	// slices via TakeLen for 81..=4096B), so WaitBuffer adopts every size
+	// without falling back to newHeapBuffer.
+	if adopted != MaxInlineBytes || copied != 0 {
+		t.Fatalf("adopted %d, copied %d: expected all %d ring completions to arrive 64-byte aligned", adopted, copied, MaxInlineBytes)
 	}
 	t.Logf("adopted %d sizes, copied %d, of %d", adopted, copied, MaxInlineBytes)
 }
@@ -1029,4 +1029,117 @@ func TestResultSizeBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Regression test: 48B and 4096B ring completions arrive 64-byte aligned with
+// cap == len and independent backing arrays without triggering newHeapBuffer,
+// and pipe-only handles still complete 81..=4096B results via the takeBuf
+// fallback.
+func TestWaitBuffer_RingLengthHintExactAlignedAndPipeFallback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ring 48B and 4096B arrive aligned with cap==len and independent backing", func(t *testing.T) {
+		h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		for _, n := range []int{48, 80, 81, 256, 4096} {
+			in1 := echoInput(n)
+			in2 := echoInput(n)
+			if n > 1 {
+				in2[1] ^= 0x55
+			}
+
+			tk1, err := h.Submit(ctx, in1)
+			if err != nil {
+				t.Fatalf("%dB submit 1: %v", n, err)
+			}
+			held1 := completedData(t, h.state, tk1)
+			if !isAligned64(held1) {
+				t.Fatalf("%dB ring completion arrived unaligned (%#x)", n, dataPtr(held1))
+			}
+			if cap(held1) != n || len(held1) != n {
+				t.Fatalf("%dB ring completion len=%d cap=%d, want %d/%d", n, len(held1), cap(held1), n, n)
+			}
+
+			buf1, err := h.WaitBuffer(ctx, tk1)
+			if err != nil {
+				t.Fatalf("%dB WaitBuffer 1: %v", n, err)
+			}
+			defer buf1.Free()
+			got1 := buf1.Bytes()
+			if buf1.ID() != 0 {
+				t.Fatalf("%dB ID() = %d, want 0", n, buf1.ID())
+			}
+			if dataPtr(got1) != dataPtr(held1) {
+				t.Fatalf("%dB WaitBuffer copied instead of adopting aligned slice (triggered newHeapBuffer)", n)
+			}
+			if !isAligned64(got1) || len(got1) != n || cap(got1) != n {
+				t.Fatalf("%dB got aligned=%v len=%d cap=%d", n, isAligned64(got1), len(got1), cap(got1))
+			}
+			if !bytes.Equal(got1, in1) {
+				t.Fatalf("%dB content mismatch", n)
+			}
+
+			tk2, err := h.Submit(ctx, in2)
+			if err != nil {
+				t.Fatalf("%dB submit 2: %v", n, err)
+			}
+			buf2, err := h.WaitBuffer(ctx, tk2)
+			if err != nil {
+				t.Fatalf("%dB WaitBuffer 2: %v", n, err)
+			}
+			defer buf2.Free()
+			got2 := buf2.Bytes()
+			if dataPtr(got1) == dataPtr(got2) {
+				t.Fatalf("%dB two completions share the same backing array", n)
+			}
+			// Mutating buf1 must not affect buf2.
+			got1[0] ^= 0xFF
+			if !bytes.Equal(got2, in2) {
+				t.Fatalf("%dB mutating first result altered second result", n)
+			}
+		}
+	})
+
+	t.Run("pipe-only fallback completes 81..4096B results", func(t *testing.T) {
+		h, err := Open(WithPoolSize(2), WithDiagnosticEngine(), withPipeOnly())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		if h.state.ring.Attached() {
+			t.Fatal("expected pipe-only handle without ring")
+		}
+
+		for _, n := range []int{81, 256, 1024, MaxInlineBytes} {
+			in := echoInput(n)
+			got, err := h.Call(ctx, in)
+			if err != nil {
+				t.Fatalf("pipe-only Call(%dB): %v", n, err)
+			}
+			if !bytes.Equal(got, in) {
+				t.Fatalf("pipe-only Call(%dB): content mismatch", n)
+			}
+
+			tk, err := h.Submit(ctx, in)
+			if err != nil {
+				t.Fatalf("pipe-only Submit(%dB): %v", n, err)
+			}
+			buf, err := h.WaitBuffer(ctx, tk)
+			if err != nil {
+				t.Fatalf("pipe-only WaitBuffer(%dB): %v", n, err)
+			}
+			if buf.ID() != 0 || !isAligned64(buf.Bytes()) || !bytes.Equal(buf.Bytes(), in) {
+				_ = buf.Free()
+				t.Fatalf("pipe-only WaitBuffer(%dB): id=%d aligned=%v match=%v",
+					n, buf.ID(), isAligned64(buf.Bytes()), bytes.Equal(buf.Bytes(), in))
+			}
+			if err := buf.Free(); err != nil {
+				t.Fatalf("pipe-only Free(%dB): %v", n, err)
+			}
+		}
+	})
 }

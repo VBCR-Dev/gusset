@@ -69,7 +69,10 @@ type CallStats struct {
 	// BufBytes is the live buffer bytes charged against WithBufferBudget
 	// (0 when no buffer budget is configured).
 	BufBytes int64
-	Poisoned bool
+	// ResultBufBytes is the live bytes of Rust-backed result buffers
+	// (WaitBuffer / CallBuffer results with ID() > 0) not yet freed.
+	ResultBufBytes int64
+	Poisoned       bool
 }
 
 func nsToDuration(ns uint64) time.Duration {

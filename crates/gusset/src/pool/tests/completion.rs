@@ -1160,3 +1160,103 @@ fn inline_error_records_carry_small_typed_errors_and_preserve_large_ones() {
         libc::close(r);
     }
 }
+
+/// Non-inline `JobResult::Ok` of 81..=4096 bytes published to the completion
+/// ring carries its byte length in word 1; other non-inline outcomes clear word
+/// 1 to 0 even when reusing a slot; pipe-only records stay 8-byte bare tickets.
+#[test]
+fn ring_non_inline_ok_carries_length_hint_and_clears_on_reuse() {
+    use crate::header::{GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_TAKE_COPY_OUT};
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    let ring = handle.attach_ring().must("attach_ring");
+    let hdr = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE
+            | GUSSET_FLAG_INLINE_COMPLETION
+            | GUSSET_FLAG_TAKE_COPY_OUT,
+        ..Default::default()
+    };
+
+    let mut head = 0u64;
+    let pop_next = |head: &mut u64| {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(words) = ring.pop_for_test(head) {
+                return words;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(30),
+                "timed out waiting for ring completion"
+            );
+            std::thread::yield_now();
+        }
+    };
+
+    // 1. 81B and 4096B Ok results publish length hint in word 1.
+    for size in [INLINE_RESULT_MAX + 1, 256, crate::pool::MAX_INLINE_INPUT] {
+        let mut payload = vec![0xABu8; size];
+        payload[0] = 0; // diagnostic echo
+        let tk = handle.submit(hdr, &payload, 0).must("submit");
+        let words = pop_next(&mut head);
+        assert_eq!(
+            words[0], tk,
+            "non-inline Ok must carry bare ticket in word 0"
+        );
+        assert_eq!(
+            words[1], size as u64,
+            "non-inline Ok of {size}B must carry length hint in word 1"
+        );
+        let stored = handle.take(tk).must("take");
+        match stored {
+            JobResult::Ok(data) => assert_eq!(data.len(), size),
+            other => panic!("expected JobResult::Ok({size}B), got {other:?}"),
+        }
+    }
+
+    // 2. Promoted >4096B result (JobResult::Buffer) must write word 1 == 0,
+    // clearing any stale hint from the reused ring slot.
+    let big_size = crate::pool::MAX_INLINE_INPUT + 1;
+    let mut big = vec![0xCDu8; big_size];
+    big[0] = 0;
+    let (in_id, _) = handle.buf_from_bytes(&big).must("buf_from_bytes");
+    for _ in 0..ring.shared().capacity {
+        let tk = handle.submit(hdr, &[], in_id).must("submit big");
+        let words = pop_next(&mut head);
+        assert_eq!(words[0], tk);
+        assert_eq!(
+            words[1], 0,
+            "promoted buffer completion must clear word 1 to 0 on reused slot"
+        );
+        match handle.take(tk).must("take big") {
+            JobResult::Buffer(out_id) => handle.buf_free(out_id).must("buf_free"),
+            other => panic!("expected JobResult::Buffer, got {other:?}"),
+        }
+    }
+    handle.buf_free(in_id).must("buf_free input");
+
+    handle.close().must("close");
+    // SAFETY: the read end is still owned by this test.
+    unsafe {
+        libc::close(r);
+    }
+
+    // 3. Pipe-only handle writes 8-byte bare tickets (no word 1 hint on pipe).
+    let (r2, w2) = make_pipe();
+    let pipe_handle = Handle::open(1, w2).must("open pipe-only");
+    let mut p1 = vec![0x11u8; INLINE_RESULT_MAX + 1];
+    p1[0] = 0;
+    let mut p2 = vec![0x22u8; 256];
+    p2[0] = 0;
+    let t1 = pipe_handle.submit(hdr, &p1, 0).must("submit pipe 1");
+    let t2 = pipe_handle.submit(hdr, &p2, 0).must("submit pipe 2");
+    assert_eq!(word(&read_exact_fd(r2, 8)), t1);
+    assert_eq!(word(&read_exact_fd(r2, 8)), t2);
+    let _ = pipe_handle.take(t1).must("take pipe 1");
+    let _ = pipe_handle.take(t2).must("take pipe 2");
+    pipe_handle.close().must("close pipe-only");
+    // SAFETY: the read end is still owned by this test.
+    unsafe {
+        libc::close(r2);
+    }
+}
