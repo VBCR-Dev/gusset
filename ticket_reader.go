@@ -1,6 +1,7 @@
 package gusset
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -39,6 +40,12 @@ const ticketReaderSpin = 50 * time.Microsecond
 //
 // It is the ceiling, not a fixed window: see ticketReader.gapEWMA.
 const ticketReaderSpinBusy = 200 * time.Microsecond
+
+// idleGapCutoff separates active call gaps (including millisecond-scale jobs
+// that should park immediately instead of spinning) from idle pauses between
+// bursts. Gaps below idleGapCutoff are folded into gapEWMA (clamped to
+// 4*ticketReaderSpinBusy so switching back to short calls recovers quickly).
+const idleGapCutoff = 10 * time.Millisecond
 
 // slotTelemetry is the worker telemetry of one completion. available is false
 // for a completion that came through the pipe, which carries none.
@@ -105,6 +112,13 @@ type ticketReader struct {
 	readTelemetry bool
 	// lastTelemetry holds the telemetry for the most recently returned record.
 	lastTelemetry slotTelemetry
+	// procsAt tracks the last GOMAXPROCS refresh across both drainPipe and
+	// direct-waiter sessions.
+	procsAt time.Time
+	// takeBuf is a pure byte array (no Go pointers, satisfying cgocheck) pinned
+	// once before any caller can use the handle and unpinned when drainPipe exits.
+	takeBuf    *[MaxInlineBytes]byte
+	takePinner runtime.Pinner
 }
 
 // readOnce behaviours on EAGAIN.
@@ -125,7 +139,10 @@ func (tr *ticketReader) attachRing(r ffi.Ring) error {
 }
 
 func newTicketReader(f *os.File) *ticketReader {
-	tr := &ticketReader{f: f}
+	tr := &ticketReader{
+		f:       f,
+		takeBuf: new([MaxInlineBytes]byte),
+	}
 	if rc, err := f.SyscallConn(); err == nil {
 		tr.rc = rc
 	}
@@ -189,6 +206,201 @@ func (tr *ticketReader) next() (ffi.Record, error) {
 			return ffi.Record{}, err
 		}
 	}
+}
+
+// nextDirect reads the next completion record while a lone caller owns tr.
+// Returns yielded=true when the caller must hand tr back to drainPipe (a
+// second caller submitted, ctx.Done fired, or s.closing closed) before reading
+// another record.
+func (tr *ticketReader) nextDirect(s *handleState, ctx context.Context, gen uint64) (ffi.Record, bool, error) {
+	for {
+		if tr.ringReady() {
+			rec, err := tr.popRing()
+			return rec, false, err
+		}
+		// Whole records already read from the pipe: overflow, or wake tokens.
+		if rec, size, err := tr.parseBuffered(); err != nil {
+			return ffi.Record{}, false, err
+		} else if size > 0 {
+			tr.start += size
+			if rec.Ticket == 0 && !rec.Inline {
+				if tr.tokensOwed > 0 {
+					tr.tokensOwed--
+				}
+				continue
+			}
+			tr.overflowSeen++
+			if tr.readTelemetry {
+				tr.lastTelemetry = slotTelemetry{}
+			}
+			tr.completed()
+			return rec, false, nil
+		}
+		if tr.tokensOwed > 0 {
+			tr.reconcileFailedWakes()
+		}
+		// Bytes are in the pipe, or about to be: take what is there without
+		// blocking. Tokens must not pile up unread, or the pipe would fill.
+		if tr.overflowPending() || tr.tokensOwed > 0 {
+			before := tr.end
+			if err := tr.fillMode(readNow); err != nil {
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					s.pipeDeadlineMu.Lock()
+					wasInt := s.directInterrupted
+					s.directInterrupted = false
+					if wasInt && !s.pipeClosedForDrain.Load() {
+						_ = s.pipe.SetReadDeadline(time.Time{})
+					}
+					s.pipeDeadlineMu.Unlock()
+					if wasInt {
+						return ffi.Record{}, true, nil
+					}
+				}
+				tr.tokensOwed = 0
+				return ffi.Record{}, false, err
+			}
+			if tr.end != before {
+				continue
+			}
+		}
+		if s.shouldYieldDirect(ctx) {
+			return ffi.Record{}, true, nil
+		}
+		yielded, err := tr.waitRingDirect(s, ctx, gen)
+		if err != nil {
+			return ffi.Record{}, false, err
+		}
+		if yielded {
+			return ffi.Record{}, true, nil
+		}
+	}
+}
+
+// waitRingDirect polls the ring for a lone direct caller up to the adaptive
+// serial spin budget, then parks directly on the pipe behind the Dekker
+// waiting flag (OrWaiting(1) before ringReady).
+func (tr *ticketReader) waitRingDirect(s *handleState, ctx context.Context, gen uint64) (bool, error) {
+	if !tr.noSpin {
+		budget := tr.directSpinBudget()
+		if budget > 0 {
+			done := ctx.Done()
+			start := time.Now()
+			for i := 0; ; i++ {
+				if tr.ringReady() || tr.overflowPending() {
+					return false, nil
+				}
+				if i&7 == 7 {
+					if s.directYieldRequested.Load() || s.closed.Load() {
+						return true, nil
+					}
+					if done != nil {
+						select {
+						case <-done:
+							return true, nil
+						default:
+						}
+					}
+					if time.Since(start) >= budget {
+						break
+					}
+				}
+				// In direct mode drainPipe is asleep, so only this caller runs.
+				// Yield when GOMAXPROCS < quietMinProcs so co-located goroutines
+				// keep a P.
+				if !s.quietProcs.Load() {
+					runtime.Gosched()
+				}
+			}
+		}
+	}
+
+	s.pipeDeadlineMu.Lock()
+	if s.shouldYieldDirect(ctx) {
+		s.pipeDeadlineMu.Unlock()
+		return true, nil
+	}
+	s.directActive = true
+	s.directInterrupted = false
+	s.pipeDeadlineMu.Unlock()
+
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			s.interruptDirectGen(gen)
+		})
+	}
+
+	// Dekker barrier: publish waiting bit 0 with sequential consistency before
+	// checking ringReady/overflowPending so no completion can slip past park.
+	tr.ring.OrWaiting(1)
+	var err error
+	if !tr.ringReady() && !tr.overflowPending() {
+		err = tr.fillMode(readPark)
+	}
+	prev := tr.ring.SwapWaiting(0)
+	if prev&1 == 0 {
+		tr.tokensOwed++
+	}
+	if failed := int(prev >> 1); failed > 0 {
+		tr.tokensOwed -= failed
+		if tr.tokensOwed < 0 {
+			tr.tokensOwed = 0
+		}
+	}
+
+	if stopCancel != nil {
+		stopCancel()
+	}
+
+	s.pipeDeadlineMu.Lock()
+	s.directActive = false
+	wasInterrupted := s.directInterrupted
+	s.directInterrupted = false
+	if wasInterrupted && !s.pipeClosedForDrain.Load() {
+		_ = s.pipe.SetReadDeadline(time.Time{})
+	}
+	s.pipeDeadlineMu.Unlock()
+
+	if err != nil {
+		if wasInterrupted && errors.Is(err, os.ErrDeadlineExceeded) {
+			return true, nil
+		}
+		tr.tokensOwed = 0
+		return false, err
+	}
+	tr.drainWakeTokens()
+	if wasInterrupted || s.shouldYieldDirect(ctx) {
+		return true, nil
+	}
+	return false, nil
+}
+
+// drainWakeTokens consumes any leading 8-byte zero wake tokens already buffered
+// in tr.buf so tr.start == tr.end when no overflow records remain.
+func (tr *ticketReader) drainWakeTokens() {
+	for tr.end-tr.start >= 8 {
+		if binary.NativeEndian.Uint64(tr.buf[tr.start:tr.end]) != 0 {
+			break
+		}
+		tr.start += 8
+		if tr.tokensOwed > 0 {
+			tr.tokensOwed--
+		}
+	}
+	if tr.start == tr.end {
+		tr.start = 0
+		tr.end = 0
+	}
+}
+
+// directSpinBudget returns the adaptive serial spin budget for a lone direct
+// waiter: zero when noSpin is set or recent completion gaps exceed
+// ticketReaderSpinBusy (200 us).
+func (tr *ticketReader) directSpinBudget() time.Duration {
+	if tr.noSpin || tr.gapEWMA > ticketReaderSpinBusy {
+		return 0
+	}
+	return min(max(2*tr.gapEWMA, ticketReaderSpin), ticketReaderSpinBusy)
 }
 
 // ringReady reports whether the slot at the reader's position is published.
@@ -258,6 +470,8 @@ func (tr *ticketReader) waitRing() error {
 	}
 	if err != nil {
 		tr.tokensOwed = 0
+	} else {
+		tr.drainWakeTokens()
 	}
 	return err
 }
@@ -414,18 +628,29 @@ func (tr *ticketReader) spinBudget() time.Duration {
 		return 0
 	}
 	if tr.inFlight != nil && tr.inFlight() {
+		if tr.gapEWMA > ticketReaderSpinBusy {
+			return 0
+		}
 		return min(max(2*tr.gapEWMA, ticketReaderSpin), ticketReaderSpinBusy)
+	}
+	if tr.gapEWMA > ticketReaderSpin {
+		return 0
 	}
 	return ticketReaderSpin
 }
 
 // completed stamps a consumed completion and folds the gap since the last
-// one into gapEWMA. Gaps past the busy ceiling are idle time, not job
-// length, and are left out.
+// one into gapEWMA. Active gaps up to idleGapCutoff are folded (clamped at
+// 4*ticketReaderSpinBusy so millisecond-scale calls cross the 200 us park
+// threshold quickly while switching back to short calls still recovers);
+// longer pauses are idle time and are left out.
 func (tr *ticketReader) completed() {
 	now := time.Now()
 	if !tr.lastTicket.IsZero() {
-		if gap := now.Sub(tr.lastTicket); gap < 4*ticketReaderSpinBusy {
+		if gap := now.Sub(tr.lastTicket); gap < idleGapCutoff {
+			if gap > 4*ticketReaderSpinBusy {
+				gap = 4 * ticketReaderSpinBusy
+			}
 			tr.gapEWMA += (gap - tr.gapEWMA) / 8
 		}
 	}

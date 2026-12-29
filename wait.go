@@ -344,6 +344,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		// Context is already done while the ticket is live: abandon without
 		// allocating a wait channel, then ask Rust to stop best-effort.
 		s.markAbandonedLocked(ticket)
+		s.wakeDrainLocked()
 		s.mu.Unlock()
 		if s.enterCgo() {
 			_ = ffi.Cancel(s.ptr, ticket)
@@ -352,9 +353,167 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		return callResult{}, 0, ctxErr
 	}
 
+	if s.tr != nil && s.ringOwner.Load() == ringOwnerIdle && len(s.sem) == 1 && !s.closed.Load() && !s.drainExited.Load() {
+		s.ringOwner.Store(ringOwnerDirect)
+		s.directYieldRequested.Store(false)
+		gen := s.directGen.Add(1)
+		// Mark ticket busy in pending so a concurrent Wait/Discard gets
+		// ErrTicketBusy and waiterParked observes the active waiter.
+		s.pending[ticket] = nil
+		s.mu.Unlock()
+		return s.waitDirect(ctx, ticket, gen)
+	}
+
+	s.wakeDrainLocked()
 	ticketCh := s.waitChanLocked()
 	s.pending[ticket] = ticketCh
 	s.mu.Unlock()
+
+	return s.waitChannel(ctx, ticket, ticketCh)
+}
+
+func (s *handleState) shouldYieldDirect(ctx context.Context) bool {
+	if s.directYieldRequested.Load() || s.closed.Load() {
+		return true
+	}
+	if done := ctx.Done(); done != nil {
+		select {
+		case <-done:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+// waitDirect waits directly on the completion ring and pipe doorbell as the
+// sole consumer of s.tr, avoiding the drainPipe goroutine hop and channel wake.
+// Ownership is handed back to drainPipe immediately if another caller submits
+// concurrently, ctx.Done fires, s.closing closes, or the reader errors.
+func (s *handleState) waitDirect(ctx context.Context, ticket uint64, gen uint64) (callResult, uint64, error) {
+	tr := s.tr
+	for {
+		rec, yielded, err := tr.nextDirect(s, ctx, gen)
+		if err == nil && !yielded {
+			refreshProcs(s, tr)
+			s.inFlightRust.Add(-1)
+
+			if rec.Ticket == ticket {
+				res, takeID, copyData := s.processRecord(tr, rec)
+				if copyData {
+					if len(res.data) > 0 {
+						out := make([]byte, len(res.data))
+						copy(out, res.data)
+						res.data = out
+					} else {
+						res.data = nil
+					}
+				}
+				var tel slotTelemetry
+				if s.observer != nil {
+					tel = tr.lastTelemetry
+				}
+				var stats CallStats
+				var shouldObserve bool
+
+				tr.drainWakeTokens()
+				s.mu.Lock()
+				s.releaseInFlightIDLocked(ticket)
+				delete(s.pending, ticket)
+				if _, ok := s.semTickets[ticket]; ok {
+					delete(s.semTickets, ticket)
+					<-s.sem
+				}
+				if s.observer != nil {
+					stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, false)
+				}
+				if s.directYieldRequested.Load() || s.closed.Load() || s.inFlightRust.Load() > 0 ||
+					len(s.semTickets) > 0 || len(s.pending) > 0 || len(s.abandoned) > 0 ||
+					tr.ringReady() || tr.overflowPending() || tr.start != tr.end {
+					s.ringOwner.Store(ringOwnerDrain)
+					s.signalDrainWake()
+				} else {
+					s.ringOwner.Store(ringOwnerIdle)
+				}
+				s.mu.Unlock()
+
+				if shouldObserve {
+					s.invokeObserver(stats)
+				}
+				if res.err != nil {
+					s.discardTake(takeID)
+					return callResult{}, 0, res.err
+				}
+				return res, takeID, nil
+			}
+
+			// Completion for a different ticket (e.g. previously abandoned or
+			// concurrent async Submit): route through standard delivery.
+			if rec.Inline && s.observer == nil && s.abandonedCount.Load() > 0 {
+				if abandoned, _ := s.consumeAbandoned(rec.Ticket); abandoned {
+					continue
+				}
+			}
+			res, takeID, copyData := s.processRecord(tr, rec)
+			var tel slotTelemetry
+			if s.observer != nil {
+				tel = tr.lastTelemetry
+			}
+			s.deliver(rec.Ticket, res, takeID, tel, copyData)
+			continue
+		}
+
+		if err != nil {
+			// Forward reader error to drainPipe so drainPipe remains the sole
+			// owner of exitDrain, ring.Release, and drainDone.
+			s.mu.Lock()
+			if s.directErr == nil {
+				s.directErr = err
+			}
+			ticketCh := s.waitChanLocked()
+			s.pending[ticket] = ticketCh
+			s.ringOwner.Store(ringOwnerDrain)
+			s.signalDrainWake()
+			s.mu.Unlock()
+			return s.waitChannel(ctx, ticket, ticketCh)
+		}
+
+		if s.closed.Load() {
+			s.mu.Lock()
+			delete(s.pending, ticket)
+			s.markAbandonedLocked(ticket)
+			s.ringOwner.Store(ringOwnerDrain)
+			s.signalDrainWake()
+			s.mu.Unlock()
+			return callResult{}, 0, s.closedErr()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			s.mu.Lock()
+			delete(s.pending, ticket)
+			s.markAbandonedLocked(ticket)
+			s.ringOwner.Store(ringOwnerDrain)
+			s.signalDrainWake()
+			s.mu.Unlock()
+			if s.enterCgo() {
+				_ = ffi.Cancel(s.ptr, ticket)
+				s.cgoMu.RUnlock()
+			}
+			return callResult{}, 0, ctxErr
+		}
+
+		// A second caller submitted concurrently: hand s.tr back to drainPipe
+		// and continue waiting on a result channel.
+		s.mu.Lock()
+		ticketCh := s.waitChanLocked()
+		s.pending[ticket] = ticketCh
+		s.ringOwner.Store(ringOwnerDrain)
+		s.signalDrainWake()
+		s.mu.Unlock()
+		return s.waitChannel(ctx, ticket, ticketCh)
+	}
+}
+
+func (s *handleState) waitChannel(ctx context.Context, ticket uint64, ticketCh chan callResult) (callResult, uint64, error) {
 
 	res, received := s.pollResult(ctx, ticketCh)
 	var closing bool

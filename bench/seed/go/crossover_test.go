@@ -596,6 +596,173 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 	}
 }
 
+// directWakeWorkSizes spans ~10 us through ~1.25 ms on a 2.3 GHz x86-64 host
+// (~10 us, ~60 us, ~125 us, ~519 us, ~1.26 ms) to measure the single-hop direct
+// waiter wake floor and adaptive spin-to-park CPU savings across serial and
+// parallel workloads.
+var directWakeWorkSizes = []uint32{8_000, 48_000, 100_000, 415_000, 1_000_000}
+
+// BenchmarkDirectWake compares RawCgo, default Gusset (SpinBalanced with
+// single-hop direct wake and adaptive spin-to-park), and SpinLowCPU (zero-spin
+// with single-hop direct wake) across 10 us to 1.25 ms serial and parallel
+// workloads, reporting both wall-clock ns/op and process cpu-ns/op.
+func BenchmarkDirectWake(b *testing.B) {
+	names := labelsFor(directWakeWorkSizes)
+
+	b.Run("Serial", func(b *testing.B) {
+		for i, iters := range directWakeWorkSizes {
+			name := names[i]
+
+			b.Run("RawCgo/"+name, func(b *testing.B) {
+				want := Spin(uint64(iters))
+				b.ReportAllocs()
+				b.ResetTimer()
+				startCPU := cpuTimeNS()
+				var acc uint64
+				for j := 0; j < b.N; j++ {
+					got := Spin(uint64(iters))
+					if got != want {
+						b.Fatalf("Spin(%d) = %#x, want %#x", iters, got, want)
+					}
+					acc += got
+				}
+				b.StopTimer()
+				b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
+				runtime.KeepAlive(acc)
+			})
+
+			for _, arm := range []struct {
+				label  string
+				policy gusset.SpinPolicy
+			}{
+				{"Gusset", gusset.SpinBalanced},
+				{"LowCPU", gusset.SpinLowCPU},
+			} {
+				b.Run(arm.label+"/"+name, func(b *testing.B) {
+					h, err := gusset.Open(
+						gusset.WithPoolSize(4),
+						gusset.WithSpinPolicy(arm.policy),
+						gusset.WithDiagnosticEngine(),
+					)
+					if err != nil {
+						b.Fatalf("Open failed: %v", err)
+					}
+					defer h.Close()
+					ctx := context.Background()
+					payload := spinPayload(iters)
+					want := Spin(uint64(iters))
+					// Warm up past initial gapEWMA convergence so steady-state
+					// direct-wait and adaptive thresholds are measured cleanly.
+					for range 8 {
+						warm, err := h.Call(ctx, payload)
+						if err != nil {
+							b.Fatalf("warm-up Call failed: %v", err)
+						}
+						if err := verifySpinResult(warm, want); err != nil {
+							b.Fatalf("warm-up Call parity mismatch: %v", err)
+						}
+					}
+
+					b.ReportAllocs()
+					b.ResetTimer()
+					startCPU := cpuTimeNS()
+					for j := 0; j < b.N; j++ {
+						res, err := h.Call(ctx, payload)
+						if err != nil {
+							b.Fatalf("Call failed: %v", err)
+						}
+						if len(res) != 8 || binary.LittleEndian.Uint64(res) != want {
+							b.Fatalf("Call parity mismatch: %v", verifySpinResult(res, want))
+						}
+					}
+					b.StopTimer()
+					b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
+				})
+			}
+		}
+	})
+
+	b.Run("Parallel", func(b *testing.B) {
+		for i, iters := range directWakeWorkSizes {
+			name := names[i]
+
+			b.Run("RawCgo/"+name, func(b *testing.B) {
+				want := Spin(uint64(iters))
+				before := gusset.Threads()
+				b.ReportAllocs()
+				b.ResetTimer()
+				startCPU := cpuTimeNS()
+				b.RunParallel(func(pb *testing.PB) {
+					var acc uint64
+					for pb.Next() {
+						got := Spin(uint64(iters))
+						if got != want {
+							b.Errorf("Spin(%d) = %#x, want %#x", iters, got, want)
+							return
+						}
+						acc += got
+					}
+					runtime.KeepAlive(acc)
+				})
+				b.StopTimer()
+				b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
+				b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+			})
+
+			for _, arm := range []struct {
+				label  string
+				policy gusset.SpinPolicy
+			}{
+				{"Gusset", gusset.SpinBalanced},
+				{"LowCPU", gusset.SpinLowCPU},
+			} {
+				b.Run(arm.label+"/"+name, func(b *testing.B) {
+					h, err := gusset.Open(
+						gusset.WithPoolSize(poolSize()),
+						gusset.WithSpinPolicy(arm.policy),
+						gusset.WithDiagnosticEngine(),
+					)
+					if err != nil {
+						b.Fatalf("Open failed: %v", err)
+					}
+					defer h.Close()
+					ctx := context.Background()
+					payload := spinPayload(iters)
+					want := Spin(uint64(iters))
+					warm, err := h.Call(ctx, payload)
+					if err != nil {
+						b.Fatalf("warm-up Call failed: %v", err)
+					}
+					if err := verifySpinResult(warm, want); err != nil {
+						b.Fatalf("warm-up Call parity mismatch: %v", err)
+					}
+
+					before := gusset.Threads()
+					b.ReportAllocs()
+					b.ResetTimer()
+					startCPU := cpuTimeNS()
+					b.RunParallel(func(pb *testing.PB) {
+						for pb.Next() {
+							res, err := h.Call(ctx, payload)
+							if err != nil {
+								b.Errorf("Call failed: %v", err)
+								return
+							}
+							if len(res) != 8 || binary.LittleEndian.Uint64(res) != want {
+								b.Errorf("Call parity mismatch: %v", verifySpinResult(res, want))
+								return
+							}
+						}
+					})
+					b.StopTimer()
+					b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
+					b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+				})
+			}
+		}
+	})
+}
+
 // concurrencyLevels returns the deduplicated, ascending sweep: 1, 2, 4, 8, and
 // GOMAXPROCS.
 func concurrencyLevels() []int {

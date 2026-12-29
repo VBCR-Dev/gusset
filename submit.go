@@ -32,7 +32,7 @@ func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error) {
 
 func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 	if len(in) <= MaxInlineBytes {
-		ticket, err := s.submitInput(ctx, in, nil, 0)
+		ticket, err := s.submitInput(ctx, in, nil, 0, true)
 		if err != nil {
 			return nil, err
 		}
@@ -89,7 +89,7 @@ func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) 
 	copy(slice, in)
 	s.cgoMu.RUnlock()
 
-	ticket, err := s.submitInput(ctx, nil, nil, bufID)
+	ticket, err := s.submitInput(ctx, nil, nil, bufID, true)
 	if err != nil {
 		_ = s.bufFree(bufID)
 		s.releaseBudget(charge)
@@ -147,7 +147,7 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 		return nil, errors.New("gusset: buffer is not initialized")
 	}
 	defer runtime.KeepAlive(in)
-	ticket, err := h.state.submitInput(ctx, nil, in, 0)
+	ticket, err := h.state.submitInput(ctx, nil, in, 0, true)
 	if err != nil {
 		runtime.KeepAlive(h)
 		return nil, err
@@ -207,14 +207,14 @@ func (h *Handle) Submit(ctx context.Context, in any) (uint64, error) {
 func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 	switch v := in.(type) {
 	case []byte:
-		return s.submitInput(ctx, v, nil, 0)
+		return s.submitInput(ctx, v, nil, 0, false)
 	case *Buffer:
 		if v == nil {
 			return 0, ErrNilBuffer
 		}
-		return s.submitInput(ctx, nil, v, 0)
+		return s.submitInput(ctx, nil, v, 0, false)
 	case nil:
-		return s.submitInput(ctx, nil, nil, 0)
+		return s.submitInput(ctx, nil, nil, 0, false)
 	default:
 		return 0, errors.New("gusset: input must be []byte or *Buffer")
 	}
@@ -222,8 +222,9 @@ func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 
 // submitInput submits either inline bytes (buf == nil && spillBufID == 0), a
 // caller *Buffer (buf != nil), or an internal auto-spilled Rust buffer ID
-// (spillBufID != 0).
-func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, spillBufID uint64) (uint64, error) {
+// (spillBufID != 0). syncCall is true when the caller will immediately enter
+// waitInternal on the same goroutine (Call, CallBytes, CallBuffer).
+func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, spillBufID uint64, syncCall bool) (uint64, error) {
 	// Closed before poisoned: a poisoned handle that was then closed used to
 	// answer ErrPoisoned, sending a caller whose policy is "on poison, close
 	// and reopen" back to close a handle it had already closed.
@@ -281,10 +282,10 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 		}
 	}
 
-	return s.submitPrepared(ctx, rawInput, bufferID, buf)
+	return s.submitPrepared(ctx, rawInput, bufferID, buf, syncCall)
 }
 
-func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer) (uint64, error) {
+func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer, syncCall bool) (uint64, error) {
 	// Fail fast when the caller's context is already cancelled or expired,
 	// before running caller trace code or touching the semaphore.
 	if err := ctx.Err(); err != nil {
@@ -418,8 +419,14 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 			buf.inFlight.Add(1)
 		}
 	}
+	if s.tr != nil {
+		s.inFlightRust.Add(1)
+	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
+		if s.tr != nil {
+			s.inFlightRust.Add(-1)
+		}
 		if buf != nil && bufferID != 0 {
 			buf.inFlight.Add(-1)
 		}
@@ -465,8 +472,25 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 			s.callTimings[ticket] = callTiming{start: submitStart, semWait: semWait}
 		}
 	}
+	interruptDirect := false
+	if s.tr != nil && !releaseNow {
+		switch s.ringOwner.Load() {
+		case ringOwnerDirect:
+			// A second caller submitted while a lone caller owns s.tr:
+			// request immediate handoff back to drainPipe.
+			s.directYieldRequested.Store(true)
+			interruptDirect = true
+		case ringOwnerIdle:
+			if !syncCall || len(s.sem) > 1 {
+				s.wakeDrainLocked()
+			}
+		}
+	}
 	s.mu.Unlock()
 	s.cgoMu.RUnlock()
+	if interruptDirect {
+		s.interruptDirectAny()
+	}
 	if releaseNow {
 		<-s.sem
 	}
