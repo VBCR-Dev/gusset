@@ -32,7 +32,16 @@ func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error) {
 
 func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 	if len(in) <= MaxInlineBytes {
-		res, takeID, err := s.submitInputAndWait(ctx, in, nil, 0)
+		if s.closed.Load() || s.drainExited.Load() {
+			return nil, s.closedErr()
+		}
+		if s.poisoned.Load() {
+			return nil, errHandlePoisoned
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		res, takeID, err := s.submitPreparedAndWait(ctx, in, 0, nil)
 		return s.finishWait(ctx, res, takeID, err)
 	}
 	return s.callSpill(ctx, in)
@@ -86,7 +95,7 @@ func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) 
 	copy(slice, in)
 	s.cgoMu.RUnlock()
 
-	res, takeID, err := s.submitInputAndWait(ctx, nil, nil, bufID)
+	res, takeID, err := s.submitPreparedAndWait(ctx, nil, bufID, nil)
 	out, waitErr := s.finishWait(ctx, res, takeID, err)
 	_ = s.bufFree(bufID)
 	s.releaseBudget(charge)
@@ -139,7 +148,16 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 		return nil, errors.New("gusset: buffer is not initialized")
 	}
 	defer runtime.KeepAlive(in)
-	res, takeID, err := h.state.submitInputAndWait(ctx, nil, in, 0)
+	rawInput, bufferID, err := h.state.prepareSubmitInput(nil, in, 0)
+	if err != nil {
+		runtime.KeepAlive(h)
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		runtime.KeepAlive(h)
+		return nil, err
+	}
+	res, takeID, err := h.state.submitPreparedAndWait(ctx, rawInput, bufferID, in)
 	out, err := h.state.finishWaitBuffer(ctx, res, takeID, err)
 	if out != nil {
 		out.owner = h
@@ -216,19 +234,18 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 	if err != nil {
 		return 0, err
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	ticket, _, _, _, _, err := s.submitPrepared(ctx, rawInput, bufferID, buf, false)
 	return ticket, err
 }
 
-// submitInputAndWait is the fused synchronous submit-and-register path for
+// submitPreparedAndWait is the fused synchronous submit-and-register path for
 // Call, CallBytes, and CallBuffer. It registers s.pending[ticket] (or claims
 // an already-completed result) inside the same s.mu lock hold that inserts
 // s.semTickets[ticket], avoiding the extra lock acquisition of Wait.
-func (s *handleState) submitInputAndWait(ctx context.Context, raw []byte, buf *Buffer, spillBufID uint64) (callResult, uint64, error) {
-	rawInput, bufferID, err := s.prepareSubmitInput(raw, buf, spillBufID)
-	if err != nil {
-		return callResult{}, 0, err
-	}
+func (s *handleState) submitPreparedAndWait(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer) (callResult, uint64, error) {
 	ticket, ticketCh, res, takeID, done, err := s.submitPrepared(ctx, rawInput, bufferID, buf, true)
 	if err != nil {
 		return callResult{}, 0, err
