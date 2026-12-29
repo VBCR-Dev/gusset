@@ -67,6 +67,112 @@ func TestPersonalityComdatIsRenamedPerEngine(t *testing.T) {
 	}
 }
 
+// TestDuplicateGroupSignatureAndGroupCommonOverlap proves Linux sealing
+// deduplicates --redefine-sym flags when two SHT_GROUP sections share one
+// signature symbol or when one symbol is both an SHT_GROUP signature and an
+// SHN_COMMON symbol, while keeping renamed common symbols global.
+func TestDuplicateGroupSignatureAndGroupCommonOverlap(t *testing.T) {
+	need(t, "cc", "ar", "ld", "objcopy")
+
+	t.Run("duplicate SHT_GROUP signature", func(t *testing.T) {
+		dir := t.TempDir()
+		c1 := filepath.Join(dir, "member1.c")
+		c2 := filepath.Join(dir, "member2.c")
+		o1 := filepath.Join(dir, "member1.o")
+		o2 := filepath.Join(dir, "member2.o")
+		in := filepath.Join(dir, "libdup.a")
+
+		src1 := engineC + `
+__asm__(".section .data.dup1,\"awG\",@progbits,dup_sig\n"
+        ".weak dup_sig\n"
+        ".hidden dup_sig\n"
+        "dup_sig:\n"
+        ".quad 1\n"
+        ".text\n");
+`
+		src2 := `
+__asm__(".section .data.dup2,\"awG\",@progbits,dup_sig\n"
+        ".quad 2\n"
+        ".text\n");
+`
+		if err := os.WriteFile(c1, []byte(src1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(c2, []byte(src2), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(context.Background(), "cc", "-c", "-fPIC", "-o", o1, c1); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(context.Background(), "cc", "-c", "-fPIC", "-o", o2, c2); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(context.Background(), "ar", "rcs", in, o1, o2); err != nil {
+			t.Fatal(err)
+		}
+
+		out := filepath.Join(dir, "sealed.a")
+		if err := seal(in, "ea_", out); err != nil {
+			t.Fatalf("seal archive with duplicate SHT_GROUP signature: %v", err)
+		}
+
+		f, err := elf.Open(extractSingleMember(t, out))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		sigs, err := groupSignatures(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sigs) != 1 || sigs[0] != "dup_sig.ea_" {
+			t.Fatalf("group signatures after seal = %v, want [dup_sig.ea_]", sigs)
+		}
+	})
+
+	t.Run("SHT_GROUP signature and SHN_COMMON overlap", func(t *testing.T) {
+		dir := t.TempDir()
+		src := engineC + `
+__asm__(".comm overlap_sym,8,8\n"
+        ".section .data.overlap,\"awG\",@progbits,overlap_sym,comdat\n"
+        ".quad 0\n"
+        ".text\n");
+`
+		in := archive(t, dir, src)
+		out := filepath.Join(dir, "sealed.a")
+		if err := seal(in, "ea_", out); err != nil {
+			t.Fatalf("seal archive with overlapping SHT_GROUP and SHN_COMMON symbol: %v", err)
+		}
+
+		f, err := elf.Open(extractSingleMember(t, out))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		sigs, err := groupSignatures(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sigs) != 1 || sigs[0] != "overlap_sym.ea_" {
+			t.Fatalf("group signatures after seal = %v, want [overlap_sym.ea_]", sigs)
+		}
+		syms, err := f.Symbols()
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundGlobalCommon := false
+		for _, s := range syms {
+			if s.Name == "overlap_sym.ea_" && s.Section == elf.SHN_COMMON && elf.ST_BIND(s.Info) != elf.STB_LOCAL {
+				foundGlobalCommon = true
+				break
+			}
+		}
+		if !foundGlobalCommon {
+			t.Fatal("renamed common symbol overlap_sym.ea_ did not preserve non-local SHN_COMMON binding")
+		}
+	})
+}
+
 // flagC stands in for an ASan-instrumented engine: the runtime's per-image flag
 // as the instrumentation emits it (a hidden common), and an export returning its
 // address. ENGINE is the export prefix.

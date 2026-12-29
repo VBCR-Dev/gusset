@@ -693,23 +693,44 @@ func TestValidateELFSymbol(t *testing.T) {
 }
 
 func TestLinuxObjcopyArgs(t *testing.T) {
-	args, err := linuxObjcopyArgs("ea_", []string{"DW.ref.rust_eh_personality"}, []string{"helper_common", "___asan_globals_registered"}, "--obj.o")
+	args, err := linuxObjcopyArgs(
+		"ea_",
+		[]string{
+			"DW.ref.rust_eh_personality",
+			"DW.ref.rust_eh_personality",
+			"shared_group_common",
+		},
+		[]string{
+			"helper_common",
+			"helper_common",
+			"shared_group_common",
+			"___asan_globals_registered",
+			"___asan_globals_registered",
+		},
+		"--obj.o",
+	)
 	if err != nil {
 		t.Fatalf("linuxObjcopyArgs: %v", err)
 	}
 	if len(args) < 2 || args[len(args)-2] != "--" || !filepath.IsAbs(args[len(args)-1]) {
 		t.Fatalf("args = %q, want trailing \"--\" followed by absolute obj path", args)
 	}
-	wantSub := []string{
+	counts := make(map[string]int, len(args))
+	for _, a := range args {
+		counts[a]++
+	}
+	wantOnce := []string{
+		"--keep-global-symbol=ea_*",
 		"--redefine-sym=DW.ref.rust_eh_personality=DW.ref.rust_eh_personality.ea_",
 		"--redefine-sym=helper_common=helper_common.ea_",
 		"--keep-global-symbol=helper_common.ea_",
+		"--redefine-sym=shared_group_common=shared_group_common.ea_",
+		"--keep-global-symbol=shared_group_common.ea_",
 		"--keep-global-symbol=___asan_globals_registered",
 	}
-	joined := "\n" + strings.Join(args, "\n") + "\n"
-	for _, w := range wantSub {
-		if !strings.Contains(joined, "\n"+w+"\n") {
-			t.Errorf("args %q missing %q", args, w)
+	for _, w := range wantOnce {
+		if counts[w] != 1 {
+			t.Errorf("flag %q appeared %d times in %q, want 1", w, counts[w], args)
 		}
 	}
 
