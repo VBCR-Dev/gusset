@@ -288,27 +288,23 @@ bench-scaling: linked-target-dir
 	cargo build --locked --release -p gusset
 	CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p ffibench --target-dir bench/seed/rs/target
 	go generate ./internal/ffi
-	@# Repeated, unlike the thread-pressure target's -count=1.
+	@# One transport per file, and one isolated -count=1 process per repetition.
 	@#
-	@# Repetitions of the *same* transport in one process are safe here in a way
-	@# a second transport is not: the peak they inherit is one this transport
-	@# caused, and benchplot takes a median. Without repetitions there is nothing
-	@# to take a median of, and a single unlucky run goes straight into a chart —
-	@# the first recorded sweep had a 2048-concurrency outlier at 4.5s against a
-	@# true value near 0.97s, which would have drawn Gusset as 4.5x slower than
-	@# blocking cgo at high concurrency. It is not.
+	@# Go never destroys an M, so running -count=SCALING_COUNT in a single
+	@# process leaves every thread repetition 1 created in place for repetitions
+	@# 2..N, causing peakDthreads to record 0 on repetitions 2..N.
+	@# RECORD_ISOLATE_REPS=1 spawns SCALING_COUNT separate single-count
+	@# processes per transport (matching ThreadPressure) and assembles them into
+	@# one certified recording with real peakDthreads deltas and repeat-run
+	@# spread.
 	@#
-	@# SCALING_COUNT, not 5. This target was written with -count=5, which is one
-	@# below the threshold named forty lines up: benchstat will not quote a
-	@# confidence interval under 6 samples, and it duly answered
-	@# "need >= 6 samples" for every row of this sweep. A median with no
-	@# dispersion behind it is the defect BENCH_COUNT already exists to prevent,
-	@# reintroduced in the target that was added later.
-	bench/record.sh $(CROSS_DIR)/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+	@# SCALING_COUNT defaults to 6 so benchstat can quote 95% confidence
+	@# intervals (benchstat refuses below 6 samples).
+	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/RawCgo'
-	bench/record.sh $(CROSS_DIR)/scaling-semcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/scaling-semcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/SemCgo'
-	bench/record.sh $(CROSS_DIR)/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
 
 # Raw blocking cgo, native Gusset, and pure-Go Wasm (wazero) on byte-identical

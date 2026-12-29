@@ -6,10 +6,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"math/bits"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -233,6 +235,39 @@ func crossoverPoolSize() int {
 	return n
 }
 
+// isolateCPUTimeNS returns parent-process CPU time (user + system) via
+// syscall.RUSAGE_SELF. IsolateIPC's cpu-ns/op therefore measures parent-process
+// CPU time only and excludes the live worker child process (POSIX
+// RUSAGE_CHILDREN only accrues after a child exits and is reaped).
+func isolateCPUTimeNS() int64 {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		return 0
+	}
+	return ru.Utime.Nano() + ru.Stime.Nano()
+}
+
+// expectedSpinChecksum computes the exact rs_spin / diagnostic mode 11
+// integer loop checksum so IsolateIPC arms verify result parity inside the
+// timed loop just like the in-process crossover baselines.
+func expectedSpinChecksum(iters uint64) uint64 {
+	var acc uint64
+	for i := range iters {
+		acc += (i * i) ^ bits.RotateLeft64(acc, 7)
+	}
+	return acc
+}
+
+func verifySpinResult(res []byte, want uint64) error {
+	if len(res) != 8 {
+		return fmt.Errorf("spin result length = %d, want 8", len(res))
+	}
+	if got := binary.LittleEndian.Uint64(res); got != want {
+		return fmt.Errorf("spin checksum = %#x, want %#x", got, want)
+	}
+	return nil
+}
+
 func startCrossoverProc(b *testing.B, pool int) *Proc {
 	b.Helper()
 	cmd := exec.Command(os.Args[0])
@@ -254,32 +289,46 @@ func startCrossoverProc(b *testing.B, pool int) *Proc {
 
 // BenchmarkCrossoverSerial measures the out-of-process pipe transport
 // (IsolateIPC) on the same spinPayload work sizes as bench/seed/go's serial
-// crossover sweep.
+// crossover sweep. Reported cpu-ns/op reflects parent-process CPU time
+// (syscall.RUSAGE_SELF).
 func BenchmarkCrossoverSerial(b *testing.B) {
 	for _, iters := range crossoverWorkSizes {
 		name := crossoverWorkLabel(iters)
 		b.Run("IsolateIPC/"+name, func(b *testing.B) {
-			p := startCrossoverProc(b, 4)
+			p := startCrossoverProc(b, crossoverPoolSize())
 			ctx := context.Background()
 			payload := spinPayload(iters)
-			if _, err := p.Call(ctx, payload); err != nil {
+			want := expectedSpinChecksum(uint64(iters))
+			warm, err := p.Call(ctx, payload)
+			if err != nil {
 				b.Fatalf("warm-up Call failed: %v", err)
+			}
+			if err := verifySpinResult(warm, want); err != nil {
+				b.Fatalf("warm-up Call parity mismatch: %v", err)
 			}
 
 			b.ReportAllocs()
 			b.ResetTimer()
+			startCPU := isolateCPUTimeNS()
 			for i := 0; i < b.N; i++ {
-				if _, err := p.Call(ctx, payload); err != nil {
+				res, err := p.Call(ctx, payload)
+				if err != nil {
 					b.Fatalf("Call failed: %v", err)
 				}
+				if len(res) != 8 || binary.LittleEndian.Uint64(res) != want {
+					b.Fatalf("Call parity mismatch: %v", verifySpinResult(res, want))
+				}
 			}
+			b.StopTimer()
+			b.ReportMetric(float64(isolateCPUTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 		})
 	}
 }
 
 // BenchmarkCrossoverParallel measures the out-of-process pipe transport
 // (IsolateIPC) under GOMAXPROCS concurrent callers on the same spinPayload work
-// sizes as bench/seed/go's parallel crossover sweep.
+// sizes as bench/seed/go's parallel crossover sweep. Reported cpu-ns/op
+// reflects parent-process CPU time (syscall.RUSAGE_SELF).
 func BenchmarkCrossoverParallel(b *testing.B) {
 	for _, iters := range crossoverWorkSizes {
 		name := crossoverWorkLabel(iters)
@@ -287,23 +336,86 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 			p := startCrossoverProc(b, crossoverPoolSize())
 			ctx := context.Background()
 			payload := spinPayload(iters)
-			if _, err := p.Call(ctx, payload); err != nil {
+			want := expectedSpinChecksum(uint64(iters))
+			warm, err := p.Call(ctx, payload)
+			if err != nil {
 				b.Fatalf("warm-up Call failed: %v", err)
+			}
+			if err := verifySpinResult(warm, want); err != nil {
+				b.Fatalf("warm-up Call parity mismatch: %v", err)
 			}
 
 			before := gusset.Threads()
 			b.ReportAllocs()
 			b.ResetTimer()
+			startCPU := isolateCPUTimeNS()
 			b.RunParallel(func(pb *testing.PB) {
 				for pb.Next() {
-					if _, err := p.Call(ctx, payload); err != nil {
+					res, err := p.Call(ctx, payload)
+					if err != nil {
 						b.Errorf("Call failed: %v", err)
+						return
+					}
+					if len(res) != 8 || binary.LittleEndian.Uint64(res) != want {
+						b.Errorf("Call parity mismatch: %v", verifySpinResult(res, want))
 						return
 					}
 				}
 			})
 			b.StopTimer()
+			b.ReportMetric(float64(isolateCPUTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
+	}
+}
+
+func stripIsolateBenchCPUSuffix(name string) string {
+	idx := strings.LastIndexByte(name, '-')
+	if idx < 0 || idx == len(name)-1 {
+		return name
+	}
+	for _, r := range name[idx+1:] {
+		if r < '0' || r > '9' {
+			return name
+		}
+	}
+	return name[:idx]
+}
+
+func TestIsolateCrossoverCPUMetric(t *testing.T) {
+	cmd := exec.Command(
+		os.Args[0],
+		"-test.run=^$",
+		"-test.bench=^(BenchmarkCrossoverSerial|BenchmarkCrossoverParallel)/IsolateIPC/noop$",
+		"-test.benchtime=1x",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("isolate crossover benchmark failed: %v\n%s", err, out)
+	}
+
+	seen := make(map[string]string)
+	for _, line := range strings.Split(string(out), "\n") {
+		if !strings.HasPrefix(line, "BenchmarkCrossover") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		name := stripIsolateBenchCPUSuffix(fields[0])
+		seen[name] = line
+		if !strings.Contains(line, "cpu-ns/op") {
+			t.Errorf("%s missing cpu-ns/op metric in row: %s", name, line)
+		}
+	}
+
+	for _, want := range []string{
+		"BenchmarkCrossoverSerial/IsolateIPC/noop",
+		"BenchmarkCrossoverParallel/IsolateIPC/noop",
+	} {
+		if _, ok := seen[want]; !ok {
+			t.Errorf("missing expected benchmark arm %s\noutput:\n%s", want, out)
+		}
 	}
 }
