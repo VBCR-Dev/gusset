@@ -314,7 +314,7 @@ pub fn take_panic_location() -> Option<PanicLocation> {
 /// Installs the Gusset global panic hook once (R2).
 ///
 /// Records source location into the current thread's lock-free, allocation-free
-/// thread-local slot when inside a [`PanicGuardScope`], and skips chained hooks
+/// thread-local slot when inside a `PanicGuardScope`, and skips chained hooks
 /// on `"gusset-w"` workers.
 pub fn install_panic_hook() {
     // A `Once`, not a flag swapped before the hook exists: with the flag, a
