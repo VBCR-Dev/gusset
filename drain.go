@@ -220,6 +220,9 @@ func (s *handleState) exitDrain(err error) {
 	s.clearAbandonedLocked()
 	clear(s.callTimings)
 	clear(s.pendingObserve)
+	if s.observer != nil {
+		s.pendingCollect = 0
+	}
 	s.mu.Unlock()
 
 	if exit != nil {
@@ -288,7 +291,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 		var stats CallStats
 		var shouldObserve bool
 		if s.observer != nil {
-			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, heldPermit)
+			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, false)
 		}
 		s.mu.Unlock()
 
@@ -327,11 +330,14 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 		// ticket live with no waiter in between, and a second Wait registered
 		// and parked on a completion that had already been handed out.
 		s.pending[ticket] = nil
+		if s.observer != nil {
+			s.pendingCollect++
+		}
 		ch <- res
 		var stats CallStats
 		var shouldObserve bool
 		if s.observer != nil {
-			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, false)
+			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, true)
 		}
 		s.mu.Unlock()
 		if shouldObserve {
@@ -357,7 +363,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 	var stats CallStats
 	var shouldObserve bool
 	if s.observer != nil {
-		stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, heldPermit)
+		stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, false)
 	}
 	s.mu.Unlock()
 	if heldPermit {
@@ -372,11 +378,19 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 // prepareObservationLocked builds CallStats with live handle gauges while mu
 // is held. If submitInput has not yet registered this ticket in callTimings,
 // it stashes the observation in pendingObserve for submitInput to invoke.
-func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel slotTelemetry, releasingPermit bool) (CallStats, bool) {
+//
+// waited is true when deliver already incremented pendingCollect for this
+// ticket (the waited s.pending[ticket] != nil branch); false for abandoned,
+// unwaited s.completed, and fast-worker pendingObserve completions whose
+// completing permit is still in s.sem and not counted in pendingCollect.
+func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel slotTelemetry, waited bool) (CallStats, bool) {
 	now := time.Now()
-	inFlight := len(s.sem)
-	if releasingPermit && inFlight > 0 {
+	inFlight := len(s.sem) - s.pendingCollect
+	if !waited {
 		inFlight--
+	}
+	if inFlight < 0 {
+		inFlight = 0
 	}
 	stats := CallStats{
 		Ticket:             ticket,
@@ -396,6 +410,7 @@ func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel
 	}
 	if timing, ok := s.callTimings[ticket]; ok {
 		delete(s.callTimings, ticket)
+		stats.SpillDuration = timing.spillDur
 		stats.SemWait = timing.semWait
 		if d := now.Sub(timing.start); d > 0 {
 			stats.TotalDuration = d

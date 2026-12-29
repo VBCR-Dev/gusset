@@ -74,6 +74,11 @@ func (s *handleState) passOnUncollected() {
 // result, and a second Wait read that as "nobody is waiting": it registered and
 // parked, to its deadline or forever, on a completion already handed out.
 func (s *handleState) collectLocked(ticket uint64) uint64 {
+	if s.observer != nil {
+		if ch, ok := s.pending[ticket]; ok && ch == nil && s.pendingCollect > 0 {
+			s.pendingCollect--
+		}
+	}
 	delete(s.pending, ticket)
 	takeID := s.popTakeIDLocked(ticket)
 	s.releaseSemLocked(ticket)

@@ -32,7 +32,7 @@ func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error) {
 
 func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 	if len(in) <= MaxInlineBytes {
-		ticket, err := s.submitInput(ctx, in, nil, 0)
+		ticket, err := s.submitInput(ctx, in, nil, 0, time.Time{}, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -77,6 +77,11 @@ func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) 
 		s.releaseBudget(charge)
 		return nil, errHandlePoisoned
 	}
+	var callStart time.Time
+	var spillDur time.Duration
+	if s.observer != nil {
+		callStart = time.Now()
+	}
 	bufID, slice, err := bufAllocFn(s.ptr, n)
 	if err != nil {
 		s.cgoMu.RUnlock()
@@ -88,8 +93,11 @@ func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) 
 	}
 	copy(slice, in)
 	s.cgoMu.RUnlock()
+	if s.observer != nil {
+		spillDur = time.Since(callStart)
+	}
 
-	ticket, err := s.submitInput(ctx, nil, nil, bufID)
+	ticket, err := s.submitInput(ctx, nil, nil, bufID, callStart, spillDur)
 	if err != nil {
 		_ = s.bufFree(bufID)
 		s.releaseBudget(charge)
@@ -147,7 +155,7 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 		return nil, errors.New("gusset: buffer is not initialized")
 	}
 	defer runtime.KeepAlive(in)
-	ticket, err := h.state.submitInput(ctx, nil, in, 0)
+	ticket, err := h.state.submitInput(ctx, nil, in, 0, time.Time{}, 0)
 	if err != nil {
 		runtime.KeepAlive(h)
 		return nil, err
@@ -207,14 +215,14 @@ func (h *Handle) Submit(ctx context.Context, in any) (uint64, error) {
 func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 	switch v := in.(type) {
 	case []byte:
-		return s.submitInput(ctx, v, nil, 0)
+		return s.submitInput(ctx, v, nil, 0, time.Time{}, 0)
 	case *Buffer:
 		if v == nil {
 			return 0, ErrNilBuffer
 		}
-		return s.submitInput(ctx, nil, v, 0)
+		return s.submitInput(ctx, nil, v, 0, time.Time{}, 0)
 	case nil:
-		return s.submitInput(ctx, nil, nil, 0)
+		return s.submitInput(ctx, nil, nil, 0, time.Time{}, 0)
 	default:
 		return 0, errors.New("gusset: input must be []byte or *Buffer")
 	}
@@ -223,7 +231,7 @@ func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 // submitInput submits either inline bytes (buf == nil && spillBufID == 0), a
 // caller *Buffer (buf != nil), or an internal auto-spilled Rust buffer ID
 // (spillBufID != 0).
-func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, spillBufID uint64) (uint64, error) {
+func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, spillBufID uint64, callStart time.Time, spillDur time.Duration) (uint64, error) {
 	// Closed before poisoned: a poisoned handle that was then closed used to
 	// answer ErrPoisoned, sending a caller whose policy is "on poison, close
 	// and reopen" back to close a handle it had already closed.
@@ -281,10 +289,10 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 		}
 	}
 
-	return s.submitPrepared(ctx, rawInput, bufferID, buf)
+	return s.submitPrepared(ctx, rawInput, bufferID, buf, callStart, spillDur)
 }
 
-func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer) (uint64, error) {
+func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer, callStart time.Time, spillDur time.Duration) (uint64, error) {
 	// Fail fast when the caller's context is already cancelled or expired,
 	// before running caller trace code or touching the semaphore.
 	if err := ctx.Err(); err != nil {
@@ -306,10 +314,13 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 	// If its context then ends before it is admitted, it passes the signal on:
 	// the slot is still free, and no later claim may come to wake the next one.
 	woken := false
-	var submitStart time.Time
+	var semWaitStart time.Time
 	var semWait time.Duration
 	if s.observer != nil {
-		submitStart = time.Now()
+		semWaitStart = time.Now()
+		if callStart.IsZero() {
+			callStart = semWaitStart
+		}
 	}
 	for {
 		select {
@@ -399,7 +410,7 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 	}
 
 	if s.observer != nil {
-		semWait = time.Since(submitStart)
+		semWait = time.Since(semWaitStart)
 	}
 
 	stampTimeout(ctx, &header)
@@ -462,7 +473,7 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 			deferredObs = obs
 			hasDeferredObs = true
 		} else {
-			s.callTimings[ticket] = callTiming{start: submitStart, semWait: semWait}
+			s.callTimings[ticket] = callTiming{start: callStart, spillDur: spillDur, semWait: semWait}
 		}
 	}
 	s.mu.Unlock()
@@ -471,8 +482,9 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 		<-s.sem
 	}
 	if hasDeferredObs {
+		deferredObs.stats.SpillDuration = spillDur
 		deferredObs.stats.SemWait = semWait
-		if d := deferredObs.completedAt.Sub(submitStart); d > 0 {
+		if d := deferredObs.completedAt.Sub(callStart); d > 0 {
 			deferredObs.stats.TotalDuration = d
 		}
 		s.invokeObserver(deferredObs.stats)
