@@ -22,6 +22,7 @@ type GoCRef struct {
 	Filename string
 	Pos      token.Pos
 	Line     int
+	IsCall   bool
 }
 
 // ExportComment represents a `//export <name>` cgo callback directive.
@@ -40,6 +41,7 @@ type PackageCgoInfo struct {
 	OrigFiles      []string
 	Directives     map[string]bool // package-wide `#cgo ...` lines from import "C" preambles
 	SawCgo         bool
+	HasCImport     bool
 	GoCRefs        []GoCRef
 	ExportComments []ExportComment
 	CGraph         *cparse.Graph
@@ -171,11 +173,19 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 			collectRawCRefs(pass, file, fset, origPath, info)
 		}
 
+		// Record whether any raw file imports "C".
+		for _, imp := range file.Imports {
+			if imp.Path.Value == `"C"` {
+				info.HasCImport = true
+				break
+			}
+		}
+
 		// Extract import "C" preambles.
 		preambles := extractPreambles(file, fset)
 		for _, pr := range preambles {
 			for _, line := range strings.Split(pr.text, "\n") {
-				trimmed := strings.TrimSpace(line)
+				trimmed := strings.Join(strings.Fields(line), " ")
 				if strings.HasPrefix(trimmed, "#cgo ") {
 					info.Directives[trimmed] = true
 					info.SawCgo = true
@@ -317,33 +327,60 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 	for _, imp := range f.Imports {
 		if imp.Path.Value == `"C"` {
 			hasRawCImport = true
+			info.HasCImport = true
 			break
 		}
 	}
 
-	ast.Inspect(f, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.SelectorExpr:
-			ident, ok := node.X.(*ast.Ident)
-			if !ok || ident.Name != "C" {
-				return true
-			}
-			// Use pass.TypesInfo to ensure `C` is NOT a local variable, parameter,
-			// type, or non-C package shadowing the "C" pseudo-package.
-			if pass.TypesInfo != nil {
-				if obj := pass.TypesInfo.Uses[ident]; obj != nil {
-					pkgName, isPkg := obj.(*types.PkgName)
-					if !isPkg {
-						// Local variable / const / func / type named C — not import "C".
-						return true
-					}
-					if pkgName.Imported() != nil && pkgName.Imported().Path() != "C" {
-						return true
-					}
-				} else if !hasRawCImport {
-					return true
+	isCSel := func(sel *ast.SelectorExpr) bool {
+		ident, ok := sel.X.(*ast.Ident)
+		if !ok || ident.Name != "C" {
+			return false
+		}
+		// Use pass.TypesInfo to ensure `C` is NOT a local variable, parameter,
+		// type, or non-C package shadowing the "C" pseudo-package.
+		if pass.TypesInfo != nil {
+			if obj := pass.TypesInfo.Uses[ident]; obj != nil {
+				pkgName, isPkg := obj.(*types.PkgName)
+				if !isPkg {
+					return false
+				}
+				if pkgName.Imported() != nil && pkgName.Imported().Path() != "C" {
+					return false
 				}
 			} else if !hasRawCImport {
+				return false
+			}
+		} else if !hasRawCImport {
+			return false
+		}
+		return true
+	}
+
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			fun := node.Fun
+			for {
+				p, ok := fun.(*ast.ParenExpr)
+				if !ok {
+					break
+				}
+				fun = p.X
+			}
+			if sel, ok := fun.(*ast.SelectorExpr); ok && isCSel(sel) {
+				p := pass.Fset.Position(sel.Pos())
+				info.GoCRefs = append(info.GoCRefs, GoCRef{
+					Name:     sel.Sel.Name,
+					Filename: filepath.Clean(p.Filename),
+					Pos:      sel.Pos(),
+					Line:     p.Line,
+					IsCall:   true,
+				})
+			}
+
+		case *ast.SelectorExpr:
+			if !isCSel(node) {
 				return true
 			}
 			p := pass.Fset.Position(node.Pos())
@@ -352,6 +389,7 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 				Filename: filepath.Clean(p.Filename),
 				Pos:      node.Pos(),
 				Line:     p.Line,
+				IsCall:   false,
 			})
 
 		case *ast.Ident:
@@ -378,11 +416,13 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 					return true
 				}
 			}
+			info.HasCImport = true
 			info.GoCRefs = append(info.GoCRefs, GoCRef{
 				Name:     cName,
 				Filename: filepath.Clean(p.Filename),
 				Pos:      node.Pos(),
 				Line:     p.Line,
+				IsCall:   true,
 			})
 		}
 		return true
@@ -396,6 +436,7 @@ func collectRawCRefs(pass *analysis.Pass, file *ast.File, fset *token.FileSet, o
 	for _, imp := range file.Imports {
 		if imp.Path.Value == `"C"` {
 			hasCImport = true
+			info.HasCImport = true
 			break
 		}
 	}
@@ -403,22 +444,44 @@ func collectRawCRefs(pass *analysis.Pass, file *ast.File, fset *token.FileSet, o
 		return
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
-		sel, ok := n.(*ast.SelectorExpr)
-		if !ok {
-			return true
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			fun := node.Fun
+			for {
+				p, ok := fun.(*ast.ParenExpr)
+				if !ok {
+					break
+				}
+				fun = p.X
+			}
+			if sel, ok := fun.(*ast.SelectorExpr); ok {
+				if ident, ok := sel.X.(*ast.Ident); ok && ident.Name == "C" {
+					p := fset.Position(sel.Pos())
+					pos := info.PosForFileLine(pass, origPath, p.Line, p.Column)
+					info.GoCRefs = append(info.GoCRefs, GoCRef{
+						Name:     sel.Sel.Name,
+						Filename: filepath.Clean(origPath),
+						Pos:      pos,
+						Line:     p.Line,
+						IsCall:   true,
+					})
+				}
+			}
+		case *ast.SelectorExpr:
+			ident, ok := node.X.(*ast.Ident)
+			if !ok || ident.Name != "C" {
+				return true
+			}
+			p := fset.Position(node.Pos())
+			pos := info.PosForFileLine(pass, origPath, p.Line, p.Column)
+			info.GoCRefs = append(info.GoCRefs, GoCRef{
+				Name:     node.Sel.Name,
+				Filename: filepath.Clean(origPath),
+				Pos:      pos,
+				Line:     p.Line,
+				IsCall:   false,
+			})
 		}
-		ident, ok := sel.X.(*ast.Ident)
-		if !ok || ident.Name != "C" {
-			return true
-		}
-		p := fset.Position(sel.Pos())
-		pos := info.PosForFileLine(pass, origPath, p.Line, p.Column)
-		info.GoCRefs = append(info.GoCRefs, GoCRef{
-			Name:     sel.Sel.Name,
-			Filename: filepath.Clean(origPath),
-			Pos:      pos,
-			Line:     p.Line,
-		})
 		return true
 	})
 }
@@ -429,17 +492,51 @@ func dedupGoCRefs(refs []GoCRef) []GoCRef {
 		line int
 		name string
 	}
-	seen := make(map[key]bool, len(refs))
+	idxByKey := make(map[key]int, len(refs))
 	out := make([]GoCRef, 0, len(refs))
 	for _, r := range refs {
 		k := key{file: r.Filename, line: r.Line, name: r.Name}
-		if seen[k] {
+		if idx, exists := idxByKey[k]; exists {
+			if r.IsCall {
+				out[idx].IsCall = true
+			}
 			continue
 		}
-		seen[k] = true
+		idxByKey[k] = len(out)
 		out = append(out, r)
 	}
 	return out
+}
+
+// exemptCSymbols lists cgo built-in helpers and standard C scalar/stdint type
+// names whose `C.<name>(x)` syntax is a Go/cgo conversion or helper rather than
+// a call to a C function requiring #cgo noescape / nocallback.
+var exemptCSymbols = map[string]bool{
+	"GoBytes": true, "GoString": true, "GoStringN": true, "CString": true, "CBytes": true,
+	"char": true, "schar": true, "uchar": true, "short": true, "ushort": true,
+	"int": true, "uint": true, "long": true, "ulong": true, "longlong": true, "ulonglong": true,
+	"float": true, "double": true, "complexfloat": true, "complexdouble": true,
+	"bool": true, "_Bool": true, "void": true,
+	"int8_t": true, "int16_t": true, "int32_t": true, "int64_t": true,
+	"uint8_t": true, "uint16_t": true, "uint32_t": true, "uint64_t": true,
+	"int_least8_t": true, "int_least16_t": true, "int_least32_t": true, "int_least64_t": true,
+	"uint_least8_t": true, "uint_least16_t": true, "uint_least32_t": true, "uint_least64_t": true,
+	"int_fast8_t": true, "int_fast16_t": true, "int_fast32_t": true, "int_fast64_t": true,
+	"uint_fast8_t": true, "uint_fast16_t": true, "uint_fast32_t": true, "uint_fast64_t": true,
+	"intptr_t": true, "uintptr_t": true, "intmax_t": true, "uintmax_t": true,
+	"size_t": true, "ssize_t": true, "ptrdiff_t": true, "wchar_t": true,
+	"off_t": true, "pid_t": true, "uid_t": true, "gid_t": true, "mode_t": true, "time_t": true,
+}
+
+// IsExemptCSymbol reports whether name is a cgo helper or C type conversion
+// rather than an exported C function call.
+func IsExemptCSymbol(name string) bool {
+	if exemptCSymbols[name] {
+		return true
+	}
+	return strings.HasPrefix(name, "struct_") ||
+		strings.HasPrefix(name, "union_") ||
+		strings.HasPrefix(name, "enum_")
 }
 
 type preambleBlock struct {

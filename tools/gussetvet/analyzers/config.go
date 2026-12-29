@@ -35,11 +35,36 @@ var DefaultExports = []string{
 }
 
 var (
-	cfgMu          sync.RWMutex
-	exportsFileCfg string
-	explicitSyms   []string
-	r1TargetDir    string
+	cfgMu           sync.RWMutex
+	exportsFileCfg  string
+	explicitSyms    []string
+	r1TargetDir     string
+	r5CheckAllCalls bool
+	r5EnforceListed *bool
 )
+
+// SetR5CheckAllCalls controls whether R5Analyzer requires #cgo noescape and
+// #cgo nocallback on every non-exempt C.<fn> call (used by the CLI runner for
+// module-wide R5 enforcement) or only on symbols in the active export set.
+func SetR5CheckAllCalls(v bool) {
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	r5CheckAllCalls = v
+}
+
+// SetR5EnforceExportList overrides whether R5Analyzer rejects non-exempt C.<fn>
+// calls that are absent from the active export list. Pass nil to restore the
+// default (enforce when an explicit -exports or local exports.txt is active).
+func SetR5EnforceExportList(v *bool) {
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	if v == nil {
+		r5EnforceListed = nil
+		return
+	}
+	val := *v
+	r5EnforceListed = &val
+}
 
 // SetExports configures the active export symbol list programmatically
 // (for example, from tests or embedded drivers). Passing nil clears the override.

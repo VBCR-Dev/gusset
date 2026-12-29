@@ -50,16 +50,45 @@ func runR5(pass *analysis.Pass) (any, error) {
 		return nil, err
 	}
 
-	// 2. Check #cgo noescape and #cgo nocallback for every Go reference to an export.
+	cfgMu.RLock()
+	checkAllCalls := r5CheckAllCalls
+	enforceListedOverride := r5EnforceListed
+	fileCfg := exportsFileCfg
+	symsCfg := explicitSyms
+	cfgMu.RUnlock()
+
+	enforceListed := false
+	if enforceListedOverride != nil {
+		enforceListed = *enforceListedOverride
+	} else if r5ExportsFlag != "" || fileCfg != "" || len(symsCfg) > 0 {
+		enforceListed = true
+	}
+
+	// 2. Check #cgo noescape and #cgo nocallback (and export-list membership when listed).
 	type missingKey struct {
 		file string
 		sym  string
 		kind string
 	}
 	reportedMissing := make(map[missingKey]bool)
+	reportedUnlisted := make(map[missingKey]bool)
 	for _, ref := range info.GoCRefs {
-		if !exportSet[ref.Name] {
+		if CrossFreeAllowed(ref.Filename) {
 			continue
+		}
+		if ref.IsCall && IsExemptCSymbol(ref.Name) {
+			continue
+		}
+		inExports := exportSet[ref.Name]
+		if !inExports && !(checkAllCalls && ref.IsCall) {
+			continue
+		}
+		if enforceListed && ref.IsCall && !inExports {
+			uk := missingKey{file: ref.Filename, sym: ref.Name, kind: "unlisted"}
+			if !reportedUnlisted[uk] {
+				reportedUnlisted[uk] = true
+				pass.Reportf(ref.Pos, "R5: unlisted C.%s call is not in exports.txt", ref.Name)
+			}
 		}
 		for _, kind := range []string{"noescape", "nocallback"} {
 			want := fmt.Sprintf("#cgo %s %s", kind, ref.Name)
