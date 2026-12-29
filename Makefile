@@ -490,6 +490,23 @@ check-formal:
 		java -XX:+UseParallelGC -cp $(call shq,$(TLA2TOOLS_JAR)) tlc2.TLC \
 			-deadlock -workers auto -cleanup -config "$$cfg" "$$spec" || exit 1; \
 	done; \
+	for fcfg in specs/formal/faults/*.cfg; do \
+		[ -f "$$fcfg" ] || { echo "check-formal: no fault configs in specs/formal/faults/" >&2; exit 1; }; \
+		base=$$(basename "$$fcfg" .cfg); \
+		spec="specs/formal/$${base%%_*}.tla"; \
+		inv="$${base#*_}"; \
+		echo "== TLC fault $$fcfg (expect violation of $$inv)"; \
+		if out=$$(java -XX:+UseParallelGC -cp $(call shq,$(TLA2TOOLS_JAR)) tlc2.TLC \
+			-deadlock -workers auto -cleanup -config "$$fcfg" "$$spec" 2>&1); then \
+			echo "check-formal: fault config $$fcfg unexpectedly passed (vacuous invariant $$inv)" >&2; \
+			exit 1; \
+		fi; \
+		echo "$$out" | grep -q "Invariant $$inv is violated" || { \
+			echo "check-formal: fault config $$fcfg did not violate expected invariant $$inv" >&2; \
+			echo "$$out" >&2; \
+			exit 1; \
+		}; \
+	done; \
 	echo "== Kani (crates/gusset)"; \
 	cargo metadata --locked --format-version 1 >/dev/null; \
 	cargo kani -p gusset

@@ -17,10 +17,11 @@
 
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Submitters, POOL_SIZE, MAX_UNCOLLECTED
+CONSTANTS Submitters, POOL_SIZE, MAX_UNCOLLECTED, FAULT_KEEP_PERMIT_ON_BLOCK
 
 VARIABLES
     permitsHeld,
+    holdsPermit,
     completed,
     closed,
     poisoned,
@@ -28,7 +29,7 @@ VARIABLES
     uncollectedNotified,
     pc
 
-vars == <<permitsHeld, completed, closed, poisoned, stopSignaled,
+vars == <<permitsHeld, holdsPermit, completed, closed, poisoned, stopSignaled,
           uncollectedNotified, pc>>
 
 PCStates == {"Start", "HasPermit", "BlockedUncollected", "Submitted",
@@ -36,6 +37,7 @@ PCStates == {"Start", "HasPermit", "BlockedUncollected", "Submitted",
 
 Init ==
     /\ permitsHeld = 0
+    /\ holdsPermit = [s \in Submitters |-> FALSE]
     /\ completed = 0
     /\ closed = FALSE
     /\ poisoned = FALSE
@@ -49,6 +51,7 @@ AcquirePermit(s) ==
     /\ ~stopSignaled
     /\ permitsHeld < POOL_SIZE
     /\ permitsHeld' = permitsHeld + 1
+    /\ holdsPermit' = [holdsPermit EXCEPT ![s] = TRUE]
     /\ pc' = [pc EXCEPT ![s] = "HasPermit"]
     /\ UNCHANGED <<completed, closed, poisoned, stopSignaled, uncollectedNotified>>
 
@@ -57,25 +60,32 @@ AbortAtStart(s) ==
     /\ pc[s] = "Start"
     /\ stopSignaled
     /\ pc' = [pc EXCEPT ![s] = IF closed THEN "ReturnedClosed" ELSE "ReturnedPoisoned"]
-    /\ UNCHANGED <<permitsHeld, completed, closed, poisoned, stopSignaled, uncollectedNotified>>
+    /\ UNCHANGED <<permitsHeld, holdsPermit, completed, closed, poisoned, stopSignaled, uncollectedNotified>>
 
 (* Submitter holding a permit checks stop state and maxUncollected ceiling.
-   If at ceiling, it RELEASES s.sem before entering BlockedUncollected. *)
+   If at ceiling, it RELEASES s.sem before entering BlockedUncollected unless
+   FAULT_KEEP_PERMIT_ON_BLOCK is enabled. *)
 CheckCeiling(s) ==
     /\ pc[s] = "HasPermit"
     /\ IF closed
        THEN /\ permitsHeld' = permitsHeld - 1
+            /\ holdsPermit' = [holdsPermit EXCEPT ![s] = FALSE]
             /\ pc' = [pc EXCEPT ![s] = "ReturnedClosed"]
             /\ UNCHANGED <<completed, closed, poisoned, stopSignaled, uncollectedNotified>>
        ELSE IF poisoned
        THEN /\ permitsHeld' = permitsHeld - 1
+            /\ holdsPermit' = [holdsPermit EXCEPT ![s] = FALSE]
             /\ pc' = [pc EXCEPT ![s] = "ReturnedPoisoned"]
             /\ UNCHANGED <<completed, closed, poisoned, stopSignaled, uncollectedNotified>>
        ELSE IF completed < MAX_UNCOLLECTED
        THEN /\ pc' = [pc EXCEPT ![s] = "Submitted"]
             /\ uncollectedNotified' = (uncollectedNotified \/ (completed + 1 < MAX_UNCOLLECTED))
-            /\ UNCHANGED <<permitsHeld, completed, closed, poisoned, stopSignaled>>
+            /\ UNCHANGED <<permitsHeld, holdsPermit, completed, closed, poisoned, stopSignaled>>
+       ELSE IF FAULT_KEEP_PERMIT_ON_BLOCK
+       THEN /\ pc' = [pc EXCEPT ![s] = "BlockedUncollected"]
+            /\ UNCHANGED <<permitsHeld, holdsPermit, completed, closed, poisoned, stopSignaled, uncollectedNotified>>
        ELSE /\ permitsHeld' = permitsHeld - 1
+            /\ holdsPermit' = [holdsPermit EXCEPT ![s] = FALSE]
             /\ pc' = [pc EXCEPT ![s] = "BlockedUncollected"]
             /\ UNCHANGED <<completed, closed, poisoned, stopSignaled, uncollectedNotified>>
 
@@ -83,6 +93,7 @@ CheckCeiling(s) ==
 CompleteUncollected(s) ==
     /\ pc[s] = "Submitted"
     /\ permitsHeld' = permitsHeld - 1
+    /\ holdsPermit' = [holdsPermit EXCEPT ![s] = FALSE]
     /\ completed' = completed + 1
     /\ pc' = [pc EXCEPT ![s] = "Start"]
     /\ UNCHANGED <<closed, poisoned, stopSignaled, uncollectedNotified>>
@@ -92,34 +103,34 @@ WakeUncollected(s) ==
     /\ pc[s] = "BlockedUncollected"
     /\ IF closed
        THEN /\ pc' = [pc EXCEPT ![s] = "ReturnedClosed"]
-            /\ UNCHANGED <<permitsHeld, completed, closed, poisoned, stopSignaled, uncollectedNotified>>
+            /\ UNCHANGED <<permitsHeld, holdsPermit, completed, closed, poisoned, stopSignaled, uncollectedNotified>>
        ELSE IF poisoned
        THEN /\ pc' = [pc EXCEPT ![s] = "ReturnedPoisoned"]
-            /\ UNCHANGED <<permitsHeld, completed, closed, poisoned, stopSignaled, uncollectedNotified>>
+            /\ UNCHANGED <<permitsHeld, holdsPermit, completed, closed, poisoned, stopSignaled, uncollectedNotified>>
        ELSE /\ (uncollectedNotified \/ completed < MAX_UNCOLLECTED)
             /\ uncollectedNotified' = FALSE
             /\ pc' = [pc EXCEPT ![s] = "Start"]
-            /\ UNCHANGED <<permitsHeld, completed, closed, poisoned, stopSignaled>>
+            /\ UNCHANGED <<permitsHeld, holdsPermit, completed, closed, poisoned, stopSignaled>>
 
 (* Wait or Discard consumes one completed result and notifies uncollectedCh. *)
 CollectOne ==
     /\ completed > 0
     /\ completed' = completed - 1
     /\ uncollectedNotified' = TRUE
-    /\ UNCHANGED <<permitsHeld, closed, poisoned, stopSignaled, pc>>
+    /\ UNCHANGED <<permitsHeld, holdsPermit, closed, poisoned, stopSignaled, pc>>
 
 PoisonHandle ==
     /\ ~poisoned
     /\ ~closed
     /\ poisoned' = TRUE
     /\ stopSignaled' = TRUE
-    /\ UNCHANGED <<permitsHeld, completed, closed, uncollectedNotified, pc>>
+    /\ UNCHANGED <<permitsHeld, holdsPermit, completed, closed, uncollectedNotified, pc>>
 
 CloseHandle ==
     /\ ~closed
     /\ closed' = TRUE
     /\ stopSignaled' = TRUE
-    /\ UNCHANGED <<permitsHeld, completed, poisoned, uncollectedNotified, pc>>
+    /\ UNCHANGED <<permitsHeld, holdsPermit, completed, poisoned, uncollectedNotified, pc>>
 
 Next ==
     \/ CollectOne
@@ -146,6 +157,7 @@ Spec ==
 
 TypeOK ==
     /\ permitsHeld \in 0..POOL_SIZE
+    /\ holdsPermit \in [Submitters -> BOOLEAN]
     /\ completed \in 0..(MAX_UNCOLLECTED + POOL_SIZE)
     /\ closed \in BOOLEAN
     /\ poisoned \in BOOLEAN
@@ -155,11 +167,11 @@ TypeOK ==
 
 PermitsBounded == permitsHeld >= 0 /\ permitsHeld <= POOL_SIZE
 
-PermitHolders == {s \in Submitters : pc[s] \in {"HasPermit", "Submitted"}}
+PermitHolders == {s \in Submitters : holdsPermit[s]}
 
 NoPermitHeldWhileBlockedOnUncollected ==
     /\ permitsHeld = Cardinality(PermitHolders)
-    /\ \A s \in Submitters : pc[s] = "BlockedUncollected" => s \notin PermitHolders
+    /\ \A s \in Submitters : pc[s] = "BlockedUncollected" => ~holdsPermit[s]
 
 (* --- Liveness Properties --- *)
 
