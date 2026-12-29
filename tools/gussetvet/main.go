@@ -16,7 +16,10 @@ import (
 	"sort"
 	"strings"
 
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/analysis/multichecker"
+	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gusset/tools/gussetvet/analyzers"
 	"github.com/bharathvbcr/gusset/tools/gussetvet/cparse"
@@ -83,11 +86,13 @@ every C.<fn> call in a target with an export list is on that list; no direct or
 transitive C trampolines in preambles or sibling C/C++ files and headers; no
 //export), R4 (no C.free/C.realloc or C free/realloc including macros,
 parenthesized calls, function pointers, and C/C++ files and headers), R1 (every
-export has a Go wrapper),
+export in exports.txt has a Go wrapper), R6/R16 (type-checked cgo pointer
+lifetime and Rust buffer unsafe.Slice scope checks),
 and local Buffer/Submit usage (missing Free on NewBuffer/CallBuffer, Bytes()
-after Free, ignored Submit tickets). R5's directive check, R1, and Buffer/Submit
-checks read the files that go build compiles; R4 and the //export scan walk
-every file of each Go module containing a target, whatever its build constraints.
+after Free, ignored Submit tickets). R5's directive check, R1, R6/R16, and
+Buffer/Submit checks read the files that go build compiles; R4 and the //export
+scan walk every file of each Go module containing a target, whatever its build
+constraints.
 
   -exports file   list of exported C symbols, one per line, '#' comments allowed
                   (optional override; otherwise dir/exports.txt is read if
@@ -298,7 +303,7 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 	var roots []string
 	seenRoots := make(map[string]bool)
 	rootExports := make(map[string]map[string]bool)
-	checkedCgoPkgs := 0
+	checkedR1Pkgs := 0
 	checkedDirs := make(map[string]bool) // absolute dirs R5 already judged as targets
 
 	for _, t := range targets {
@@ -353,8 +358,6 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 			}
 		}
 
-		checkedCgoPkgs++
-
 		absDir, err := filepath.Abs(t.dir)
 		if err != nil {
 			fmt.Fprintf(stderr, "gussetvet: cannot resolve %s: %v\n", t.dir, err)
@@ -377,12 +380,15 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 		}
 		violations = append(violations, dirViolations...)
 
-		wrappers, err := checkWrappers(ctx, t.dir, exports)
-		if err != nil {
-			fmt.Fprintf(stderr, "gussetvet: R1 wrapper scan failed: %v\n", err)
-			return exitFailed
+		if listed {
+			wrappers, err := checkWrappers(ctx, t.dir, exports)
+			if err != nil {
+				fmt.Fprintf(stderr, "gussetvet: R1 wrapper scan failed: %v\n", err)
+				return exitFailed
+			}
+			violations = append(violations, wrappers...)
+			checkedR1Pkgs++
 		}
-		violations = append(violations, wrappers...)
 	}
 
 	for _, root := range roots {
@@ -419,6 +425,13 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 	}
 	violations = append(violations, usageViolations...)
 
+	r6Violations, err := runR6Analysis(ctx, targets, exportsFile, tags)
+	if err != nil {
+		fmt.Fprintf(stderr, "gussetvet: R6/R16 analysis failed: %v\n", err)
+		return exitFailed
+	}
+	violations = append(violations, r6Violations...)
+
 	if len(violations) > 0 {
 		fmt.Fprintln(stderr, "gussetvet: violations found:")
 		for _, v := range violations {
@@ -432,11 +445,120 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 		fmt.Fprintf(stdout, "gussetvet: R4 checks passed (no C.free/C.realloc or C free/realloc on Rust-owned memory under %s)\n", root)
 		fmt.Fprintf(stdout, "gussetvet: R5 checks passed (no //export callbacks from C into Go under %s)\n", root)
 	}
-	if checkedCgoPkgs > 0 {
+	if checkedR1Pkgs > 0 {
 		fmt.Fprintln(stdout, "gussetvet: R1 checks passed (every export has a Go wrapper)")
 	}
 	fmt.Fprintln(stdout, "gussetvet: buffer and ticket checks passed")
+	fmt.Fprintln(stdout, "gussetvet: R6/R16 checks passed")
 	return exitClean
+}
+
+// runR6Analysis loads target packages with golang.org/x/tools/go/packages and
+// runs the type-checked R6Analyzer (R6 pointer lifetime and R16 unsafe.Slice
+// scope checks) across every target package that type-checks cleanly.
+func runR6Analysis(ctx *build.Context, targets []resolvedTarget, exportsFile string, tags []string) ([]string, error) {
+	if len(targets) == 0 {
+		return nil, nil
+	}
+
+	// Group target package patterns by Go module root.
+	var modOrder []string
+	patternsByMod := make(map[string][]string)
+	seenPattern := make(map[string]map[string]bool)
+	for _, t := range targets {
+		filenames, err := packageFiles(ctx, t.dir)
+		if err != nil || len(filenames) == 0 {
+			continue
+		}
+		root, err := moduleRoot(t.dir)
+		if err != nil {
+			continue
+		}
+		absDir, err := filepath.Abs(t.dir)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(root, absDir)
+		if err != nil {
+			continue
+		}
+		pat := "."
+		if rel != "." {
+			pat = "./" + filepath.ToSlash(rel)
+		}
+		if seenPattern[root] == nil {
+			seenPattern[root] = make(map[string]bool)
+			modOrder = append(modOrder, root)
+		}
+		if !seenPattern[root][pat] {
+			seenPattern[root][pat] = true
+			patternsByMod[root] = append(patternsByMod[root], pat)
+		}
+	}
+	if len(modOrder) == 0 {
+		return nil, nil
+	}
+
+	if exportsFile != "" {
+		absExports, err := filepath.Abs(exportsFile)
+		if err != nil {
+			absExports = exportsFile
+		}
+		analyzers.SetExportsFile(absExports)
+		defer analyzers.SetExportsFile("")
+	}
+
+	var violations []string
+	seenDiag := make(map[string]bool)
+	for _, root := range modOrder {
+		patterns := patternsByMod[root]
+		sort.Strings(patterns)
+
+		cfg := &packages.Config{
+			Mode: packages.LoadAllSyntax,
+			Dir:  root,
+			Env:  os.Environ(),
+		}
+		if len(tags) > 0 {
+			cfg.BuildFlags = []string{"-tags=" + strings.Join(tags, ",")}
+		}
+		pkgs, err := packages.Load(cfg, patterns...)
+		if err != nil {
+			return nil, fmt.Errorf("packages.Load(%s): %w", root, err)
+		}
+		var valid []*packages.Package
+		for _, p := range pkgs {
+			if len(p.Errors) > 0 || p.IllTyped || p.Types == nil || len(p.Syntax) == 0 {
+				continue
+			}
+			valid = append(valid, p)
+		}
+		if len(valid) == 0 {
+			continue
+		}
+		graph, err := checker.Analyze([]*analysis.Analyzer{analyzers.R6Analyzer}, valid, nil)
+		if err != nil {
+			return nil, fmt.Errorf("R6 analyzer (%s): %w", root, err)
+		}
+		for _, act := range graph.Roots {
+			if act.Err != nil {
+				return nil, fmt.Errorf("R6 analyzer (%s): %w", act.Package.PkgPath, act.Err)
+			}
+			for _, d := range act.Diagnostics {
+				pos := act.Package.Fset.Position(d.Pos)
+				display := filepath.Clean(pos.Filename)
+				if rel, rerr := filepath.Rel(root, display); rerr == nil && !strings.HasPrefix(rel, "..") {
+					display = rel
+				}
+				msg := fmt.Sprintf("%s:%d: %s", display, pos.Line, d.Message)
+				if !seenDiag[msg] {
+					seenDiag[msg] = true
+					violations = append(violations, msg)
+				}
+			}
+		}
+	}
+	return violations, nil
 }
 
 func makeExportSet(exports []string) map[string]bool {
