@@ -757,3 +757,95 @@ func BadCaller(b *Buffer) string {
 		t.Errorf("expected R16 diagnostic from caller package in stderr, got:\n%s", stderr.String())
 	}
 }
+
+func TestDiscoverCgoShimTagsModuleWideAndCompoundTags(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.com/tagmod\n\ngo 1.27\n",
+		// Shim directory with default cgo file.
+		"internal/ffi/ffi.go": `//go:build linux || darwin
+
+package ffi
+
+/*
+#cgo !gusset_pkgconfig LDFLAGS: -lgusset
+#cgo gusset_pkgconfig pkg-config: gusset
+*/
+import "C"
+`,
+		// Non-shim cgo file with compound AND build tag + standard OS constraint.
+		"extra/compound/cgo.go": `//go:build (linux || darwin) && feature_a && feature_b
+
+package compound
+
+import "C"
+`,
+		// Non-shim cgo file with compound #cgo directive constraint.
+		"extra/directive/cgo.go": `package directive
+
+/*
+#cgo linux,feat_c,feat_d LDFLAGS: -lfoo
+*/
+import "C"
+`,
+		// Non-shim cgo file with OR of compound and single tag.
+		"extra/or_expr/cgo.go": `//go:build (opt_x && opt_y) || opt_z
+
+package or_expr
+
+import "C"
+`,
+		// Ignored file must not add tags.
+		"extra/ignored/cgo.go": `//go:build ignore && should_not_appear
+
+package ignored
+
+import "C"
+`,
+		// Non-cgo file mentioning import "C" in a string literal must not add tags.
+		"extra/doc/doc.go": `//go:build non_cgo_tag
+
+package doc
+
+const example = "import \"C\""
+`,
+		// Testdata and nested module must be skipped.
+		"testdata/cgo.go": `//go:build testdata_tag
+
+package td
+
+import "C"
+`,
+		"nested/go.mod": "module example.com/nested\n\ngo 1.27\n",
+		"nested/cgo.go": `//go:build nested_mod_tag
+
+package nested
+
+import "C"
+`,
+	}
+	for rel, content := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hasDefault, got := discoverCgoShimTags(root)
+	if !hasDefault {
+		t.Fatalf("hasDefault = false, want true")
+	}
+	want := []string{
+		"feat_c,feat_d",
+		"feature_a,feature_b",
+		"gusset_pkgconfig",
+		"opt_x,opt_y",
+		"opt_z",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("discoverCgoShimTags(root) = %v, want %v", got, want)
+	}
+}
