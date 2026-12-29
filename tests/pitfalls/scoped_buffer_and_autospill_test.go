@@ -363,8 +363,27 @@ func TestPitfall_BufferWriteInFlightReturnsErrBufferInFlight(t *testing.T) {
 // TestPitfall_BufferWriteFrozenAfterAbandonedWait covers the wait that gives up:
 // the ticket is spent, but the engine still reads the input buffer, so Write
 // stays refused until the job really ends (R16).
+//
+// The deadline also cancels the job. One that a loaded host has not started by
+// then never runs and rightly gives its buffer back early, so an early Write is
+// a breach only if the observer says the engine ran; otherwise try again.
 func TestPitfall_BufferWriteFrozenAfterAbandonedWait(t *testing.T) {
-	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
+	const engineRuns = 1500 * time.Millisecond
+	for range 5 {
+		if writeFrozenAfterAbandonedWait(t, engineRuns) {
+			return
+		}
+	}
+	hostprobe.Skip(t, "the host never ran the %v job while Write was tried", engineRuns)
+}
+
+// writeFrozenAfterAbandonedWait makes one attempt and reports whether Write was
+// refused while the engine ran.
+func writeFrozenAfterAbandonedWait(t *testing.T, engineRuns time.Duration) bool {
+	t.Helper()
+	ended := make(chan gusset.CallStats, 1)
+	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine(),
+		gusset.WithCallObserver(func(st gusset.CallStats) { ended <- st }))
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
@@ -374,15 +393,14 @@ func TestPitfall_BufferWriteFrozenAfterAbandonedWait(t *testing.T) {
 		t.Fatalf("NewBuffer failed: %v", err)
 	}
 	defer buf.Free()
-
-	const engineRuns = 1500 * time.Millisecond
 	if err := buf.Write(func(dst []byte) error {
 		copy(dst, nonCoop(engineRuns))
 		return nil
 	}); err != nil {
 		t.Fatalf("Write before Submit failed: %v", err)
 	}
-	// The job cannot end sooner than engineRuns after this.
+
+	// If the engine runs at all, it runs until at least engineRuns after this.
 	start := time.Now()
 	ticket, err := h.Submit(context.Background(), buf)
 	if err != nil {
@@ -395,14 +413,11 @@ func TestPitfall_BufferWriteFrozenAfterAbandonedWait(t *testing.T) {
 	}
 
 	refused := false
+	var elapsed time.Duration
 	for {
 		err := buf.Write(func([]byte) error { return nil })
-		// Read the clock after Write: a stall then excuses the answer, never blames it.
-		elapsed := time.Since(start)
+		elapsed = time.Since(start)
 		if err == nil {
-			if elapsed < engineRuns {
-				t.Fatalf("Write allowed %v after Submit, while the engine reads the buffer until %v", elapsed, engineRuns)
-			}
 			break
 		}
 		if !errors.Is(err, gusset.ErrBufferInFlight) {
@@ -414,9 +429,24 @@ func TestPitfall_BufferWriteFrozenAfterAbandonedWait(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !refused {
-		hostprobe.Skip(t, "the host stalled past the %v job, so Write was never tried during it", engineRuns)
+
+	var st gusset.CallStats
+	select {
+	case st = <-ended:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("Write allowed %v after Submit, and the job's completion never arrived", elapsed)
 	}
+	if !st.TelemetryAvailable {
+		t.Fatalf("no worker telemetry for the job (%+v), so whether it ran is unknown", st)
+	}
+	if st.ExecDuration < engineRuns/2 {
+		t.Logf("the job was cancelled before it started (ran %v); trying again", st.ExecDuration)
+		return false
+	}
+	if elapsed < engineRuns {
+		t.Fatalf("Write allowed %v after Submit, while the engine read the buffer for %v", elapsed, st.ExecDuration)
+	}
+	return refused
 }
 
 // TestPitfall_AutoSpillCallOver4KiB verifies that Handle.Call automatically
