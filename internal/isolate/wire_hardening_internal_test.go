@@ -371,3 +371,15 @@ func TestWireError_CarriesEverySentinel(t *testing.T) {
 	// ErrBufferUnsupported is Submit refusing a Buffer before anything is sent.
 	wirecheck.HostOnly(t, "ErrBudgetExhausted", "ErrBufferUnsupported", "ErrControlUnsupported")
 }
+
+// The supervisor keeps a ticket that another goroutine is waiting on, but not
+// one whose worker answered with ErrTicketBusy: that ticket is spent.
+func TestLocalBusyIgnoresAWorkersTicketBusy(t *testing.T) {
+	if !localBusy(gusset.ErrTicketBusy) {
+		t.Error("Proc's own refusal was not recognised")
+	}
+	sent := encodeError(gusset.ErrTicketBusy).decode()
+	if !errors.Is(sent, gusset.ErrTicketBusy) || localBusy(sent) {
+		t.Errorf("a worker's %v was taken for Proc's own refusal", sent)
+	}
+}
