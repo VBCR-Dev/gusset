@@ -719,7 +719,7 @@ func TestStepGoVetRunsR6AnalyzerViaVettool(t *testing.T) {
 		return root
 	}
 
-	runGoVet := func(t *testing.T, root string) (error, string) {
+	runGoVet := func(t *testing.T, root string) (string, error) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
 		cfg := &lintConfig{
@@ -730,7 +730,7 @@ func TestStepGoVetRunsR6AnalyzerViaVettool(t *testing.T) {
 			stderr:   &stderr,
 		}
 		err := cfg.stepGoVet()
-		return err, stdout.String() + stderr.String()
+		return stdout.String() + stderr.String(), err
 	}
 
 	t.Run("catches R16 buffer escape in caller package", func(t *testing.T) {
@@ -750,7 +750,7 @@ func Escape(b *Buffer) []byte {
 }
 `,
 		})
-		err, out := runGoVet(t, root)
+		out, err := runGoVet(t, root)
 		if err == nil {
 			t.Fatalf("stepGoVet passed despite R16 slice escape:\n%s", out)
 		}
@@ -780,7 +780,7 @@ func TaggedEscape(b *Buffer) []byte {
 }
 `,
 		})
-		err, out := runGoVet(t, root)
+		out, err := runGoVet(t, root)
 		if err == nil {
 			t.Fatalf("stepGoVet passed despite R16 violation under -tags custom_r6_tag:\n%s", out)
 		}
@@ -809,7 +809,7 @@ func Safe(b *Buffer) byte {
 }
 `,
 		})
-		if err, out := runGoVet(t, root); err != nil {
+		if out, err := runGoVet(t, root); err != nil {
 			t.Fatalf("clean non-shim module failed stepGoVet: %v\n%s", err, out)
 		}
 	})
