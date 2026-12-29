@@ -560,3 +560,273 @@ func TestPitfall_AutoSpillCallOver4KiB(t *testing.T) {
 		t.Fatalf("auto-spill Call on poisoned handle = %v, want ErrPoisoned", err)
 	}
 }
+
+// TestPitfall_SubmitWaitsForActiveBufferCallback proves Handle.Submit blocks
+// until an in-progress Buffer.Write or Buffer.View callback completes, for both
+// Rust-owned (id != 0) and Go-heap (id == 0) buffers. Without buf.mu in
+// submitPrepared, Submit handed the buffer to Rust while the callback was still
+// mutating it.
+func TestPitfall_SubmitWaitsForActiveBufferCallback(t *testing.T) {
+	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for _, bufCase := range []struct {
+		name   string
+		size   int
+		wantID bool
+	}{
+		{"rust_owned_8192", 8192, true},
+		{"go_heap_64", 64, false},
+	} {
+		for _, cbCase := range []struct {
+			name string
+			call func(*gusset.Buffer, func([]byte) error) error
+		}{
+			{"Write", (*gusset.Buffer).Write},
+			{"View", (*gusset.Buffer).View},
+		} {
+			t.Run(bufCase.name+"/"+cbCase.name, func(t *testing.T) {
+				var buf *gusset.Buffer
+				if bufCase.wantID {
+					b, err := h.NewBuffer(bufCase.size)
+					if err != nil {
+						t.Fatalf("NewBuffer(%d) failed: %v", bufCase.size, err)
+					}
+					buf = b
+				} else {
+					in, err := h.NewBuffer(bufCase.size)
+					if err != nil {
+						t.Fatalf("NewBuffer(%d) failed: %v", bufCase.size, err)
+					}
+					b, err := h.CallBuffer(ctx, in)
+					_ = in.Free()
+					if err != nil {
+						t.Fatalf("CallBuffer(%d) failed: %v", bufCase.size, err)
+					}
+					buf = b
+				}
+				defer buf.Free()
+
+				if gotID := buf.ID() != 0; gotID != bufCase.wantID {
+					t.Fatalf("buf.ID() = %d (non-zero=%v), want non-zero=%v", buf.ID(), gotID, bufCase.wantID)
+				}
+
+				inside := make(chan struct{})
+				release := make(chan struct{})
+				cbDone := make(chan error, 1)
+				go func() {
+					cbDone <- cbCase.call(buf, func(dst []byte) error {
+						dst[0] = 0 // mode 0: echo
+						for i := 1; i < len(dst); i++ {
+							dst[i] = 0x11
+						}
+						close(inside)
+						<-release
+						for i := 1; i < len(dst); i++ {
+							dst[i] = 0x22
+						}
+						return nil
+					})
+				}()
+
+				<-inside
+
+				type submitRes struct {
+					ticket uint64
+					err    error
+				}
+				submitted := make(chan submitRes, 1)
+				go func() {
+					ticket, err := h.Submit(ctx, buf)
+					submitted <- submitRes{ticket: ticket, err: err}
+				}()
+
+				select {
+				case res := <-submitted:
+					close(release)
+					<-cbDone
+					if res.err == nil {
+						_, _ = h.Wait(ctx, res.ticket)
+					}
+					t.Fatalf("Submit returned (ticket=%d, err=%v) while %s callback was still running", res.ticket, res.err, cbCase.name)
+				case <-time.After(50 * time.Millisecond):
+				}
+
+				close(release)
+				if err := <-cbDone; err != nil {
+					t.Fatalf("%s callback failed: %v", cbCase.name, err)
+				}
+				res := <-submitted
+				if res.err != nil {
+					t.Fatalf("Submit failed after %s callback finished: %v", cbCase.name, res.err)
+				}
+				out, err := h.Wait(ctx, res.ticket)
+				if err != nil {
+					t.Fatalf("Wait failed: %v", err)
+				}
+				if len(out) != bufCase.size || out[0] != 0 {
+					t.Fatalf("unexpected echo header: len=%d first=%#x", len(out), out[0])
+				}
+				for i := 1; i < len(out); i++ {
+					if out[i] != 0x22 {
+						t.Fatalf("echo byte[%d] = %#x, want 0x22 (Submit read stale or torn bytes)", i, out[i])
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestPitfall_BufferWriteRacesSubmit races Buffer.Write against Handle.Submit
+// and Handle.CallBuffer under -race for both Rust-owned (id != 0) and Go-heap
+// (id == 0) buffers. Write must return only nil or ErrBufferInFlight, and every
+// echoed payload must be a uniform pattern with no torn reads.
+func TestPitfall_BufferWriteRacesSubmit(t *testing.T) {
+	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for _, bufCase := range []struct {
+		name   string
+		size   int
+		wantID bool
+	}{
+		{"rust_owned_8192", 8192, true},
+		{"go_heap_64", 64, false},
+	} {
+		t.Run(bufCase.name, func(t *testing.T) {
+			var buf *gusset.Buffer
+			if bufCase.wantID {
+				b, err := h.NewBuffer(bufCase.size)
+				if err != nil {
+					t.Fatalf("NewBuffer(%d) failed: %v", bufCase.size, err)
+				}
+				buf = b
+			} else {
+				in, err := h.NewBuffer(bufCase.size)
+				if err != nil {
+					t.Fatalf("NewBuffer(%d) failed: %v", bufCase.size, err)
+				}
+				b, err := h.CallBuffer(ctx, in)
+				_ = in.Free()
+				if err != nil {
+					t.Fatalf("CallBuffer(%d) failed: %v", bufCase.size, err)
+				}
+				buf = b
+			}
+			defer buf.Free()
+
+			if gotID := buf.ID() != 0; gotID != bufCase.wantID {
+				t.Fatalf("buf.ID() = %d (non-zero=%v), want non-zero=%v", buf.ID(), gotID, bufCase.wantID)
+			}
+
+			if err := buf.Write(func(dst []byte) error {
+				dst[0] = 0
+				for i := 1; i < len(dst); i++ {
+					dst[i] = 1
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("initial Write failed: %v", err)
+			}
+
+			var stop atomic.Bool
+			var wg sync.WaitGroup
+			defer func() {
+				stop.Store(true)
+				wg.Wait()
+			}()
+			for g := range 2 {
+				wg.Go(func() {
+					var seq byte = byte(g*100 + 2)
+					for !stop.Load() {
+						pat := seq
+						if pat == 0 {
+							pat = 1
+						}
+						seq++
+						err := buf.Write(func(dst []byte) error {
+							dst[0] = 0
+							for i := 1; i < len(dst); i++ {
+								dst[i] = pat
+							}
+							return nil
+						})
+						if err != nil && !errors.Is(err, gusset.ErrBufferInFlight) {
+							t.Errorf("Write returned unexpected error: %v", err)
+							return
+						}
+						runtime.Gosched()
+					}
+				})
+			}
+
+			checkUniform := func(label string, out []byte) {
+				if len(out) != bufCase.size {
+					t.Fatalf("%s: len = %d, want %d", label, len(out), bufCase.size)
+				}
+				if out[0] != 0 {
+					t.Fatalf("%s: mode byte = %#x, want 0", label, out[0])
+				}
+				want := out[1]
+				if want == 0 {
+					t.Fatalf("%s: pattern byte = 0, want non-zero", label)
+				}
+				for i := 2; i < len(out); i++ {
+					if out[i] != want {
+						t.Fatalf("%s: torn read at byte %d: got %#x, want %#x", label, i, out[i], want)
+					}
+				}
+			}
+
+			for i := range 100 {
+				if i%2 == 0 {
+					ticket, err := h.Submit(ctx, buf)
+					if err != nil {
+						stop.Store(true)
+						wg.Wait()
+						t.Fatalf("iter %d: Submit failed: %v", i, err)
+					}
+					out, err := h.Wait(ctx, ticket)
+					if err != nil {
+						stop.Store(true)
+						wg.Wait()
+						t.Fatalf("iter %d: Wait failed: %v", i, err)
+					}
+					checkUniform("Submit+Wait", out)
+				} else {
+					outBuf, err := h.CallBuffer(ctx, buf)
+					if err != nil {
+						stop.Store(true)
+						wg.Wait()
+						t.Fatalf("iter %d: CallBuffer failed: %v", i, err)
+					}
+					readErr := outBuf.Read(func(src []byte) error {
+						checkUniform("CallBuffer", src)
+						return nil
+					})
+					_ = outBuf.Free()
+					if readErr != nil {
+						stop.Store(true)
+						wg.Wait()
+						t.Fatalf("iter %d: outBuf.Read failed: %v", i, readErr)
+					}
+				}
+			}
+
+			stop.Store(true)
+			wg.Wait()
+		})
+	}
+}

@@ -21,10 +21,12 @@ const MaxBufferBytes = 1 << 30
 // non-zero), or, for a WaitBuffer or CallBuffer result of 4 KiB or less that
 // the engine returned as bytes, Go memory (ID is 0).
 type Buffer struct {
-	// mu covers freed and data together. Free writes both; Bytes reads both.
-	// An atomic on freed alone still races the slice header: Bytes can load
-	// freed==false and then read data while Free nils it.
-	mu    sync.Mutex
+	// mu covers freed, readOnly, data, and callback serialization. Stored as a
+	// pointer into the same allocation (see newBufferStruct) so locking
+	// buf.mu in submitPrepared leaks only *Buffer's content (derefs=1) rather
+	// than *Buffer itself (derefs=0), keeping Handle.Submit(ctx, []byte) from
+	// boxing the slice header onto the heap.
+	mu    *sync.Mutex
 	id    uint64
 	state *handleState
 	data  []byte
@@ -32,9 +34,10 @@ type Buffer struct {
 	// sealed stops View. Submit sets it before the engine answers, so it is
 	// also set after a refused Submit.
 	sealed atomic.Bool
-	// inFlight guards the brief window between entering ffi.Submit and
-	// publishing the ticket in handleState.inFlightIDs. Placed after freed so
-	// it fits in the existing alignment padding without growing Buffer.
+	// inFlight guards the window between entering ffi.Submit and either
+	// publishing the ticket in handleState.inFlightIDs (id != 0) or completing
+	// the synchronous inline copy inside ffi.Submit (id == 0). Placed after
+	// freed so it fits in the existing alignment padding without growing Buffer.
 	inFlight atomic.Int32
 	// readOnly is set by an explicit Seal only, and stops Write as well as
 	// View. Guarded by mu; it fits in the same padding.
@@ -179,13 +182,28 @@ func newBufferFromRaw(s *handleState, id uint64, slice []byte) *Buffer {
 	return newBufferCharged(s, id, slice, 0)
 }
 
-func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Buffer {
-	buf := &Buffer{
-		id:       id,
-		state:    s,
-		data:     slice,
-		budgeted: charge,
+// bufferAlloc co-locates a Buffer and its sync.Mutex in a single heap
+// allocation so Buffer.mu can be a *sync.Mutex without adding an allocation.
+type bufferAlloc struct {
+	buf Buffer
+	mu  sync.Mutex
+}
+
+func newBufferStruct(s *handleState, id uint64, slice []byte, charge int64) *Buffer {
+	a := &bufferAlloc{
+		buf: Buffer{
+			id:       id,
+			state:    s,
+			data:     slice,
+			budgeted: charge,
+		},
 	}
+	a.buf.mu = &a.mu
+	return &a.buf
+}
+
+func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Buffer {
+	buf := newBufferStruct(s, id, slice, charge)
 
 	if id > 0 {
 		// AddCleanup backstop if caller forgets to explicitly Free.
@@ -214,7 +232,7 @@ func newHeapBuffer(s *handleState, data []byte) *Buffer {
 	}
 	view := backing[off : off+len(data) : off+len(data)]
 	copy(view, data)
-	return &Buffer{state: s, data: view}
+	return newBufferStruct(s, 0, view, 0)
 }
 
 // adoptHeapBuffer is newHeapBuffer without the copy when data can serve as the
@@ -235,7 +253,7 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 	n := len(data)
 	//gosree:unsafe inspect slice backing address for 64-byte alignment; pointer is never dereferenced or retained
 	if n > 0 && uintptr(unsafe.Pointer(unsafe.SliceData(data)))%heapBufferAlign == 0 {
-		return &Buffer{state: s, data: data[:n:n]}
+		return newBufferStruct(s, 0, data[:n:n], 0)
 	}
 	return newHeapBuffer(s, data)
 }
@@ -338,7 +356,7 @@ func (b *Buffer) Bytes() []byte {
 // returns, no Write or View callback is running and none will start. Do not
 // call it from inside such a callback, which would deadlock.
 func (b *Buffer) Seal() {
-	if b == nil {
+	if b == nil || b.mu == nil {
 		return
 	}
 	b.mu.Lock()
@@ -357,7 +375,8 @@ func (b *Buffer) Seal() {
 // submitted (see [Buffer.Seal]).
 //
 // Do not retain the slice passed to fn after fn returns, and do not call
-// Buffer.Free, Buffer.Seal, Buffer.View, or Handle.Close from inside fn.
+// Buffer.Free, Buffer.Seal, Buffer.View, Handle.Close, Handle.Submit, or
+// Handle.CallBuffer on the same buffer from inside fn, which will deadlock.
 func (b *Buffer) View(fn func([]byte) error) error {
 	if b == nil {
 		return ErrNilBuffer
@@ -397,9 +416,9 @@ func (b *Buffer) View(fn func([]byte) error) error {
 // buffer is in flight because Rust workers only read input buffers as &[u8].
 //
 // Callbacks must not retain the slice after returning and must not call
-// b.Free(), b.Seal(), Handle.Close(), or nested b.Read/b.Write on the same
-// buffer, as b.mu and cgoMu.RLock are held for the callback duration and doing
-// so will deadlock.
+// b.Free(), b.Seal(), Handle.Close(), Handle.Submit, Handle.CallBuffer, or
+// nested b.Read/b.Write on the same buffer, as b.mu and cgoMu.RLock are held
+// for the callback duration and doing so will deadlock.
 func (b *Buffer) Read(fn func([]byte) error) error {
 	if b == nil {
 		return ErrNilBuffer
@@ -436,9 +455,9 @@ func (b *Buffer) Read(fn func([]byte) error) error {
 // in flight; once those jobs end the buffer can be written and submitted again.
 //
 // Callbacks must not retain the slice after returning and must not call
-// b.Free(), b.Seal(), Handle.Close(), or nested b.Read/b.Write on the same
-// buffer, as b.mu and cgoMu.RLock are held for the callback duration and doing
-// so will deadlock.
+// b.Free(), b.Seal(), Handle.Close(), Handle.Submit, Handle.CallBuffer, or
+// nested b.Read/b.Write on the same buffer, as b.mu and cgoMu.RLock are held
+// for the callback duration and doing so will deadlock.
 func (b *Buffer) Write(fn func([]byte) error) error {
 	if b == nil {
 		return ErrNilBuffer
@@ -486,7 +505,7 @@ func (b *Buffer) ID() uint64 {
 // Free explicitly releases the Rust-owned buffer memory (R4).
 // If the parent handle is already closed, safely returns nil without use-after-free.
 func (b *Buffer) Free() error {
-	if b == nil {
+	if b == nil || b.mu == nil {
 		return nil
 	}
 	b.mu.Lock()
@@ -501,10 +520,9 @@ func (b *Buffer) Free() error {
 	state := b.state
 	charge := b.budgeted
 	// Drop our own view before releasing the lock, so a Bytes that acquires it
-	// next sees freed and never copies this header out.
-	// An id-0 buffer's data is Go memory and is never written after
-	// construction, so Submit can read it after an atomic freed check without
-	// a lock (see submitInput). Only a Rust view is withdrawn here.
+	// next sees freed and never copies this header out. Only a Rust view is
+	// withdrawn here; an id-0 buffer's backing memory is Go-managed and
+	// submitPrepared checks freed under b.mu before reading b.data.
 	if b.id != 0 {
 		b.data = nil
 	}

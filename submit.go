@@ -262,23 +262,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 			return 0, errors.New("gusset: buffer belongs to a different handle")
 		}
 		bufferID = v.id
-		if bufferID == 0 {
-			// A Go-heap result buffer (see waitBuffer): no Rust id to pass, so
-			// its bytes travel inline. Id 0 used to mean "no input", which
-			// silently ran the engine on nothing. Data and liveness are read
-			// in a way a concurrent Free cannot tear: freed was checked above,
-			// and an id-0 buffer's data is never written after construction
-			// (Free leaves it; the memory is Go's). A Free racing this Submit
-			// therefore sends the real bytes, never the nil that used to
-			// arrive as empty input. No lock: any mutex on this path made
-			// *Buffer escape, which boxed every Submit input on the heap
-			// (SubmitWait 2 -> 3 allocs/op).
-			data := v.data
-			if len(data) > MaxInlineBytes {
-				return 0, errBufferInputTooLarge
-			}
-			rawInput = data
-		}
+		// For bufferID == 0 (Go-heap result buffer), rawInput is read under
+		// buf.mu in submitPrepared so it serializes with concurrent
+		// Buffer.Write and Buffer.Free.
 	}
 
 	return s.submitPrepared(ctx, rawInput, bufferID, buf)
@@ -413,14 +399,33 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 		return 0, errHandlePoisoned
 	}
 	if buf != nil {
-		buf.sealed.Store(true)
-		if bufferID != 0 {
-			buf.inFlight.Add(1)
+		buf.mu.Lock()
+		if buf.freed.Load() {
+			buf.mu.Unlock()
+			s.cgoMu.RUnlock()
+			<-s.sem
+			if s.closed.Load() {
+				return 0, errBufferClosed
+			}
+			return 0, errors.New("gusset: buffer is freed or closed")
 		}
+		if bufferID == 0 {
+			data := buf.data
+			if len(data) > MaxInlineBytes {
+				buf.mu.Unlock()
+				s.cgoMu.RUnlock()
+				<-s.sem
+				return 0, errBufferInputTooLarge
+			}
+			rawInput = data
+		}
+		buf.sealed.Store(true)
+		buf.inFlight.Add(1)
+		buf.mu.Unlock()
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
-		if buf != nil && bufferID != 0 {
+		if buf != nil {
 			buf.inFlight.Add(-1)
 		}
 		s.cgoMu.RUnlock()
@@ -451,7 +456,7 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 		s.inFlightIDCounts[bufferID]++
 		s.hasInFlightIDs.Store(true)
 	}
-	if buf != nil && bufferID != 0 {
+	if buf != nil {
 		buf.inFlight.Add(-1)
 	}
 	var hasDeferredObs bool
