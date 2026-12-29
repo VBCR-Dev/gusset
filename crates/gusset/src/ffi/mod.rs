@@ -678,25 +678,25 @@ pub unsafe extern "C" fn gusset_handle_close(handle: *mut Handle, status: *mut F
         return unsafe { refuse_arg(status, "handle is null") };
     }
 
-    // SAFETY: `status` is null or valid for writing an `FfiStatus`, and
-    // `handle` is a non-null pointer originally produced by `Arc::into_raw` in
-    // `gusset_handle_open` and closed at most once per the FFI contract.
+    // SAFETY: `handle` is a non-null pointer originally produced by `Arc::into_raw`
+    // in `gusset_handle_open` and closed at most once per the FFI contract.
+    let arc = unsafe { Arc::from_raw(handle) };
+
+    // SAFETY: `status` is null or valid for writing an `FfiStatus`.
     let res = unsafe {
         ffi_guard_code(status, || {
-            let arc = Arc::from_raw(handle);
+            #[cfg(test)]
+            fault::trip();
             // On a timed-out join, close keeps another Arc on the joiner.
             // Dropping this one then does not free the pool under a worker
             // that is still inside an engine call.
-            let joined = arc.close();
-            drop(arc);
-            joined.map_err(FfiError::from)
+            arc.close().map_err(FfiError::from)
         })
     };
 
-    match res {
-        Ok(()) => FFI_OK,
-        Err(code) => code,
-    }
+    let code = handle_outcome(&arc, res);
+    ffi_guard_or((), || drop(arc));
+    code
 }
 
 /// 6. Submits work to the handle pool (R16).
@@ -1002,6 +1002,11 @@ pub unsafe extern "C" fn gusset_handle_ring(
     // SAFETY: `handle` is non-null and live for the duration of this call per
     // the FFI contract.
     let h = unsafe { &*handle };
+    if h.is_poisoned() {
+        // SAFETY: FFI caller guarantees `status` is null or valid for writing an `FfiStatus`.
+        return unsafe { refuse_poisoned(status) };
+    }
+
     // SAFETY: `status` is null or valid for writing an `FfiStatus`, and all
     // four out-pointers were checked non-null and are valid writable pointers.
     let res = unsafe {
@@ -1017,7 +1022,8 @@ pub unsafe extern "C" fn gusset_handle_ring(
         })
     };
 
-    handle_outcome(h, res)
+    // SAFETY: `status` is null or was initialized by `ffi_guard_code` above.
+    unsafe { poison_checked_outcome(h, status, res) }
 }
 
 /// 9b. Drops the reference `gusset_handle_ring` returned. NULL is a no-op.
@@ -1655,11 +1661,146 @@ mod export_panic_poisons_tests {
             // SAFETY: `buf_alloc` initialized `st`.
             unsafe { gusset_status_free(&mut st) };
             assert_eq!(rc, FFI_POISONED, "{name}: a later buf_alloc must fail fast");
+            let rc = handle_ring(raw, &mut st);
+            // SAFETY: `handle_ring` initialized `st`.
+            unsafe { gusset_status_free(&mut st) };
+            assert_eq!(
+                rc, FFI_POISONED,
+                "{name}: a later handle_ring must fail fast"
+            );
 
             assert!(handle.close().is_ok());
             // SAFETY: `r` is the read end this test opened.
             unsafe { libc::close(r) };
         }
+    }
+
+    #[test]
+    fn a_panic_caught_in_handle_close_poisons_the_handle() {
+        let (handle, r) = open();
+        // Hold a clone so we can inspect the handle's poison state after
+        // `gusset_handle_close` consumes the caller's raw Arc reference.
+        let raw = Arc::into_raw(Arc::clone(&handle)) as *mut Handle;
+        let mut st = FfiStatus::ok();
+
+        fault::arm();
+        // SAFETY: `raw` was produced by `Arc::into_raw` above and `st` is a valid local.
+        let rc = unsafe { gusset_handle_close(raw, &mut st) };
+        let code = st.code;
+        // SAFETY: `gusset_handle_close` initialized `st`.
+        unsafe { gusset_status_free(&mut st) };
+        assert_eq!(
+            rc, FFI_PANIC,
+            "gusset_handle_close: an injected panic must report FFI_PANIC"
+        );
+        assert_eq!(
+            code, FFI_PANIC,
+            "gusset_handle_close: status must carry FFI_PANIC"
+        );
+        assert!(
+            handle.is_poisoned(),
+            "gusset_handle_close: a panic caught at the boundary must poison the handle (I2)"
+        );
+
+        let live_raw = Arc::as_ptr(&handle) as *mut Handle;
+        let rc = submit(live_raw, &mut st);
+        // SAFETY: `submit` initialized `st`.
+        unsafe { gusset_status_free(&mut st) };
+        assert_eq!(
+            rc, FFI_POISONED,
+            "gusset_handle_close: later submit must fail fast"
+        );
+        let rc = buf_alloc(live_raw, &mut st);
+        // SAFETY: `buf_alloc` initialized `st`.
+        unsafe { gusset_status_free(&mut st) };
+        assert_eq!(
+            rc, FFI_POISONED,
+            "gusset_handle_close: later buf_alloc must fail fast"
+        );
+        let rc = handle_ring(live_raw, &mut st);
+        // SAFETY: `handle_ring` initialized `st`.
+        unsafe { gusset_status_free(&mut st) };
+        assert_eq!(
+            rc, FFI_POISONED,
+            "gusset_handle_close: later handle_ring must fail fast"
+        );
+
+        assert!(handle.close().is_ok());
+        // SAFETY: `r` is the read end this test opened.
+        unsafe { libc::close(r) };
+    }
+
+    #[test]
+    fn handle_ring_refuses_poisoned_handle_without_touching_out_pointers() {
+        let (handle, r) = open();
+        let raw = Arc::as_ptr(&handle) as *mut Handle;
+
+        // Poison the handle via an FFI_PANIC in gusset_submit.
+        let mut st = FfiStatus::ok();
+        fault::arm();
+        assert_eq!(submit(raw, &mut st), FFI_PANIC);
+        // SAFETY: `submit` initialized `st`.
+        unsafe { gusset_status_free(&mut st) };
+        assert!(handle.is_poisoned());
+
+        let sentinel_ring = ptr::dangling::<Ring>();
+        let sentinel_shared = ptr::dangling::<u8>();
+        let sentinel_slots = ptr::dangling::<u8>();
+        let sentinel_cap = 0xDEAD_BEEF_CAFE_BABEu64;
+
+        let mut out_ring = sentinel_ring;
+        let mut out_shared = sentinel_shared;
+        let mut out_slots = sentinel_slots;
+        let mut out_capacity = sentinel_cap;
+        let mut st = FfiStatus::ok();
+
+        // SAFETY: `raw` is live; all out-pointers and `st` are valid locals.
+        let rc = unsafe {
+            gusset_handle_ring(
+                raw,
+                &mut out_ring,
+                &mut out_shared,
+                &mut out_slots,
+                &mut out_capacity,
+                &mut st,
+            )
+        };
+        let (code, line) = (st.code, st.line);
+        // SAFETY: `gusset_handle_ring` initialized `st.msg` / `st.msg_len`.
+        let msg = unsafe {
+            if st.msg.is_null() {
+                String::new()
+            } else {
+                String::from_utf8_lossy(std::slice::from_raw_parts(st.msg, st.msg_len)).into_owned()
+            }
+        };
+        // SAFETY: `gusset_handle_ring` initialized `st`.
+        unsafe { gusset_status_free(&mut st) };
+
+        assert_eq!(
+            rc, FFI_POISONED,
+            "gusset_handle_ring must refuse poisoned handle"
+        );
+        assert_eq!(code, FFI_POISONED, "status must carry FFI_POISONED");
+        assert_eq!(
+            msg, "handle is poisoned",
+            "status must carry R10 poisoned text"
+        );
+        assert_eq!(line, 0, "poisoned refusal must have no source location");
+        assert_eq!(out_ring, sentinel_ring, "out_ring must remain untouched");
+        assert_eq!(
+            out_shared, sentinel_shared,
+            "out_shared must remain untouched"
+        );
+        assert_eq!(out_slots, sentinel_slots, "out_slots must remain untouched");
+        assert_eq!(
+            out_capacity, sentinel_cap,
+            "out_capacity must remain untouched"
+        );
+
+        assert!(handle.close().is_ok());
+        // SAFETY: `r` is the read end this test opened.
+        unsafe { libc::close(r) };
     }
 
     /// The status a poisoned submit carries: code and the exact R10 text, with
