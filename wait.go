@@ -183,22 +183,23 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 // and the ticket ended. err reports a ticket that cannot be claimed. With
 // neither, the ticket is live, still running, and has no waiter: the caller
 // either registers as its waiter or abandons it, still under mu.
-func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64, done bool, err error) {
+func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64, spillToFree spillBuf, releasePerm bool, done bool, err error) {
 	if res, done := s.completed[ticket]; done {
 		delete(s.completed, ticket)
 		s.notifyUncollectedLocked()
-		return res, s.collectLocked(ticket), true, nil
+		takeID, spillToFree, releasePerm := s.collectLocked(ticket)
+		return res, takeID, spillToFree, releasePerm, true, nil
 	}
 
 	// An abandoned ticket is spent. Its result is already promised to the bin,
 	// so a second waiter could only park for a completion it will never be
 	// handed — the same forever-park the abandonment exists to remove.
 	if _, gone := s.abandoned[ticket]; gone {
-		return callResult{}, 0, false, ErrUnknownTicket
+		return callResult{}, 0, spillBuf{}, false, false, ErrUnknownTicket
 	}
 
 	if s.closed.Load() || s.drainExited.Load() {
-		return callResult{}, 0, false, s.closedErr()
+		return callResult{}, 0, spillBuf{}, false, false, s.closedErr()
 	}
 
 	// Refuse a ticket this handle is not holding.
@@ -209,7 +210,7 @@ func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64,
 	// the caller forever and its context deadline did nothing at all. semTickets is
 	// exactly the set of live tickets this handle issued and has not yet handed back.
 	if _, live := s.semTickets[ticket]; !live {
-		return callResult{}, 0, false, ErrUnknownTicket
+		return callResult{}, 0, spillBuf{}, false, false, ErrUnknownTicket
 	}
 
 	// Refuse a second waiter rather than displacing the first.
@@ -223,9 +224,9 @@ func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64,
 	// return used to consume it, so a third Submit could enter while the job
 	// was still running (I4).
 	if _, busy := s.pending[ticket]; busy {
-		return callResult{}, 0, false, ErrTicketBusy
+		return callResult{}, 0, spillBuf{}, false, false, ErrTicketBusy
 	}
-	return callResult{}, 0, false, nil
+	return callResult{}, 0, spillBuf{}, false, false, nil
 }
 
 // cancelFn is ffi.Cancel as Handle.Cancel calls it, replaceable in internal
@@ -315,21 +316,23 @@ func (s *handleState) discard(ticket uint64) error {
 		return s.closedErr()
 	}
 	s.mu.Lock()
-	_, takeID, done, err := s.claimLocked(ticket)
+	_, takeID, spillToFree, releasePerm, done, err := s.claimLocked(ticket)
 	if !done && err == nil {
 		// Running, with no waiter: deliver frees the result and returns the
 		// permit when the completion lands.
 		s.markAbandonedLocked(ticket)
 	}
 	s.mu.Unlock()
+	s.finishCollect(spillToFree, releasePerm)
 	s.discardTake(takeID)
 	return err
 }
 
 func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResult, uint64, error) {
 	s.mu.Lock()
-	if res, takeID, done, err := s.claimLocked(ticket); done || err != nil {
+	if res, takeID, spillToFree, releasePerm, done, err := s.claimLocked(ticket); done || err != nil {
 		s.mu.Unlock()
+		s.finishCollect(spillToFree, releasePerm)
 		if err != nil {
 			return callResult{}, 0, err
 		}
@@ -386,8 +389,9 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	if received {
 		s.mu.Lock()
 		s.recycleWaitChanLocked(ticketCh)
-		takeID := s.collectLocked(ticket)
+		takeID, spillToFree, releasePerm := s.collectLocked(ticket)
 		s.mu.Unlock()
+		s.finishCollect(spillToFree, releasePerm)
 		if res.err != nil {
 			s.discardTake(takeID)
 			return callResult{}, 0, res.err
@@ -403,8 +407,9 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		select {
 		case <-ticketCh:
 			s.recycleWaitChanLocked(ticketCh)
-			takeID := s.collectLocked(ticket)
+			takeID, spillToFree, releasePerm := s.collectLocked(ticket)
 			s.mu.Unlock()
+			s.finishCollect(spillToFree, releasePerm)
 			s.discardTake(takeID)
 			return callResult{}, 0, s.closedErr()
 		default:
@@ -438,8 +443,9 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		// Raced: the completion landed between ctx firing and this lock, so
 		// there is nothing to cancel or abandon and the permit is free now.
 		s.recycleWaitChanLocked(ticketCh)
-		takeID := s.collectLocked(ticket)
+		takeID, spillToFree, releasePerm := s.collectLocked(ticket)
 		s.mu.Unlock()
+		s.finishCollect(spillToFree, releasePerm)
 		s.discardTake(takeID)
 		// A panic that arrived in the race window is reported as the panic,
 		// not as the deadline: the caller asked what happened to its work

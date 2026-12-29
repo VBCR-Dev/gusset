@@ -737,9 +737,16 @@ pub unsafe extern "C" fn gusset_submit(
     // length past isize::MAX is undefined behaviour — in a debug build its
     // precondition check aborts rather than unwinds, so no firewall below could
     // catch it — and a null pointer with a length used to be read as empty input,
-    // running the engine on bytes the caller never sent. A buffer submission
-    // carries its input by id, so any inline bytes alongside it are ignored and
-    // never touched.
+    // running the engine on bytes the caller never sent. For a buffer submission
+    // (`buffer_id != 0`), a null `input_ptr` with a nonzero `input_len` selects
+    // a prefix slice `&buf[..input_len]` (validated against `buf.len()` in
+    // `submit_classified`); `input_len == 0` submits the full buffer, and any
+    // non-null inline bytes alongside a buffer id are ignored as before.
+    let buffer_len = if buffer_id != 0 && input_ptr.is_null() {
+        input_len
+    } else {
+        0
+    };
     let input_slice: &[u8] = if buffer_id != 0 || input_len == 0 {
         &[]
     } else if input_ptr.is_null() {
@@ -768,7 +775,7 @@ pub unsafe extern "C" fn gusset_submit(
         ffi_guard_code(status, || {
             #[cfg(test)]
             fault::trip();
-            let ticket = h.submit_classified(call_header, input_slice, buffer_id)?;
+            let ticket = h.submit_classified(call_header, input_slice, buffer_id, buffer_len)?;
             ptr::write(out_ticket, ticket);
             Ok(())
         })
@@ -2698,6 +2705,178 @@ mod miri_export_guard_tests {
             assert_eq!(written, 0);
             let mut buf = [0u8; 8];
             gusset_drain_logs(buf.as_mut_ptr(), buf.len(), ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod buffer_prefix_slice_tests {
+    use super::*;
+
+    #[test]
+    fn gusset_submit_buffer_prefix_slicing_and_bounds() {
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` is a valid 2-element i32 array for `libc::pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+
+        let mut handle: *mut Handle = ptr::null_mut();
+        let mut st = FfiStatus::ok();
+        // SAFETY: `handle` and `st` are valid writable pointers; `write_fd` is a pipe write end.
+        let rc =
+            unsafe { gusset_handle_open(2, write_fd as libc::uintptr_t, &mut handle, &mut st) };
+        assert_eq!(rc, FFI_OK, "gusset_handle_open failed");
+        assert!(!handle.is_null());
+
+        let mut buf_id = 0u64;
+        let mut buf_ptr: *mut u8 = ptr::null_mut();
+        const CAP: usize = 8192;
+        // SAFETY: `handle` is live and out pointers are valid.
+        let rc = unsafe { gusset_buf_alloc(handle, CAP, &mut buf_id, &mut buf_ptr, &mut st) };
+        assert_eq!(rc, FFI_OK, "gusset_buf_alloc failed");
+        assert!(buf_id > 0 && !buf_ptr.is_null());
+
+        // Fill buffer with mode 0 (echo) + deterministic bytes.
+        // SAFETY: `buf_ptr` points to `CAP` writable bytes owned by `handle`.
+        let buf_slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, CAP) };
+        for (i, b) in buf_slice.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(5);
+        }
+        buf_slice[0] = 0; // diagnostic mode 0: echo
+
+        let header = CallHeader {
+            flags: crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+            ..CallHeader::default()
+        };
+
+        let read_ticket = |fd: i32| -> u64 {
+            let mut raw = [0u8; 8];
+            let mut got = 0usize;
+            while got < 8 {
+                // SAFETY: `fd` is a live pipe read end; buffer slice is in bounds.
+                let n = unsafe {
+                    libc::read(fd, raw.as_mut_ptr().add(got) as *mut libc::c_void, 8 - got)
+                };
+                assert!(n > 0, "pipe read failed or EOF: {}", n);
+                got += n as usize;
+            }
+            u64::from_ne_bytes(raw)
+        };
+
+        // 1. Prefix slice: 0 < input_len < CAP with input_ptr == NULL.
+        let prefix_len = 5000usize;
+        let mut ticket = 0u64;
+        // SAFETY: `handle`, `header`, `ticket`, and `st` are valid; null input_ptr with buffer_id > 0 selects prefix length.
+        let rc = unsafe {
+            gusset_submit(
+                handle,
+                &header,
+                ptr::null(),
+                prefix_len,
+                buf_id,
+                &mut ticket,
+                &mut st,
+            )
+        };
+        assert_eq!(rc, FFI_OK, "prefix submit failed");
+        assert_eq!(read_ticket(read_fd), ticket);
+
+        let mut out_buf_id = 0u64;
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len = 0usize;
+        // SAFETY: `handle` is live and out pointers are valid.
+        let rc = unsafe {
+            gusset_take(
+                handle,
+                ticket,
+                &mut out_buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                &mut st,
+            )
+        };
+        assert_eq!(rc, FFI_OK, "take for prefix submit failed");
+        assert_eq!(out_len, prefix_len);
+        // SAFETY: `out_ptr` is valid for `out_len` bytes until freed.
+        let got_prefix = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        assert_eq!(got_prefix, &buf_slice[..prefix_len]);
+        let clean_id = out_buf_id & !crate::pool::TAKE_OWNED_FLAG;
+        if clean_id > 0 {
+            // SAFETY: `handle` is live and `clean_id` came from `gusset_take`.
+            let free_rc = unsafe { gusset_buf_free(handle, clean_id, &mut st) };
+            assert_eq!(free_rc, FFI_OK);
+        }
+
+        // 2. Full buffer backward compatibility: input_len == 0 with input_ptr == NULL.
+        let mut ticket_full = 0u64;
+        // SAFETY: `handle`, `header`, `ticket_full`, and `st` are valid.
+        let rc = unsafe {
+            gusset_submit(
+                handle,
+                &header,
+                ptr::null(),
+                0,
+                buf_id,
+                &mut ticket_full,
+                &mut st,
+            )
+        };
+        assert_eq!(rc, FFI_OK, "full buffer submit failed");
+        assert_eq!(read_ticket(read_fd), ticket_full);
+
+        let mut full_out_id = 0u64;
+        let mut full_out_ptr: *mut u8 = ptr::null_mut();
+        let mut full_out_len = 0usize;
+        // SAFETY: `handle` is live and out pointers are valid.
+        let rc = unsafe {
+            gusset_take(
+                handle,
+                ticket_full,
+                &mut full_out_id,
+                &mut full_out_ptr,
+                &mut full_out_len,
+                &mut st,
+            )
+        };
+        assert_eq!(rc, FFI_OK, "take for full buffer submit failed");
+        assert_eq!(full_out_len, CAP);
+        let clean_full_id = full_out_id & !crate::pool::TAKE_OWNED_FLAG;
+        if clean_full_id > 0 {
+            assert_eq!(
+                // SAFETY: `handle` is live and `clean_full_id` came from `gusset_take`.
+                unsafe { gusset_buf_free(handle, clean_full_id, &mut st) },
+                FFI_OK
+            );
+        }
+
+        // 3. Out-of-bounds prefix length: input_len > buf.len() returns FFI_BAD_ARG.
+        let mut ticket_bad = 0u64;
+        // SAFETY: `handle`, `header`, `ticket_bad`, and `st` are valid.
+        let rc = unsafe {
+            gusset_submit(
+                handle,
+                &header,
+                ptr::null(),
+                CAP + 1,
+                buf_id,
+                &mut ticket_bad,
+                &mut st,
+            )
+        };
+        assert_eq!(
+            rc, FFI_BAD_ARG,
+            "expected FFI_BAD_ARG for input_len > buf.len()"
+        );
+        assert_eq!(st.code, FFI_BAD_ARG);
+        // SAFETY: `st` was initialized by `gusset_submit`.
+        unsafe { gusset_status_free(&mut st) };
+
+        // SAFETY: `handle` is live and closed once; `read_fd` is owned by this test.
+        unsafe {
+            assert_eq!(gusset_buf_free(handle, buf_id, &mut st), FFI_OK);
+            assert_eq!(gusset_handle_close(handle, &mut st), FFI_OK);
+            libc::close(read_fd);
         }
     }
 }

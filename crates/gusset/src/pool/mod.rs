@@ -128,8 +128,8 @@ enum TaskPayload {
     Small { len: u8, bytes: [u8; SMALL_INPUT] },
     /// Inlined payload for small inputs (<= 4 KiB).
     Inline(Vec<u8>),
-    /// Reference-counted shared buffer for large inputs (> 4 KiB).
-    Shared(Arc<RawBuffer>),
+    /// Reference-counted shared buffer for large inputs (> 4 KiB), sliced to `len`.
+    Shared { buf: Arc<RawBuffer>, len: usize },
 }
 
 /// Work unit sent to worker threads.
@@ -616,18 +616,25 @@ impl Handle {
 
     /// Submits a task to the pool (R16 zero-copy for buffers).
     pub fn submit(&self, header: CallHeader, input: &[u8], buffer_id: u64) -> Result<u64, String> {
-        self.submit_classified(header, input, buffer_id)
+        self.submit_classified(header, input, buffer_id, 0)
             .map_err(PoolError::into_message)
     }
 
-    /// [`Handle::submit`] with the refusal classified: unknown flag bits are
-    /// [`PoolError::BadArg`]. The state refusals still come first, so a call on
-    /// a poisoned, closed or shutting-down handle reports that, not its flags.
+    /// [`Handle::submit`] with the refusal classified: unknown flag bits and
+    /// out-of-bounds buffer prefix lengths are [`PoolError::BadArg`]. The state
+    /// refusals still come first, so a call on a poisoned, closed or
+    /// shutting-down handle reports that, not its flags or length.
+    ///
+    /// When `buffer_id > 0`, `buffer_len == 0` submits the full buffer for
+    /// backward compatibility; `0 < buffer_len <= buf.len()` submits the
+    /// prefix `&buf[..buffer_len]`, and `buffer_len > buf.len()` returns
+    /// [`PoolError::BadArg`].
     pub(crate) fn submit_classified(
         &self,
         header: CallHeader,
         input: &[u8],
         buffer_id: u64,
+        buffer_len: usize,
     ) -> Result<u64, PoolError> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err("handle is poisoned".to_string().into());
@@ -661,7 +668,21 @@ impl Handle {
             let rec = buffers
                 .get(&buffer_id)
                 .ok_or_else(|| format!("buffer id {} not found", buffer_id))?;
-            TaskPayload::Shared(Arc::clone(&rec.buf))
+            let len = if buffer_len == 0 {
+                rec.buf.len()
+            } else if buffer_len > rec.buf.len() {
+                return Err(PoolError::BadArg(format!(
+                    "buffer input_len {} exceeds buffer length {}",
+                    buffer_len,
+                    rec.buf.len()
+                )));
+            } else {
+                buffer_len
+            };
+            TaskPayload::Shared {
+                buf: Arc::clone(&rec.buf),
+                len,
+            }
         } else if input.len() > MAX_INLINE_INPUT {
             return Err(format!(
                 "inline input {} bytes exceeds {}-byte copy limit; use a Buffer",

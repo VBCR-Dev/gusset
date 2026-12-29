@@ -95,9 +95,19 @@ type handleState struct {
 	// happens under mu and replaces the channel's pending entry with nil
 	// first, so nothing can send to one here. At most cap(sem) waiters exist
 	// at once (each holds a permit), so the list never outgrows that.
-	waitChans  []chan callResult
-	completed  map[uint64]callResult
-	semTickets map[uint64]struct{}
+	waitChans []chan callResult
+	// spillPool holds idle Rust spill buffers for reuse by callSpill (guarded
+	// by mu). Capped at cap(sem) entries (analogous to waitChans).
+	spillPool []spillBuf
+	// spillInFlight maps an in-flight callSpill ticket to its checked-out spill
+	// buffer (guarded by mu). Allocated lazily on first callSpill so inline
+	// handles pay zero allocation.
+	spillInFlight map[uint64]spillBuf
+	// spillCheckedOut counts spill buffers currently checked out by active or
+	// abandoned callSpill calls (guarded by mu).
+	spillCheckedOut int
+	completed       map[uint64]callResult
+	semTickets      map[uint64]struct{}
 	// abandoned holds tickets whose owner was released by its context before
 	// the engine finished. The permit stays in semTickets — the worker is still
 	// busy — and deliver reclaims both the result and the permit when the
@@ -443,11 +453,18 @@ func (s *handleState) finishClose() error {
 	s.cgoMu.Lock()
 	s.mu.Lock()
 	toFree := s.takeUnclaimedLocked()
+	spillsToFree := s.drainSpillPoolLocked()
 	s.mu.Unlock()
 	for _, id := range toFree {
 		if id != 0 && s.ptr.Valid() {
 			_ = ffi.BufFree(s.ptr, id)
 		}
+	}
+	for _, sb := range spillsToFree {
+		if sb.id != 0 && s.ptr.Valid() {
+			_ = ffi.BufFree(s.ptr, sb.id)
+		}
+		s.releaseBudget(sb.budgeted)
 	}
 	err = ffi.HandleClose(s.ptr)
 	s.ptr = ffi.Handle{}
@@ -484,7 +501,18 @@ func (s *handleState) finishClose() error {
 	clear(s.inFlightIDs)
 	clear(s.inFlightIDCounts)
 	s.hasInFlightIDs.Store(false)
+	var remainingSpillBudget int64
+	for _, sb := range s.spillPool {
+		remainingSpillBudget += sb.budgeted
+	}
+	s.spillPool = nil
+	for ticket, sb := range s.spillInFlight {
+		delete(s.spillInFlight, ticket)
+		remainingSpillBudget += sb.budgeted
+	}
+	s.spillCheckedOut = 0
 	s.mu.Unlock()
+	s.releaseBudget(remainingSpillBudget)
 
 	return err
 }
@@ -569,6 +597,7 @@ func (s *handleState) consumeAbandoned(ticket uint64) (abandoned bool, readied b
 		return false, false
 	}
 	s.releaseInFlightIDLocked(ticket)
+	spillToFree := s.reclaimSpillLocked(ticket, false)
 	delete(s.abandoned, ticket)
 	s.abandonedCount.Add(-1)
 	heldPermit := false
@@ -577,6 +606,9 @@ func (s *handleState) consumeAbandoned(ticket uint64) (abandoned bool, readied b
 		heldPermit = true
 	}
 	s.mu.Unlock()
+	if spillToFree.id != 0 {
+		s.freeSpillBuf(spillToFree)
+	}
 	if heldPermit {
 		// Never blocks: the permit for this ticket is held by definition.
 		<-s.sem

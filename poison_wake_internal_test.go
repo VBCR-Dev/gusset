@@ -9,22 +9,23 @@ import (
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
-// TestPoisonLearnedOutsideSubmitWakesParkedSubmitters covers the two paths that
-// learn a handle is poisoned without going through submitInput or drainPipe: a
-// spilled Call whose buffer allocation fails, and Cancel. Both must wake a
-// Submit parked at the uncollected ceiling, not only mark the handle (I2).
+// TestPoisonLearnedOutsideSubmitWakesParkedSubmitters covers the paths that
+// learn a handle is poisoned without going through submitInput or drainPipe:
+// NewBuffer (which allocates without taking a permit), Cancel, and a spilled
+// Call whose buffer allocation fails after acquiring a permit. Each must wake
+// a parked Submit, not only mark the handle (I2).
 func TestPoisonLearnedOutsideSubmitWakesParkedSubmitters(t *testing.T) {
 	poisoned := &Error{Code: ErrPoisoned.Code, Msg: "injected poison"}
 	for _, tc := range []struct {
 		name    string
 		trigger func(t *testing.T, h *Handle)
 	}{
-		{"spilled Call", func(t *testing.T, h *Handle) {
+		{"NewBuffer", func(t *testing.T, h *Handle) {
 			orig := bufAllocFn
 			bufAllocFn = func(ffi.Handle, int) (uint64, []byte, error) { return 0, nil, poisoned }
 			defer func() { bufAllocFn = orig }()
-			if _, err := h.Call(context.Background(), make([]byte, MaxInlineBytes+1)); !errors.Is(err, ErrPoisoned) {
-				t.Fatalf("spilled Call = %v, want ErrPoisoned", err)
+			if _, err := h.NewBuffer(MaxInlineBytes + 1); !errors.Is(err, ErrPoisoned) {
+				t.Fatalf("NewBuffer = %v, want ErrPoisoned", err)
 			}
 		}},
 		{"Cancel", func(t *testing.T, h *Handle) {
@@ -75,6 +76,55 @@ func TestPoisonLearnedOutsideSubmitWakesParkedSubmitters(t *testing.T) {
 			}
 		})
 	}
+
+	// Spilled Call acquires a pool permit before calling bufAllocFn. When its
+	// bufAllocFn learns the handle is poisoned, it must latch poison and wake
+	// any Submit parked on s.sem.
+	t.Run("spilled Call", func(t *testing.T) {
+		h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer h.Close()
+
+		orig := bufAllocFn
+		inAlloc := make(chan struct{})
+		releaseAlloc := make(chan struct{})
+		bufAllocFn = func(ffi.Handle, int) (uint64, []byte, error) {
+			close(inAlloc)
+			<-releaseAlloc
+			return 0, nil, poisoned
+		}
+		defer func() { bufAllocFn = orig }()
+
+		spillDone := make(chan error, 1)
+		go func() {
+			_, err := h.Call(context.Background(), make([]byte, MaxInlineBytes+1))
+			spillDone <- err
+		}()
+		<-inAlloc
+
+		// The single pool permit is held by the spilled Call; Submit parks on s.sem.
+		submitDone := make(chan error, 1)
+		go func() {
+			_, err := h.Submit(context.Background(), []byte{0, 2})
+			submitDone <- err
+		}()
+		time.Sleep(50 * time.Millisecond)
+		close(releaseAlloc)
+
+		if err := <-spillDone; !errors.Is(err, ErrPoisoned) {
+			t.Fatalf("spilled Call = %v, want ErrPoisoned", err)
+		}
+		select {
+		case err := <-submitDone:
+			if !errors.Is(err, ErrPoisoned) {
+				t.Fatalf("parked Submit = %v, want ErrPoisoned", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("parked Submit was not woken by spilled Call poison")
+		}
+	})
 }
 
 // Poison refuses new work; it does not change what a ticket is. A Wait or

@@ -13,9 +13,11 @@ import (
 // Call executes a unit of work synchronously within the caller's context deadline.
 //
 // Inputs up to 4 KiB travel inline; larger inputs (up to [MaxBufferBytes])
-// automatically spill through a temporary Rust-owned buffer copied on the Go
-// goroutine (R16), respecting [WithBufferBudget] and [ErrPoisoned], and freed
-// before Call returns.
+// automatically spill through a pooled Rust-owned buffer copied on the Go
+// goroutine (R16), respecting [WithBufferBudget] and [ErrPoisoned]. Spill
+// buffers are borrowed or allocated only after a pool permit is acquired, and
+// are returned to the handle's bounded spill pool (or freed) once the worker
+// completes.
 //
 // Invariant: callers park on the Go semaphore, never blocking on an OS thread (I4).
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error) {
@@ -32,7 +34,7 @@ func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error) {
 
 func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 	if len(in) <= MaxInlineBytes {
-		ticket, err := s.submitInput(ctx, in, nil, 0)
+		ticket, err := s.submitInput(ctx, in, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -41,11 +43,12 @@ func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 	return s.callSpill(ctx, in)
 }
 
-// callSpill handles synchronous Call inputs above MaxInlineBytes (4 KiB) up
-// to MaxBufferBytes by allocating a temporary Rust buffer via ffi.BufAlloc,
-// copying in on the Go goroutine under cgoMu.RLock (R16), submitting by buffer
-// ID, waiting for the result, and freeing the temporary buffer without creating
-// a *Buffer wrapper or runtime.AddCleanup registration.
+// callSpill handles synchronous Call / CallBytes inputs above MaxInlineBytes
+// (4 KiB) up to MaxBufferBytes. It acquires a pool permit and passes
+// maxUncollected checks before borrowing or allocating a Rust spill buffer,
+// copies in under cgoMu.RLock (R16), submits a prefix-sliced buffer reference,
+// and defers returning or freeing the spill buffer until the Rust worker
+// completes (normal completion or deliver/consumeAbandoned on cancellation).
 func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) {
 	n := len(in)
 	if n > MaxBufferBytes {
@@ -61,53 +64,103 @@ func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) 
 		return nil, err
 	}
 
-	var charge int64
-	if s.bufBudget > 0 {
-		if !s.reserveBudget(int64(n)) {
-			return nil, ErrBufferBudget
-		}
-		charge = int64(n)
+	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode, s.allowedOpcodes, s.traceExtractor)
+	if err != nil {
+		return nil, err
 	}
+
+	submitStart, semWait, err := s.acquirePermit(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	spill, err := s.acquireSpillBuf(n)
+	if err != nil {
+		<-s.sem
+		return nil, err
+	}
+
+	stampTimeout(ctx, &header)
 	if !s.enterCgo() {
-		s.releaseBudget(charge)
+		s.releaseCheckedOutSpill(spill, true)
+		<-s.sem
 		return nil, ErrClosed
 	}
 	if s.poisoned.Load() {
 		s.cgoMu.RUnlock()
-		s.releaseBudget(charge)
+		s.releaseCheckedOutSpill(spill, true)
+		<-s.sem
 		return nil, errHandlePoisoned
 	}
-	bufID, slice, err := bufAllocFn(s.ptr, n)
+
+	// Copy under cgoMu.RLock so finishClose cannot free Rust memory underneath
+	// an active copy into a cached or newly allocated spill buffer.
+	copy(spill.data[:n], in)
+
+	ticket, err := ffi.SubmitBuffer(s.ptr, header, spill.id, n)
 	if err != nil {
 		s.cgoMu.RUnlock()
-		s.releaseBudget(charge)
+		forceFree := errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) || errors.Is(err, ErrClosed)
 		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
 			s.latchPoisoned()
 		}
+		s.releaseCheckedOutSpill(spill, forceFree)
+		<-s.sem
 		return nil, err
 	}
-	copy(slice, in)
-	s.cgoMu.RUnlock()
 
-	ticket, err := s.submitInput(ctx, nil, nil, bufID)
-	if err != nil {
-		_ = s.bufFree(bufID)
-		s.releaseBudget(charge)
-		return nil, err
+	s.mu.Lock()
+	s.semTickets[ticket] = struct{}{}
+	releaseNow := false
+	var spillToFree spillBuf
+	if _, done := s.completed[ticket]; done {
+		delete(s.semTickets, ticket)
+		releaseNow = true
+		spillToFree = s.finishCheckedOutSpillLocked(spill, false)
+	} else {
+		if s.spillInFlight == nil {
+			s.spillInFlight = make(map[uint64]spillBuf)
+		}
+		s.spillInFlight[ticket] = spill
 	}
-	res, err := s.wait(ctx, ticket)
-	_ = s.bufFree(bufID)
-	s.releaseBudget(charge)
-	return res, err
+	var hasDeferredObs bool
+	var deferredObs pendingObservation
+	if s.observer != nil {
+		if obs, ok := s.pendingObserve[ticket]; ok {
+			delete(s.pendingObserve, ticket)
+			deferredObs = obs
+			hasDeferredObs = true
+		} else {
+			s.callTimings[ticket] = callTiming{start: submitStart, semWait: semWait}
+		}
+	}
+	s.mu.Unlock()
+	s.cgoMu.RUnlock()
+	if spillToFree.id != 0 {
+		s.freeSpillBuf(spillToFree)
+	}
+	if releaseNow {
+		<-s.sem
+	}
+	if hasDeferredObs {
+		deferredObs.stats.SemWait = semWait
+		if d := deferredObs.completedAt.Sub(submitStart); d > 0 {
+			deferredObs.stats.TotalDuration = d
+		}
+		s.invokeObserver(deferredObs.stats)
+	}
+
+	return s.wait(ctx, ticket)
 }
 
 // CallBytes executes a unit of work synchronously for a byte slice of any
 // supported size (up to [MaxBufferBytes]).
 //
 // Inputs up to 4 KiB travel inline without allocating a Rust buffer. Larger
-// inputs allocate a temporary Rust-owned buffer (charging [WithBufferBudget]),
-// copy in under the handle's cgo read lock, submit by buffer ID, wait for
-// completion, and free the temporary buffer before returning.
+// inputs acquire a pool permit, borrow or allocate a pooled Rust-owned spill
+// buffer (charging [WithBufferBudget]), copy in under the handle's cgo read
+// lock, submit by buffer ID, and return the buffer to the handle's bounded
+// spill pool (or free it) once the worker completes.
 func (h *Handle) CallBytes(ctx context.Context, in []byte) ([]byte, error) {
 	if h == nil || h.state == nil {
 		return nil, ErrNilHandle
@@ -126,7 +179,7 @@ func (h *Handle) CallBytes(ctx context.Context, in []byte) ([]byte, error) {
 // otherwise, as for WaitBuffer.
 //
 // Call cannot express this. Its input is a []byte, and a []byte over 4 KiB is
-// copied into a temporary Rust buffer on every call, which is the copy
+// copied into a pooled Rust spill buffer on every call, which is the copy
 // zero-copy exists to avoid. Without this, every adopter following the zero-copy path hand-rolls Submit plus
 // WaitBuffer, including the KeepAlive that stops the input Buffer's AddCleanup
 // backstop from freeing Rust memory while Rust is still resolving its id.
@@ -147,7 +200,7 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 		return nil, errors.New("gusset: buffer is not initialized")
 	}
 	defer runtime.KeepAlive(in)
-	ticket, err := h.state.submitInput(ctx, nil, in, 0)
+	ticket, err := h.state.submitInput(ctx, nil, in)
 	if err != nil {
 		runtime.KeepAlive(h)
 		return nil, err
@@ -207,23 +260,22 @@ func (h *Handle) Submit(ctx context.Context, in any) (uint64, error) {
 func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 	switch v := in.(type) {
 	case []byte:
-		return s.submitInput(ctx, v, nil, 0)
+		return s.submitInput(ctx, v, nil)
 	case *Buffer:
 		if v == nil {
 			return 0, ErrNilBuffer
 		}
-		return s.submitInput(ctx, nil, v, 0)
+		return s.submitInput(ctx, nil, v)
 	case nil:
-		return s.submitInput(ctx, nil, nil, 0)
+		return s.submitInput(ctx, nil, nil)
 	default:
 		return 0, errors.New("gusset: input must be []byte or *Buffer")
 	}
 }
 
-// submitInput submits either inline bytes (buf == nil && spillBufID == 0), a
-// caller *Buffer (buf != nil), or an internal auto-spilled Rust buffer ID
-// (spillBufID != 0).
-func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, spillBufID uint64) (uint64, error) {
+// submitInput submits either inline bytes (buf == nil) or a caller *Buffer
+// (buf != nil).
+func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) (uint64, error) {
 	// Closed before poisoned: a poisoned handle that was then closed used to
 	// answer ErrPoisoned, sending a caller whose policy is "on poison, close
 	// and reopen" back to close a handle it had already closed.
@@ -237,9 +289,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 	var rawInput []byte
 	var bufferID uint64
 
-	if spillBufID != 0 {
-		bufferID = spillBufID
-	} else if buf == nil {
+	if buf == nil {
 		if len(raw) > MaxInlineBytes {
 			return 0, ErrInputTooLarge
 		}
@@ -284,30 +334,14 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 	return s.submitPrepared(ctx, rawInput, bufferID, buf)
 }
 
-func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer) (uint64, error) {
-	// Fail fast when the caller's context is already cancelled or expired,
-	// before running caller trace code or touching the semaphore.
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-
-	// Trace extractor/carrier and opcode before the permit: caller code may
-	// panic or call runtime.Goexit, which cannot be recovered (see callHeaderIDs).
-	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode, s.allowedOpcodes, s.traceExtractor)
-	if err != nil {
-		return 0, err
-	}
-
-	// Acquire semaphore slot and enforce maxUncollected backpressure without
-	// holding a pool permit across an unbounded uncollected wait. stopCh closes
-	// on handle close, poison, or completion-reader exit.
-	//
+// acquirePermit acquires a pool semaphore slot and enforces maxUncollected
+// backpressure without holding a pool permit across an unbounded uncollected
+// wait. stopCh closes on handle close, poison, or completion-reader exit.
+func (s *handleState) acquirePermit(ctx context.Context) (submitStart time.Time, semWait time.Duration, err error) {
 	// woken is set once this submitter has taken the one uncollectedCh signal.
 	// If its context then ends before it is admitted, it passes the signal on:
 	// the slot is still free, and no later claim may come to wake the next one.
 	woken := false
-	var submitStart time.Time
-	var semWait time.Duration
 	if s.observer != nil {
 		submitStart = time.Now()
 	}
@@ -318,12 +352,12 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 			if woken {
 				s.passOnUncollected()
 			}
-			return 0, ctx.Err()
+			return time.Time{}, 0, ctx.Err()
 		case <-s.stopCh:
 			if s.closed.Load() || s.drainExited.Load() {
-				return 0, s.closedErr()
+				return time.Time{}, 0, s.closedErr()
 			}
-			return 0, errHandlePoisoned
+			return time.Time{}, 0, errHandlePoisoned
 		}
 
 		// In Go, select chooses pseudo-randomly when multiple channels are ready.
@@ -333,7 +367,7 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 			if woken {
 				s.passOnUncollected()
 			}
-			return 0, err
+			return time.Time{}, 0, err
 		}
 
 		// drainExited again: a permit returned by a waiter told "handle closed"
@@ -341,11 +375,11 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 		// a job whose completion nobody would ever read.
 		if s.closed.Load() || s.drainExited.Load() {
 			<-s.sem
-			return 0, s.closedErr()
+			return time.Time{}, 0, s.closedErr()
 		}
 		if s.poisoned.Load() {
 			<-s.sem
-			return 0, errHandlePoisoned
+			return time.Time{}, 0, errHandlePoisoned
 		}
 
 		if s.maxUncollected <= 0 {
@@ -367,10 +401,10 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 
 		for {
 			if s.closed.Load() || s.drainExited.Load() {
-				return 0, s.closedErr()
+				return time.Time{}, 0, s.closedErr()
 			}
 			if s.poisoned.Load() {
-				return 0, errHandlePoisoned
+				return time.Time{}, 0, errHandlePoisoned
 			}
 			s.mu.Lock()
 			below := len(s.completed) < s.maxUncollected
@@ -388,18 +422,39 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 				if woken {
 					s.passOnUncollected()
 				}
-				return 0, fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
+				return time.Time{}, 0, fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
 			case <-s.stopCh:
 				if s.closed.Load() || s.drainExited.Load() {
-					return 0, s.closedErr()
+					return time.Time{}, 0, s.closedErr()
 				}
-				return 0, errHandlePoisoned
+				return time.Time{}, 0, errHandlePoisoned
 			}
 		}
 	}
 
 	if s.observer != nil {
 		semWait = time.Since(submitStart)
+	}
+	return submitStart, semWait, nil
+}
+
+func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer) (uint64, error) {
+	// Fail fast when the caller's context is already cancelled or expired,
+	// before running caller trace code or touching the semaphore.
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	// Trace extractor/carrier and opcode before the permit: caller code may
+	// panic or call runtime.Goexit, which cannot be recovered (see callHeaderIDs).
+	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode, s.allowedOpcodes, s.traceExtractor)
+	if err != nil {
+		return 0, err
+	}
+
+	submitStart, semWait, err := s.acquirePermit(ctx)
+	if err != nil {
+		return 0, err
 	}
 
 	stampTimeout(ctx, &header)

@@ -973,6 +973,37 @@ func Submit(h Handle, header CallHeader, input []byte, bufferID uint64) (uint64,
 	return uint64(ticket), nil
 }
 
+// SubmitBuffer submits a task whose input is the first inputLen bytes of the
+// Rust-owned buffer bufferID (or the full buffer when inputLen == 0).
+func SubmitBuffer(h Handle, header CallHeader, bufferID uint64, inputLen int) (uint64, error) {
+	var cHeader C.CallHeader
+	for i := range 16 {
+		cHeader.trace_id[i] = C.uint8_t(header.TraceID[i])
+	}
+	for i := range 8 {
+		cHeader.span_id[i] = C.uint8_t(header.SpanID[i])
+	}
+	cHeader.timeout_ns = C.uint64_t(header.TimeoutNS)
+	cHeader.flags = C.uint32_t(header.Flags)
+	cHeader.reserved = C.uint32_t(header.Reserved)
+
+	var ticket C.uint64_t
+	var st C.FfiStatus
+	code := C.gusset_submit(
+		(*C.GussetHandle)(h.ptr),
+		&cHeader,
+		nil,
+		C.size_t(inputLen),
+		C.uint64_t(bufferID),
+		&ticket,
+		&st,
+	)
+	if code != C.FFI_OK {
+		return 0, statusToError(&st)
+	}
+	return uint64(ticket), nil
+}
+
 // takeSlice validates the output pointer and length returned by gusset_take
 // before constructing a Go slice over Rust memory.
 func takeSlice(outPtr unsafe.Pointer, outLen uint64) ([]byte, error) {

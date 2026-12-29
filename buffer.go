@@ -147,7 +147,7 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 
 	var charge int64
 	if s.bufBudget > 0 {
-		if !s.reserveBudget(int64(n)) {
+		if !s.reserveBudgetWithSpillEvict(int64(n)) {
 			return nil, ErrBufferBudget
 		}
 		charge = int64(n)

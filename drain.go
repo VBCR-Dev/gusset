@@ -209,8 +209,10 @@ func (s *handleState) exitDrain(err error) {
 		}
 	}
 	var toFree []uint64
+	var spillsToFree []spillBuf
 	if !s.closed.Load() {
 		toFree = s.takeUnclaimedLocked()
+		spillsToFree = s.drainSpillPoolLocked()
 	}
 	s.drainExited.Store(true)
 	// Permits held by abandoned tickets are returned by close, which
@@ -228,6 +230,9 @@ func (s *handleState) exitDrain(err error) {
 	}
 	for _, id := range toFree {
 		_ = s.bufFree(id)
+	}
+	for _, sb := range spillsToFree {
+		s.freeSpillBuf(sb)
 	}
 }
 
@@ -278,6 +283,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 	s.mu.Lock()
 	s.releaseInFlightIDLocked(ticket)
 	if _, gone := s.abandoned[ticket]; gone {
+		spillToFree := s.reclaimSpillLocked(ticket, false)
 		delete(s.abandoned, ticket)
 		s.abandonedCount.Add(-1)
 		heldPermit := false
@@ -298,6 +304,9 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 		// safety net but was unkillable by any mutation, which is how a line
 		// that guards nothing comes to look like a line that guards something.
 		s.discardTake(takeID)
+		if spillToFree.id != 0 {
+			s.freeSpillBuf(spillToFree)
+		}
 		if heldPermit {
 			// Never blocks: the permit for this ticket is held by definition.
 			<-s.sem
@@ -322,6 +331,9 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 		s.takeIDs[ticket] = takeID
 	}
 	if ch := s.pending[ticket]; ch != nil {
+		// Return retainable spill buffers to spillPool before waking the waiter
+		// so the next caller admitted after collectLocked sees the buffer ready.
+		_ = s.reclaimSpillLocked(ticket, true)
 		// The entry stays, nil, until the waiter has collected: popped its take
 		// id and returned its permit (collectLocked). Deleting it here left the
 		// ticket live with no waiter in between, and a second Wait registered
@@ -341,6 +353,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 		// the result already buffered and never parks (waitInternal).
 		return s.parkedWaiters.Load() > 0
 	}
+	spillToFree := s.reclaimSpillLocked(ticket, false)
 	s.completed[ticket] = res
 	// The worker is done and no waiter is registered. The result stays until
 	// Wait or Close. The permit does not: leaving it in semTickets wedged the
@@ -360,6 +373,9 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 		stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, heldPermit)
 	}
 	s.mu.Unlock()
+	if spillToFree.id != 0 {
+		s.freeSpillBuf(spillToFree)
+	}
 	if heldPermit {
 		<-s.sem
 	}

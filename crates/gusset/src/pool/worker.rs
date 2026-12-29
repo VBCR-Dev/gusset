@@ -79,7 +79,7 @@ fn run_unit(weak: &Weak<Handle>, unit: &WorkUnit) -> JobResult {
     let slice: &[u8] = match &unit.payload {
         TaskPayload::Small { len, bytes } => &bytes[..*len as usize],
         TaskPayload::Inline(vec) => vec.as_slice(),
-        TaskPayload::Shared(buf) => buf.as_slice(),
+        TaskPayload::Shared { buf, len } => &buf.as_slice()[..*len],
     };
 
     // Discard any location a previous, already-handled panic left for this
