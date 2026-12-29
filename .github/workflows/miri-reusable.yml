@@ -48,8 +48,9 @@ jobs:
           go-version: '1.27.5'
           cache: false
 
-      # Only --lib is checked: Miri cannot run the FFI exports or the worker threads,
-      # and pretending otherwise is how a green job comes to mean nothing.
+      # Only --lib is checked. It covers Handle, the worker pool and the FFI
+      # exports: pool/sys.rs stubs the four calls Miri does not model
+      # (F_GETPIPE_SZ, pthread_sigmask, sigaltstack, pthread_getattr_np).
       - name: Confirm the lib actually has tests for Miri to run
         run: |
           set -euo pipefail
@@ -60,15 +61,15 @@ jobs:
             exit 1
           fi
 
-      - name: Run Miri on pure modules
+      - name: Run Miri on the lib unit tests
         env:
           # Instant::now() is a host clock read, which Miri refuses under isolation.
           MIRIFLAGS: -Zmiri-disable-isolation
           MIN_PASSED: ${{ inputs.min_passed }}
-        # The pool tests carry #[cfg_attr(miri, ignore)] — Miri cannot run pipe(2)
-        # or the worker threads — so a low or zero count is reachable if the pure
-        # modules ever lose their tests. cigate test-filtered counts the tests
-        # that actually passed and fails below MIN_PASSED, whatever the exit code.
+        # Tests that need a call Miri refuses carry #[cfg_attr(miri, ignore)];
+        # tests/ci/miri_ignore_test.go keeps that list exact. cigate test-filtered
+        # counts the tests that actually passed and fails below MIN_PASSED,
+        # whatever the exit code, so a wider ignore cannot hollow out the job.
         run: go run ./tools/ci/cigate test-filtered -min-passed "${MIN_PASSED}" -- cargo miri test -p gusset --lib
 
       # The ring's reader/publisher handshake is a Dekker pair; one seed can

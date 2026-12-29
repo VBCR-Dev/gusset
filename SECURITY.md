@@ -78,7 +78,7 @@ The adopter walkthrough (`adopter.yml`, Linux and macOS) also runs on every push
 | Job | What runs |
 | :--- | :--- |
 | `sanitizer` | AddressSanitizer: nine Rust integration test files built `-Zsanitizer=address` (runtime, shutdown, null status, bounded engine errors, drain logs, counting buffers, allocator API, allocator counting, SIGPIPE), and `go test -asan` asserting that R4's deliberate cross-free is detected. The Go suite as a whole does not run under ASan |
-| `miri` | `cargo miri test -p gusset --lib` (tests that need `pipe(2)` are ignored under Miri), then a 32-seed sweep of `pool::ring` |
+| `miri` | `cargo miri test -p gusset --lib` (the few tests that need a call Miri refuses are ignored), then a 32-seed sweep of `pool::ring` |
 | `hammer` | the chaos hammer for 5 minutes under `-race` and 5 without, both with `GOGC=1` |
 | `hammer-heap` | the hammer with glibc heap checks (`GLIBC_TUNABLES=glibc.malloc.tcache_count=0:glibc.malloc.perturb=165`), then with Gusset built `-Zsanitizer=address` linked into a `go test -asan` binary |
 | `cargo-fuzz` | five libFuzzer targets over the Rust boundary, built with cargo-fuzz's default AddressSanitizer: four for 300 s each, and `ffi_exports` (the raw C exports) as five 60 s processes |

@@ -37,11 +37,17 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 - **A wake token whose pipe write failed is counted in bits 1..31 of the ring's `waiting` word, so the reader stops polling for it (`ring.rs`, `ticket_reader.go`, `internal/ffi/gusset.h`).**
 - **The completion pipe is sized in whole pages of inline records.** Linux does not split a small write across two pipe pages, so a pool near a page boundary could find its pipe full and delay a completion until the reader caught up.
 - **`tools/loadgen` reports a failed read of `/proc` or `top` instead of using a truncated one as a measurement.**
+- **An `ipc` worker's error now matches every exported gusset sentinel on the host, including `ErrBufferBudget` and `ErrOpcodeNotAllowed`, and an error that wraps several keeps them all, beside one `*gusset.Error` (`ipc/wire.go`).** Only `ErrClosed`, `ErrShutdown` and the context errors crossed before. The field is additive, so an older worker or host behaves as it did.
+- **`gussetvet` catches three R4/R5 violations it passed (`tools/gussetvet`):** a `#cgo noescape` or `nocallback` line commented out inside a `/* */` preamble, directives above an import group of several specs (cmd/cgo ignores both), and `free`, `realloc` or a trampoline in a sibling header or C++ file. It read only `.c` files. An adopter's module may now report code it did not before.
+- **`gussetseal -stage` no longer deletes its input when a symlink leads to it inside the staging directory (`tools/gussetseal/strip.go`).** It refuses, as it already did for a plain path.
+- **`cigate lint` runs the tool binary whose version it checked, not another build earlier on `PATH` (`tools/ci/cigate/lint.go`).** `make lint` and CI were not affected.
 - **Rust buffers are freed when `Take` or `BufAlloc` refuses the pointer or length it was given (`internal/ffi/ffi.go`).**
 
 ### Changed
 
 - **`gussetseal` on Linux looks for objcopy as `$OBJCOPY`, `llvm-objcopy`, the `llvm-tools` `rust-objcopy`, then the system `objcopy`.** It used `$OBJCOPY` or `objcopy` only. Set `OBJCOPY` to keep using GNU objcopy.
+- **Miri now runs the `Handle`, worker pool and FFI export tests: 138 of the 150 lib tests, with a floor of 130 in `matrix.yml` and `nightly.yml` (`pool/sys.rs`, `miri-reusable.yml`).** The nightly TSan job also plants a data race and fails if it is not reported.
+- **A CI step whose `-run` filter names several tests fails unless each one passes (`-require-pass`, `tests/ci/filtered_tests_guard_test.go`), and `abi-exports.md` is checked against the ABI version and export list.**
 - **CI pins Rust 1.101.0; the 1.100 floor is unchanged (`DECISIONS.md` 2026-12-27).** The daily leading-edge workflow now covers arm64 musl, dynamic musl, the R2 refusals and the R14 harness.
 - **Most lines from `DrainLogs` are now JSON objects (`ts_ns`, `level`, `msg`, and the trace, handle, opcode and ticket when known).** A few are still plain text. A program that parses the old text must be updated.
 - **The isolate protocol is binary (version 2), and a supervised worker is judged by heartbeats on its own control pipes (`internal/isolate`, `DECISIONS.md` 2026-12-26).** `Proc` and `Supervisor` take up to 4 MiB of `[]byte` by default. A worker is retired when a heartbeat goes unanswered for `StallTimeout`, when a job runs on that long after its caller's context ended, or when cancelled jobs hold every permit and nothing is answered. A discarded job never counts. `AllocStats` returns the worker's figures within about 200 ms, or the last ones it has.

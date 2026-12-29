@@ -320,6 +320,11 @@ func TestTelemetry_ObserverPanicDoesNotKillDrainPipe(t *testing.T) {
 			t.Fatalf("Call %d after observer panic failed: out=%v err=%v", i, out, err)
 		}
 	}
+	// Call can return before the observer runs for it: the result is handed over
+	// first. A drainPipe the panic killed would never reach 3.
+	for deadline := time.Now().Add(10 * time.Second); calls.Load() < 3 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	if got := calls.Load(); got != 3 {
 		t.Fatalf("observer invoked %d times, want 3", got)
 	}

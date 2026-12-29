@@ -34,7 +34,7 @@ type ExportComment struct {
 
 // PackageCgoInfo aggregates all cgo preambles, directives, Go C.<sym> references,
 // `//export` comments, and parsed C AST call graphs (across both preambles and
-// sibling .c files) for a single analyzed Go package.
+// sibling C sources and headers) for a single analyzed Go package.
 type PackageCgoInfo struct {
 	PkgDir         string
 	OrigFiles      []string
@@ -47,7 +47,7 @@ type PackageCgoInfo struct {
 	fileCache      map[string]*token.File
 }
 
-// InspectCgo extracts raw cgo preambles, sibling .c files, Go C.<name> references,
+// InspectCgo extracts raw cgo preambles, sibling C sources and headers, Go C.<name> references,
 // and //export directives from pass, handling both raw Go files and cmd/cgo-rewritten
 // virtual files (.cgo1.go / _cgo_gotypes.go).
 func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
@@ -189,7 +189,7 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 		}
 	}
 
-	// Discover and parse sibling .c files in PkgDir.
+	// Discover and parse sibling C sources and headers in PkgDir.
 	if info.PkgDir != "" {
 		entries, err := os.ReadDir(info.PkgDir)
 		if err == nil {
@@ -199,7 +199,7 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 					continue
 				}
 				name := e.Name()
-				if strings.HasSuffix(name, ".c") && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_") {
+				if IsCSource(name) && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_") {
 					cPaths = append(cPaths, filepath.Join(info.PkgDir, name))
 				}
 			}
@@ -221,9 +221,19 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 	return info, nil
 }
 
+// IsCSource reports whether name has an extension go build hands to cgo as a C,
+// C++ or Objective-C source or header.
+func IsCSource(name string) bool {
+	switch filepath.Ext(name) {
+	case ".c", ".cc", ".cpp", ".cxx", ".m", ".h", ".hh", ".hpp", ".hxx":
+		return true
+	}
+	return false
+}
+
 // PosForFileLine returns a valid token.Pos in pass.Fset corresponding to
 // (filename, line, col). If filename is not yet in pass.Fset (such as a sibling
-// .c file or an original .go file replaced by .cgo1.go), it is added to pass.Fset
+// C file or an original .go file replaced by .cgo1.go), it is added to pass.Fset
 // so diagnostics carry exact file:line:col positions.
 func (info *PackageCgoInfo) PosForFileLine(pass *analysis.Pass, filename string, line, col int) token.Pos {
 	clean := filepath.Clean(filename)
@@ -449,12 +459,9 @@ func extractPreambles(file *ast.File, fset *token.FileSet) []preambleBlock {
 		doc := imp.Doc
 		if doc == nil {
 			for _, d := range file.Decls {
-				if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.IMPORT {
-					for _, sp := range g.Specs {
-						if sp == imp {
-							doc = g.Doc
-						}
-					}
+				// cmd/cgo reads the declaration's doc only when "C" is its one spec.
+				if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.IMPORT && len(g.Specs) == 1 && g.Specs[0] == imp {
+					doc = g.Doc
 				}
 			}
 		}

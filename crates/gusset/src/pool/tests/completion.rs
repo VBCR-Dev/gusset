@@ -28,7 +28,6 @@ fn full_pipe() -> (i32, i32) {
 /// Ported from `write_ticket_gives_up_on_a_permanently_full_pipe`, which
 /// tested a bounded writer no production path used.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn write_completion_gives_up_on_a_full_pipe_once_the_handle_closes() {
     let (r, w) = full_pipe();
     let lock = Mutex::new(());
@@ -80,7 +79,7 @@ fn write_completion_gives_up_on_a_full_pipe_once_the_handle_closes() {
 /// refuses non-pipes, so the handle is opened on a pipe and the socket is
 /// swapped in as its write descriptor.
 #[test]
-#[cfg_attr(miri, ignore)]
+#[cfg_attr(miri, ignore = "needs an AF_UNIX socket")]
 fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
     let (r, w) = make_pipe();
     let handle = match Handle::open(1, w) {
@@ -146,7 +145,6 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
 ///
 /// Ported from `write_ticket_succeeds_once_a_stalled_reader_drains`.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn write_completion_succeeds_once_a_stalled_reader_drains() {
     let (r, w) = full_pipe();
     let lock = Mutex::new(());
@@ -230,7 +228,6 @@ fn completion_pipe_sizing_falls_back_to_tickets_then_refuses() {
 /// holds 672 of them in 4 KiB pages.
 #[test]
 #[cfg(target_os = "linux")]
-#[cfg_attr(miri, ignore)]
 fn a_pipe_sized_for_records_holds_pool_size_of_the_longest() {
     for pool in [1, 42, 43, 170, 672, 673, 682, 683, 1024] {
         let (r, w) = make_pipe();
@@ -259,7 +256,6 @@ fn a_pipe_sized_for_records_holds_pool_size_of_the_longest() {
 /// With the pipe sized for tickets only, a caller that asks for inline
 /// records still gets bare tickets, and every result is taken as before.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn ticket_only_pipe_ignores_the_inline_flag() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     let (r, w) = make_pipe();
@@ -323,7 +319,6 @@ fn word(b: &[u8]) -> u64 {
 /// bytes arrives in the record and is never stored; one byte more, an
 /// error, or a caller without the flag gets a bare ticket and a take.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn inline_completion_records_carry_small_results_only_when_asked() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     let (r, w) = make_pipe();
@@ -394,7 +389,6 @@ fn inline_completion_records_carry_small_results_only_when_asked() {
 /// silent; a full ring spills into the pipe and counts the overflow; a
 /// reader that announced it is parking gets exactly one wake token.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     use std::sync::atomic::Ordering::SeqCst;
@@ -508,7 +502,6 @@ fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
 /// workers: the reader parks with a timeout, and a timeout with work
 /// outstanding fails the test with the state it found.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     use std::sync::Condvar;
@@ -516,6 +509,8 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
     use std::time::{Duration, Instant};
 
     for &(pool, jobs, submitters) in &[(1usize, 3000u64, 2usize), (2, 6000, 4), (4, 8000, 8)] {
+        // Miri runs a job in milliseconds, not microseconds.
+        let jobs = if cfg!(miri) { jobs / 100 } else { jobs };
         let (r, w) = make_pipe();
         // SAFETY: fcntl on a descriptor this test owns.
         unsafe { libc::fcntl(r, libc::F_SETFL, libc::O_NONBLOCK) };
@@ -718,7 +713,6 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
 /// finally closed the descriptor after joining every worker (unbounded
 /// for an engine that never checks its cancel flag).
 #[test]
-#[cfg_attr(miri, ignore)]
 fn overflow_counts_only_spills_that_reached_the_pipe() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     use std::sync::atomic::Ordering::SeqCst;
@@ -796,7 +790,6 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
 /// With GUSSET_FLAG_TELEMETRY clear, a real worker completing through the ring
 /// must not write the slot's telemetry.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn worker_with_telemetry_flag_clear_leaves_slot_telemetry_untouched() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     use crate::pool::ring::SlotTelemetry;
@@ -847,7 +840,6 @@ fn worker_with_telemetry_flag_clear_leaves_slot_telemetry_untouched() {
 /// With GUSSET_FLAG_TELEMETRY set, a real worker writes queue_delay_ns,
 /// exec_ns, worker_id, and outcome_flags into the slot.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn worker_with_telemetry_flag_set_populates_slot_telemetry() {
     use crate::header::{GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_TELEMETRY};
     use crate::pool::ring::{
@@ -985,7 +977,6 @@ fn telemetry_of_one_job(trace_id: [u8; 16], input: &[u8]) -> crate::pool::ring::
 /// The worker returns bytes, and storing them makes a large result a buffer.
 /// The outcome names what was announced, not what the engine returned.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn telemetry_outcome_names_the_announced_result() {
     use crate::pool::ring::TELEMETRY_OUTCOME_BUFFER;
 
@@ -997,7 +988,6 @@ fn telemetry_outcome_names_the_announced_result() {
 /// guard. That completion must carry telemetry too: the reader takes whatever
 /// the slot holds, which is otherwise the previous job's.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn telemetry_survives_every_delivery_fault() {
     use super::{COMPLETE_PANIC_TRACE, DELIVER_PRE_COMPLETE_PANIC_TRACE, POST_ENGINE_PANIC_TRACE};
     use crate::pool::ring::TELEMETRY_OUTCOME_PANIC;
@@ -1025,7 +1015,6 @@ fn telemetry_survives_every_delivery_fault() {
 /// 49-byte errors, hosts without GUSSET_FLAG_INLINE_ERROR, cancellations, and
 /// panics fall back to bare tickets and `handle.take`.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn inline_error_records_carry_small_typed_errors_and_preserve_large_ones() {
     use crate::header::{GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_INLINE_ERROR};
     use crate::pool::{INLINE_ERROR_FLAG, JobError};

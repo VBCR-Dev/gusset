@@ -10,7 +10,6 @@ use std::thread;
 /// Opcode 0 never reaches the registry. Registering it must fail, and the
 /// handler must not become the one opcode 0 actually runs.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn register_engine_rejects_opcode_zero() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     let marker = Arc::new(AtomicBool::new(false));
@@ -52,7 +51,6 @@ fn register_engine_rejects_opcode_zero() {
 
 /// A second `register_engine` for the same opcode must not replace the first.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn register_engine_does_not_overwrite_an_opcode() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     const OPCODE: u32 = 9301;
@@ -91,7 +89,6 @@ fn register_engine_does_not_overwrite_an_opcode() {
 /// existing API) drops that state, and the next handle does not work
 /// until the adopter registers again. The poisoned handle stays poisoned.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     const OPCODE: u32 = 9303;
@@ -177,7 +174,6 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
 /// `close` must return while a worker is still inside an engine that
 /// ignores cancellation, and must not report that the join succeeded.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn close_returns_while_a_worker_ignores_cancel() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     const OPCODE: u32 = 9302;
@@ -269,7 +265,6 @@ fn job_error_constructors_and_conversions() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore)]
 fn register_typed_engine_preserves_domain_code_and_rejects_duplicates() {
     use crate::pool::{JobError, register_typed_engine};
 

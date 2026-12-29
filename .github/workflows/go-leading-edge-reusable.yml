@@ -138,7 +138,10 @@ jobs:
         if: success() || failure()
         run: |
           set -euo pipefail
-          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
+          go run ./tools/ci/cigate test-filtered \
+            -require-pass '^TestPitfall_ThreadCapBoundedSoak$' \
+            -require-pass '^TestSoak_GoroutineLeakProfileIsEmptyAfterDrain$' \
+            -- go test -v -timeout 20m \
             -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
             ./tests/pitfalls/
 
@@ -296,7 +299,11 @@ jobs:
 
           # Musl deep recursion and soak
           sh -euo pipefail <<'SOAK' || rc=1
-          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
+          go run ./tools/ci/cigate test-filtered \
+            -require-pass '^TestPitfall_DeepRecursionOnWorkerStack$' \
+            -require-pass '^TestPitfall_ThreadCapBoundedSoak$' \
+            -require-pass '^TestSoak_GoroutineLeakProfileIsEmptyAfterDrain$' \
+            -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
             ./tests/pitfalls/
           SOAK

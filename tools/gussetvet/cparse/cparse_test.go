@@ -195,3 +195,99 @@ int32_t helper_c(void *h) {
 		t.Errorf("unexpected multi-hop chain for hop1: %q", chain)
 	}
 }
+
+// The token fallback reads C++ as people lay it out, not only one-line
+// `extern "C"` definitions: each source hides go_t behind a scope or a brace on
+// its own line, or puts a literal before the call that a naive scan runs past.
+func TestFallback_FindsCallsInOrdinaryCxx(t *testing.T) {
+	for name, src := range map[string]string{
+		"extern C block":     "extern \"C\" {\nvoid go_t(void *p) {\n  gusset_submit(); free(p);\n}\n}\n",
+		"namespace":          "namespace n {\ninline void go_t(void *p) { gusset_submit(); free(p); }\n}\n",
+		"nested namespaces":  "namespace a::b { namespace {\nvoid go_t(void *p) { gusset_submit(); free(p); }\n} }\n",
+		"class member":       "class C : public B {\npublic:\n  void go_t(void *p) const { gusset_submit(); free(p); }\n};\n",
+		"brace on next line": "extern \"C\" void\ngo_t(void *p)\n{\n  gusset_submit(); free(p);\n}\n",
+		"attribute":          "extern \"C\" __attribute__((used)) void go_t(void *p) { gusset_submit(); free(p); }\n",
+		"braced default":     "using X = int;\nvoid go_t(void *p, S s = {}) { gusset_submit(); free(p); }\n",
+		"after a function":   "namespace n {\nvoid a() { if (x) { y(); } }\nvoid go_t(void *p) { gusset_submit(); free(p); }\n}\n",
+		"digit separator":    "constexpr int k = 1'000;\nconstexpr int h = 0xff'ff;\nauto c = u8'a';\nvoid go_t(void *p) { gusset_submit(); std::free(p); }\n",
+		"raw string":         "auto s = R\"(a \" b)\"; auto d = R\"x(\n)\" ')x\";\nvoid go_t(void *p) { gusset_submit(); free(p); }\n",
+		"stray quote":        "using X = int;\n#error don't\nvoid go_t(void *p) { gusset_submit(); free(p); }\n",
+		"move assignment":    "Buf &Buf::operator=(Buf &&o) { gusset_submit(); free(p); return *this; }\n",
+		"braced member init": "Buf::Buf() : a_{1}, n_{0} { gusset_submit(); free(p); }\n",
+		"lambda variable":    "static auto go_t = [](void *p) { gusset_submit(); free(p); };\n",
+		"lambda argument":    "static std::unique_ptr<char, D> g(make(), [](char *p) noexcept { gusset_submit(); free(p); });\n",
+		"specialisation":     "template <> void go_t<Foo>(Foo *p) { gusset_submit(); free(p); }\n",
+		"template default":   "template <class T, int N = 16> void go_t(T *p) { gusset_submit(); free(p); }\n",
+		"macro above":        "using X = int;\nFFI_ATTR(nonnull)\nstatic void go_t(void *p) { gusset_submit(); free(p); }\n",
+		"K&R":                "vendor_t x;\nint go_t(p, n) char *p; int n; { gusset_submit(); free(p); }\n",
+		"struct in params":   "using X = int;\nvoid go_t(struct T { int a; } *p) { gusset_submit(); free(p); }\n",
+		"macro after params": "using X = int;\nvoid go_t(void *p) NOTHROW { gusset_submit(); free(p); }\n",
+		"multi-line macro":   "using X = int;\n#define OPEN(x) \\\n  if (x) {\nvoid go_t(void *p) { gusset_submit(); free(p); }\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := ParsePreamble("x.cc", src, ParseOptions{})
+			if !u.UsedFallback {
+				t.Fatal("cc/v4 parsed this, so the fallback is not under test")
+			}
+			tr := Merge(u).FindTrampolines(map[string]bool{"gusset_submit": true})
+			want := map[string]string{"move assignment": "operator", "braced member init": "Buf", "lambda argument": "g"}[name]
+			if want == "" {
+				want = "go_t"
+			}
+			if len(tr) != 1 || tr[0].Name != want {
+				t.Errorf("trampolines = %+v, want %s alone", tr, want)
+			}
+			if len(u.AllocRefs) != 1 || !strings.Contains(strings.Split(src, "\n")[u.AllocRefs[0].Line-1], "free(p)") {
+				t.Errorf("free references = %+v, want the one call", u.AllocRefs)
+			}
+		})
+	}
+}
+
+// Declaring something called free is not calling it, but every use is reported.
+func TestFallback_DeclarationsAreNotUses(t *testing.T) {
+	const decls = `class Pool {
+  size_t free() const;
+  bool free;
+  T* realloc(T* p);
+  Status free(T* p);
+  std::vector<int> free(int);
+  void (*free)(void *);
+  auto free() { return 0; }
+};
+template <typename T, int N = 16> class Slab {
+ public:
+  void free(T *p);
+  template <class U = int> U *realloc(U *p, int n);
+};
+extern void
+free (void *p);
+extern void __attribute__((nothrow)) free(void *p);
+`
+	if u := ParsePreamble("x.cc", decls, ParseOptions{}); !u.UsedFallback || len(u.AllocRefs) != 0 {
+		t.Errorf("fallback=%v, declarations reported: %+v", u.UsedFallback, u.AllocRefs)
+	}
+	for _, use := range []string{
+		"void (*fp)(void *) = free;",
+		"ops o = { (*free), 0 };",
+		"ops o = {\n.f = free };",
+		"static T x = pick(free);",
+		"using std::free;",
+		"REGISTER_CLEANUP(&free);",
+		"REGISTER_CLEANUP(*free);",
+		"Buf::Buf(void *p) : p_(p), del_(&free) {}",
+		"Buf::Buf(void *p) : p_(p), del_(*free) {}",
+		"std::unique_ptr<char, decltype(&free)> p;",
+		"static G g(make(), [](char *p) mutable { free(p); });",
+		"#ifdef A\n#  define DROP(p) \\\n  free(p)\n#endif",
+		"#\tdefine\tDROP free",
+		"void f(T *p) { return free(p); }",
+		"void f(T *p) { if (p) free(p); else free(p); }",
+		"C::C(T *p) { UNUSED free(p); }",
+		"C::C(T *p) : a{1}, b(2) { free(p); }",
+	} {
+		if u := ParsePreamble("x.cc", "using X = int;\n"+use, ParseOptions{}); !u.UsedFallback || len(u.AllocRefs) == 0 {
+			t.Errorf("fallback=%v, use not reported: %s", u.UsedFallback, use)
+		}
+	}
+}

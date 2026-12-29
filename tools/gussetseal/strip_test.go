@@ -171,6 +171,80 @@ func TestStageMain_UsageAndSafetyErrors(t *testing.T) {
 	}
 }
 
+// Staging empties its directory first, so an input stored there must be refused
+// however it is named: the literal path comparison cannot see through symlinks.
+func TestStageArchive_RefusesAnInputAliasedIntoTheStagingDir(t *testing.T) {
+	for name, tc := range map[string]struct {
+		link, target string // a symlink made under the test directory
+		in, out      string
+	}{
+		"staging directory is a symlink":    {"link", "real", "real/libgusset.a", "link/libgusset.a"},
+		"staging directory below a symlink": {"link", ".", "real/libgusset.a", "link/real/libgusset.a"},
+		"input is a symlink":                {"in.a", "real/libgusset.a", "in.a", "real/libgusset.a"},
+		"input below a symlink":             {"link", "real/sub", "link/deep.a", "real/libgusset.a"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			at := func(p string) string { return filepath.Join(dir, filepath.FromSlash(p)) }
+			if err := os.MkdirAll(at("real/sub"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			archives := []string{at("real/libgusset.a"), at("real/sub/deep.a")}
+			for _, a := range archives {
+				if err := os.WriteFile(a, []byte("nonempty"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(filepath.FromSlash(tc.target), at(tc.link)); err != nil {
+				t.Fatal(err)
+			}
+			_, err := stageArchive(context.Background(), at(tc.in), at(tc.out))
+			if err == nil || !strings.Contains(err.Error(), "resides inside staging directory") {
+				t.Errorf("err = %v, want refusal", err)
+			}
+			for _, a := range archives {
+				if _, err := os.Stat(a); err != nil {
+					t.Errorf("the refused run deleted a file: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// Symlinks that do not lead into the staging directory still stage.
+func TestStageArchive_StagesASymlinkedInputFromElsewhere(t *testing.T) {
+	need(t, "cc", "ar")
+	dir := t.TempDir()
+	in := archive(t, dir, ltoSource("stage_link_sym"))
+	link := filepath.Join(dir, "in.a")
+	if err := os.Symlink(in, link); err != nil {
+		t.Fatal(err)
+	}
+	stageDir := filepath.Join(dir, "staged")
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageArchive(context.Background(), link, filepath.Join(stageDir, "libgusset.a")); err != nil {
+		t.Fatalf("stageArchive: %v", err)
+	}
+	if _, err := os.Stat(in); err != nil {
+		t.Errorf("input gone: %v", err)
+	}
+
+	// Cleaning removes a link the input's name leads through, not the input.
+	hop := filepath.Join(stageDir, "hop.a")
+	if err := os.Symlink(in, hop); err != nil {
+		t.Fatal(err)
+	}
+	chained := filepath.Join(dir, "chained.a")
+	if err := os.Symlink(hop, chained); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageArchive(context.Background(), chained, filepath.Join(stageDir, "libgusset.a")); err != nil {
+		t.Errorf("stageArchive through a link in the staging directory: %v", err)
+	}
+}
+
 func TestStripLTOMain_DashPrefixedRelativeOutputDir(t *testing.T) {
 	need(t, "cc", "ar")
 	dir := t.TempDir()

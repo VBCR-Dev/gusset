@@ -158,6 +158,86 @@ void c_free_entry(void *p) {
 	}
 }
 
+// TestSiblingHeaderAndCxx_R4AndR5 verifies that headers and C++ files get the
+// same rules as sibling .c files.
+func TestSiblingHeaderAndCxx_R4AndR5(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "go.mod", "module example.com/hdrtest\n\ngo 1.27\n")
+	writeFile(t, dir, "shim.go", `package hdrtest
+
+// #include "shim.h"
+import "C"
+import "unsafe"
+
+func Run(p unsafe.Pointer) {
+	C.drop(p)
+	C.cxx_drop(p)
+}
+`)
+	writeFile(t, dir, "shim.h", `#include <stdlib.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+void gusset_submit(void);
+void cxx_drop(void *p);
+static inline void drop(void *p) { free(p); }
+static inline void go_through(void) { gusset_submit(); }
+#ifdef __cplusplus
+}
+#endif
+`)
+	writeFile(t, dir, "x.cc", `#include <cstdlib>
+#include "shim.h"
+extern "C" void cxx_drop(void *p) { std::free(p); }
+`)
+	joined := strings.Join(runCheckerOnDir(t, dir, analyzers.R4Analyzer, analyzers.R5Analyzer), "\n")
+	for _, want := range []string{
+		"shim.h:7: R4: free in C code",
+		"x.cc:3: R4: free in C code",
+		"shim.h:8: R5: C trampoline go_through reaches export gusset_submit",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in:\n%s", want, joined)
+		}
+	}
+}
+
+// TestR5Analyzer_GroupedImportDoc verifies that directives above an import
+// group of several specs, which cmd/cgo does not read, do not count.
+func TestR5Analyzer_GroupedImportDoc(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "go.mod", "module example.com/grouped\n\ngo 1.27\n")
+	writeFile(t, dir, "shim.go", `package grouped
+
+// void gusset_submit(void);
+import "C"
+
+func Run() { C.gusset_submit() }
+`)
+	writeFile(t, dir, "group.go", `package grouped
+
+/*
+#cgo noescape gusset_submit
+#cgo nocallback gusset_submit
+*/
+import (
+	"C"
+	"unsafe"
+)
+
+func Drop(p unsafe.Pointer, _ C.int) {}
+`)
+	joined := strings.Join(runCheckerOnDir(t, dir, analyzers.R5Analyzer), "\n")
+	for _, want := range []string{
+		"R5: missing '#cgo noescape gusset_submit'",
+		"R5: missing '#cgo nocallback gusset_submit'",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in:\n%s", want, joined)
+		}
+	}
+}
+
 // TestR4Allowlist_CgoProbe verifies tests/cgoprobe/probe.go and crossfree.go
 // remain allowlisted for both R4 and R6.
 func TestR4Allowlist_CgoProbe(t *testing.T) {

@@ -38,7 +38,8 @@ jobs:
     with:
       rust_nightly: nightly-2026-12-18
       timeout_minutes: 240
-      min_passed: 40
+      # 138 of the 150 lib tests run under Miri (12 ignored, 2026-12-28).
+      min_passed: 130
       seed_range: '0..32'
 
   sanitizer:
@@ -244,6 +245,9 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             link_args: -Clink-arg=-Wl,--whole-archive -Clink-arg=-lgcc -Clink-arg=-Wl,--no-whole-archive
+    # Job-wide, so the negative control below proves the flag the other steps use.
+    env:
+      RUSTFLAGS: -Zsanitizer=thread ${{ matrix.link_args }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -259,8 +263,6 @@ jobs:
       # /proc/self/maps entries and fails under TSan because TSan's own shadow
       # mappings grow the map table. Every other --lib unit test runs under TSan.
       - name: Run the Rust lib unit tests under TSan
-        env:
-          RUSTFLAGS: -Zsanitizer=thread ${{ matrix.link_args }}
         run: |
           set -euo pipefail
           cargo test --locked -p gusset -Zbuild-std \
@@ -272,8 +274,6 @@ jobs:
       # enforces that every binary is listed here or excluded with a reason.
       - name: Run the Rust integration suite under TSan
         if: ${{ !cancelled() }}
-        env:
-          RUSTFLAGS: -Zsanitizer=thread ${{ matrix.link_args }}
         run: |
           set -euo pipefail
           cargo test --locked -p gusset -Zbuild-std \
@@ -293,12 +293,26 @@ jobs:
 
       - name: Run the opt-in tracing suite under TSan
         if: ${{ !cancelled() }}
-        env:
-          RUSTFLAGS: -Zsanitizer=thread ${{ matrix.link_args }}
         run: |
           set -euo pipefail
           cargo test --locked -p gusset -Zbuild-std --features tracing \
             --target ${{ matrix.target }} --test rust_tracing
+
+      # Without a planted race TSan must catch, a green run above only shows that
+      # nothing tripped it. This fails if the job's RUSTFLAGS stop instrumenting.
+      - name: TSan negative control (a planted data race must be reported)
+        if: ${{ !cancelled() }}
+        env:
+          GUSSET_TSAN_EXPECT_RACE: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gusset -Zbuild-std \
+            --target ${{ matrix.target }} \
+            --test tsan_negative_control -- --nocapture | tee tsan_neg.txt
+          if ! grep -qE '^test tsan_detects_planted_data_race \.\.\. ok$' tsan_neg.txt; then
+            echo "::error::tsan_detects_planted_data_race did not run and pass under TSan"
+            exit 1
+          fi
 
   # The chaos hammer runs 2 s in every `go test`; that is a smoke test. Its
   # value is duration: the use-after-free and double-Wait park it found

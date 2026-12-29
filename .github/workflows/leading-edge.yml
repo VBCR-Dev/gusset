@@ -262,7 +262,10 @@ jobs:
           go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
           cargo test --locked -p gusset --test rust_unwind_reclaim
           cargo test --locked -p gusset --test rust_c_unwind_boundary
-          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
+          go run ./tools/ci/cigate test-filtered \
+            -require-pass '^TestPitfall_DeepRecursionOnWorkerStack$' \
+            -require-pass '^TestPitfall_ThreadCapBoundedSoak$' \
+            -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
           go test -timeout 20m ./...
@@ -293,7 +296,10 @@ jobs:
           go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
           cargo test --locked -p gusset --test rust_unwind_reclaim
           cargo test --locked -p gusset --test rust_c_unwind_boundary
-          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
+          go run ./tools/ci/cigate test-filtered \
+            -require-pass '^TestPitfall_DeepRecursionOnWorkerStack$' \
+            -require-pass '^TestPitfall_ThreadCapBoundedSoak$' \
+            -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
           go test -timeout 20m ./...

@@ -478,6 +478,11 @@ func validateInput(in any) error {
 	}
 }
 
+// localBusy reports whether err is Proc's own refusal, another goroutine holding
+// the ticket. The bare value is meant: an error a worker sent is wrapped, and
+// its ticket is spent even if it matches ErrTicketBusy.
+func localBusy(err error) bool { return err == gusset.ErrTicketBusy }
+
 // Wait waits for the supervisor ticket and returns its response bytes.
 func (s *Supervisor) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 	if s == nil {
@@ -497,7 +502,7 @@ func (s *Supervisor) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 		return nil, gusset.ErrUnknownTicket
 	}
 	out, err := ref.gen.proc.Wait(ctx, ref.child)
-	if errors.Is(err, gusset.ErrTicketBusy) {
+	if localBusy(err) {
 		return out, err
 	}
 	s.forget(ticket)
@@ -524,7 +529,7 @@ func (s *Supervisor) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, er
 		return nil, gusset.ErrUnknownTicket
 	}
 	out, err := ref.gen.proc.WaitBuffer(ctx, ref.child)
-	if errors.Is(err, gusset.ErrTicketBusy) {
+	if localBusy(err) {
 		return out, err
 	}
 	s.forget(ticket)
@@ -547,7 +552,7 @@ func (s *Supervisor) Discard(ticket uint64) error {
 		return gusset.ErrUnknownTicket
 	}
 	err := ref.gen.proc.Discard(ref.child)
-	if errors.Is(err, gusset.ErrTicketBusy) {
+	if localBusy(err) {
 		return err
 	}
 	s.forget(ticket)

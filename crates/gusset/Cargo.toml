@@ -135,6 +135,12 @@ name = "rust_tracing"
 path = "../../tests/rust/rust_tracing.rs"
 required-features = ["tracing"]
 
+# Separate binary: ThreadSanitizer negative control. The nightly tsan job runs it
+# to prove -Zsanitizer=thread reports a planted data race.
+[[test]]
+name = "tsan_negative_control"
+path = "../../tests/rust/tsan_negative_control.rs"
+
 # In-process dispatch comparisons. A bench binary, not a second staticlib:
 # the package still builds one libgusset and this target does not export a C ABI.
 [[bench]]

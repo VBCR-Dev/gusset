@@ -179,6 +179,10 @@ impl Drop for RawBuffer {
 /// (Go's runtime owns it), and only writes from Gusset's own workers need the
 /// EPIPE-instead-of-signal behaviour.
 pub fn block_sigpipe_on_this_thread() -> bool {
+    // Miri has no pthread_sigmask, and raises no signals to block.
+    if cfg!(miri) {
+        return true;
+    }
     // SAFETY: `set` is a stack-local `sigset_t` initialized by `sigemptyset`
     // before `sigaddset` and `pthread_sigmask`; passing a null old-mask pointer
     // is permitted by POSIX.
@@ -287,6 +291,10 @@ mod unmapped_record {
 /// Reading the size back off the thread distinguishes the two on every platform,
 /// which is what makes R8 testable without a musl host.
 pub fn current_thread_stack_size() -> Option<usize> {
+    // Miri has no pthread_getattr_np.
+    if cfg!(miri) {
+        return None;
+    }
     #[cfg(target_vendor = "apple")]
     // SAFETY: `pthread_self()` returns the calling thread's valid `pthread_t`,
     // which `pthread_get_stacksize_np` reads without side effects.
@@ -368,6 +376,13 @@ pub(crate) fn page_size() -> usize {
 /// Go requires SA_ONSTACK handlers to have an alternate stack on threads it did
 /// not create; see [`sigaltstack_size`] for what that does and does not buy.
 pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
+    // Miri has no sigaltstack or signals. Drop skips a null base.
+    if cfg!(miri) {
+        return Some(SigAltStackGuard {
+            map_base: std::ptr::null_mut(),
+            map_len: 0,
+        });
+    }
     // SAFETY: `mmap` creates a private anonymous mapping of `map_len = stack_size + page`
     // bytes; `mprotect` marks the first page `PROT_NONE` as a guard page, and
     // `sigaltstack` registers the remaining `stack_size` bytes. On any failure
@@ -519,7 +534,8 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
 /// F_GETPIPE_SZ and is left alone — tests hand in other descriptor kinds, and
 /// the ownership contract for those is checked elsewhere.
 pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), String> {
-    #[cfg(target_os = "linux")]
+    // Miri has no F_GETPIPE_SZ; its pipes are left at their default size.
+    #[cfg(all(target_os = "linux", not(miri)))]
     // SAFETY: `F_GETPIPE_SZ` and `F_SETPIPE_SZ` take integer arguments only and
     // return an error (`< 0`) if `fd` is invalid or not a pipe.
     unsafe {
@@ -547,7 +563,7 @@ pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), St
             ));
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(not(target_os = "linux"), miri))]
     let _ = (fd, bytes);
     Ok(())
 }
@@ -708,7 +724,7 @@ mod tests {
     /// guard's drop: disabling it would send a late signal on this thread back
     /// to the normal stack. Dedicated thread, so no other test's stack is read.
     #[test]
-    #[cfg_attr(miri, ignore)] // sigaltstack(2) and mmap: not Miri-runnable
+    #[cfg_attr(miri, ignore = "needs a real sigaltstack(2)")]
     fn guard_drop_leaves_a_foreign_sigaltstack_installed() {
         let outcome = std::thread::spawn(|| {
             let guard = install_or_panic();
@@ -754,7 +770,7 @@ mod tests {
     /// the address space false-fails (CI saw 5 of 9 and 2 of 17 pages "leaked").
     /// Parallel tests drop guards too, so the pair is matched, not a count.
     #[test]
-    #[cfg_attr(miri, ignore)] // sigaltstack(2) and mmap: not Miri-runnable
+    #[cfg_attr(miri, ignore = "needs a real sigaltstack(2)")]
     fn guard_drop_disables_and_unmaps_its_own_sigaltstack() {
         let result = std::thread::spawn(|| {
             let guard = install_or_panic();
@@ -904,7 +920,6 @@ mod tests {
 
     /// Success still sets `O_NONBLOCK`, and on Apple `NOSIGPIPE`.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn set_nonblocking_sets_nonblock_and_on_apple_nosigpipe() {
         let (r, w) = pipe_ends();
         let before = status_flags(w);
@@ -932,7 +947,6 @@ mod tests {
     /// to the pre-call value. On Apple that call is `F_SETNOSIGPIPE`, so the
     /// status flags have to be rolled back; the assertion fails if they are not.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn set_nonblocking_leaves_flags_unchanged_when_the_second_call_fails() {
         let (r, w) = pipe_ends();
         let before = status_flags(w);
@@ -1055,7 +1069,6 @@ mod tests {
     /// descriptor is untouched, and a stale errno of 0 is still an error.
     /// The test double does not set errno; production `libc::fcntl` does.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn set_nonblocking_stops_when_getfl_fails_without_touching_errno() {
         let (r, w) = pipe_ends();
         let before = status_flags(w);
@@ -1080,7 +1093,6 @@ mod tests {
 
     /// A real `fcntl` on a descriptor that is not open reports `EBADF`.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn set_nonblocking_on_an_unopened_fd_reports_ebadf() {
         match set_nonblocking(i32::MAX) {
             Err(e) => assert_eq!(
@@ -1095,7 +1107,7 @@ mod tests {
     /// The `F_SETFL` that applies `O_NONBLOCK` failing stops the call.
     /// `F_SETNOSIGPIPE` must not run, and the flags stay as they were.
     #[test]
-    #[cfg_attr(miri, ignore)]
+    #[cfg_attr(miri, ignore = "sets O_APPEND; Miri takes only O_NONBLOCK")]
     fn set_nonblocking_does_not_continue_when_setting_nonblock_fails() {
         let (r, w) = pipe_ends();
         let base = status_flags(w);
@@ -1248,7 +1260,7 @@ mod tests {
     /// Success on the real `fcntl` sets `O_NONBLOCK` (and NOSIGPIPE on Apple)
     /// without clearing a pre-set `O_APPEND`.
     #[test]
-    #[cfg_attr(miri, ignore)]
+    #[cfg_attr(miri, ignore = "sets O_APPEND; Miri takes only O_NONBLOCK")]
     fn set_nonblocking_keeps_append_while_setting_nonblock() {
         let (r, w) = pipe_ends();
         let base = status_flags(w);
@@ -1337,7 +1349,7 @@ mod tests {
     /// Nothing committed and the buffer full: the caller is told to sleep, not
     /// that the record tore.
     #[test]
-    #[cfg_attr(miri, ignore)]
+    #[cfg_attr(miri, ignore = "needs setsockopt(2) on a socketpair")]
     fn write_record_attempt_reports_would_block_when_nothing_was_committed() {
         let (w, r) = tiny_socketpair();
         loop {
@@ -1360,7 +1372,7 @@ mod tests {
     /// call (releasing the lock between halves would let another record
     /// interleave) and deliver every byte, in order.
     #[test]
-    #[cfg_attr(miri, ignore)]
+    #[cfg_attr(miri, ignore = "needs setsockopt(2) on a socketpair")]
     fn write_record_attempt_finishes_a_short_write_by_retrying() {
         let (w, r) = tiny_socketpair();
         let record = pattern(256 * 1024);
@@ -1406,7 +1418,7 @@ mod tests {
     /// wire, which must surface as TimedOut "torn completion write", not as
     /// WouldBlock (that would invite a retry that re-sends the first half).
     #[test]
-    #[cfg_attr(miri, ignore)]
+    #[cfg_attr(miri, ignore = "needs setsockopt(2) on a socketpair")]
     fn write_record_attempt_times_out_on_a_torn_write() {
         let (w, r) = tiny_socketpair();
         let record = pattern(1 << 20);

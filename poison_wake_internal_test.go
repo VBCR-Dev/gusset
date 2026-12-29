@@ -76,3 +76,37 @@ func TestPoisonLearnedOutsideSubmitWakesParkedSubmitters(t *testing.T) {
 		})
 	}
 }
+
+// Poison refuses new work; it does not change what a ticket is. A Wait or
+// Discard of a ticket the handle does not hold is a caller's bookkeeping error
+// and says so, before and after the panic (I2).
+func TestPoisonedHandle_UnknownTicketIsStillUnknown(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	spent, err := h.Submit(ctx, []byte{1}) // mode 1 panics
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if _, err := h.Wait(ctx, spent); !errors.Is(err, ErrPanic) {
+		t.Fatalf("Wait = %v, want ErrPanic", err)
+	}
+	if _, err := h.Submit(ctx, []byte{0}); !errors.Is(err, ErrPoisoned) {
+		t.Fatalf("Submit after the panic = %v, want ErrPoisoned", err)
+	}
+	for name, ticket := range map[string]uint64{"never issued": 1 << 40, "spent": spent} {
+		if _, err := h.Wait(ctx, ticket); !errors.Is(err, ErrUnknownTicket) {
+			t.Errorf("Wait(%s) = %v, want ErrUnknownTicket", name, err)
+		}
+		if _, err := h.WaitBuffer(ctx, ticket); !errors.Is(err, ErrUnknownTicket) {
+			t.Errorf("WaitBuffer(%s) = %v, want ErrUnknownTicket", name, err)
+		}
+		if err := h.Discard(ticket); !errors.Is(err, ErrUnknownTicket) {
+			t.Errorf("Discard(%s) = %v, want ErrUnknownTicket", name, err)
+		}
+	}
+}

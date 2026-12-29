@@ -1,4 +1,4 @@
-# Contract: Gusset C ABI (ABI layout version 2)
+# Contract: Gusset C ABI (ABI layout version 3)
 
 Source of truth: `internal/ffi/exports.txt` (the export list), `internal/ffi/gusset.h` (the hand-maintained header), `crates/gusset/src/ffi/` (the implementation). `tests/rust/exports_match.rs` diffs the built archive's symbol table against the list; `tests/rust/header_match.rs` and `tests/rust/constants_match.rs` diff the header and constants.
 

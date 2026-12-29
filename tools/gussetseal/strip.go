@@ -99,7 +99,16 @@ func stageArchive(ctx context.Context, in, out string) (string, error) {
 	if dir == "." || absDir == string(filepath.Separator) || (absTmp != "" && absDir == absTmp) {
 		return "", fmt.Errorf("refusing to clean unsafe staging directory %q; place the staged archive in a dedicated subdirectory", dir)
 	}
-	if sameOrInside(absIn, absDir) {
+	// Strip reads the resolved path: cleaning may remove a link in leads through.
+	resolvedIn, err := filepath.EvalSymlinks(absIn)
+	if err != nil {
+		return "", err
+	}
+	inside, err := storedUnder(resolvedIn, absDir)
+	if err != nil {
+		return "", err
+	}
+	if inside || sameOrInside(absIn, absDir) {
 		return "", fmt.Errorf("input archive %s resides inside staging directory %s; staging requires a separate clean directory", in, dir)
 	}
 
@@ -110,7 +119,7 @@ func stageArchive(ctx context.Context, in, out string) (string, error) {
 		return "", fmt.Errorf("cannot clean staging directory %s: %w", dir, err)
 	}
 
-	if _, err := ltostrip.Strip(ctx, in, out); err != nil {
+	if _, err := ltostrip.Strip(ctx, resolvedIn, out); err != nil {
 		return "", fmt.Errorf("staging %s: %w", in, err)
 	}
 
@@ -133,6 +142,31 @@ func sameOrInside(path, dir string) bool {
 		return false
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// storedUnder reports whether path, which holds no symlink, is stored under dir.
+// Directories are compared by identity, so an alias of dir counts, whether a
+// symlink, a bind mount or another letter case.
+func storedUnder(path, dir string) (bool, error) {
+	dirInfo, err := os.Stat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil // nothing to clean yet
+	}
+	if err != nil {
+		return false, err
+	}
+	for p := filepath.Dir(path); ; p = filepath.Dir(p) {
+		info, err := os.Stat(p)
+		if err != nil {
+			return false, err
+		}
+		if os.SameFile(info, dirInfo) {
+			return true, nil
+		}
+		if p == filepath.Dir(p) {
+			return false, nil
+		}
+	}
 }
 
 // cleanDir removes every entry inside dir without removing dir itself.

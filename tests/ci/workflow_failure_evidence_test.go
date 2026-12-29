@@ -402,7 +402,7 @@ func TestPlantedLeadingEdgeReportGapsAreCaught(t *testing.T) {
 
 // TestMiriReusableWorkflowCallersStayInSync verifies that both matrix.yml and
 // nightly.yml invoke the shared miri-reusable.yml workflow with bounded
-// timeouts, the 40-test floor, and the same RUST_NIGHTLY pin as their workflow
+// timeouts, the 130-test floor, and the same RUST_NIGHTLY pin as their workflow
 // env.
 func TestMiriReusableWorkflowCallersStayInSync(t *testing.T) {
 	all := workflows(t)
@@ -455,8 +455,8 @@ func TestMiriReusableWorkflowCallersStayInSync(t *testing.T) {
 		}
 		if mv, _ := jobWithKey(miriJob, "min_passed"); mv == "" {
 			t.Errorf("%s miri: missing with.min_passed", s.file)
-		} else if n, err := strconv.Atoi(mv); err != nil || n < 40 {
-			t.Errorf("%s miri: with.min_passed = %q, want >= 40", s.file, mv)
+		} else if n, err := strconv.Atoi(mv); err != nil || n < 130 {
+			t.Errorf("%s miri: with.min_passed = %q, want >= 130", s.file, mv)
 		}
 		if sr, _ := jobWithKey(miriJob, "seed_range"); sr != s.seedRange {
 			t.Errorf("%s miri: with.seed_range = %q, want %q", s.file, sr, s.seedRange)

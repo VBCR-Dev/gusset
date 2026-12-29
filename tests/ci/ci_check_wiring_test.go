@@ -449,12 +449,13 @@ func TestMakefileFuzzListsEqualTheGoFuzzTargets(t *testing.T) {
 // job does not run, each with the concrete reason. An entry here that the job
 // runs, or that names no binary, fails below, so the list cannot rot.
 var asanExcluded = map[string]string{
-	"exports_match":      "reads exports.txt and the archive's symbol table; executes no gusset code under test",
-	"header_match":       "parses gusset.h and the Rust sources as text; executes no gusset code under test",
-	"constants_match":    "compares #define and const lines as text; executes no gusset code under test",
-	"header_field_types": "compares field types in gusset.h and the Rust sources as text; executes no gusset code under test",
-	"resource_hygiene":   "it counts glibc malloc arenas and /proc/self/maps lines, and pins one arena with mallopt(M_ARENA_MAX, 1); under ASan the allocator is ASan's, so mallopt returns 0 and the maps count would measure ASan's own mappings and quarantine; it runs un-sanitized on the Linux matrix rows (Rust 1.97 floor, Allocator API on ubuntu-latest, Unit & Pitfalls on ubuntu-24.04-arm), and hygiene_baseline and handle_fd_reuse are the procfs checks the ASan job keeps",
-	"ffi_exports_bound":  "its own header says it commits up to 1 GiB per gusset_buf_alloc call; under ASan's shadow and quarantine that exceeds the runner, and the nightly cargo-fuzz job (ffi_exports, -rss_limit_mb=2048) is its sanitizer coverage",
+	"exports_match":         "reads exports.txt and the archive's symbol table; executes no gusset code under test",
+	"header_match":          "parses gusset.h and the Rust sources as text; executes no gusset code under test",
+	"constants_match":       "compares #define and const lines as text; executes no gusset code under test",
+	"header_field_types":    "compares field types in gusset.h and the Rust sources as text; executes no gusset code under test",
+	"resource_hygiene":      "it counts glibc malloc arenas and /proc/self/maps lines, and pins one arena with mallopt(M_ARENA_MAX, 1); under ASan the allocator is ASan's, so mallopt returns 0 and the maps count would measure ASan's own mappings and quarantine; it runs un-sanitized on the Linux matrix rows (Rust 1.97 floor, Allocator API on ubuntu-latest, Unit & Pitfalls on ubuntu-24.04-arm), and hygiene_baseline and handle_fd_reuse are the procfs checks the ASan job keeps",
+	"ffi_exports_bound":     "its own header says it commits up to 1 GiB per gusset_buf_alloc call; under ASan's shadow and quarantine that exceeds the runner, and the nightly cargo-fuzz job (ffi_exports, -rss_limit_mb=2048) is its sanitizer coverage",
+	"tsan_negative_control": "it plants a data race for ThreadSanitizer to report; without GUSSET_TSAN_EXPECT_RACE it returns at once, and the ASan job has its own planted fault, TestR4_CrossFreeIsDetectedUnderASan",
 }
 
 // tsanExcluded lists the `-p gusset` test binaries the nightly ThreadSanitizer
