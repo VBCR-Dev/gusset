@@ -599,7 +599,7 @@ func TestPitfall_BufferWriteRacesSubmitAndCallBuffer(t *testing.T) {
 
 			// Writer goroutine continuously refills the buffer with a uniform generation byte.
 			writerWG.Go(func() {
-				for gen := 1; !stop.Load(); gen++ {
+				for gen := 1; !stop.Load() && ctx.Err() == nil; gen++ {
 					fill := byte(gen%251 + 1)
 					err := buf.Write(func(dst []byte) error {
 						dst[0] = 0
@@ -615,24 +615,26 @@ func TestPitfall_BufferWriteRacesSubmitAndCallBuffer(t *testing.T) {
 					})
 					switch {
 					case err == nil:
-						writeOK.Add(1)
+						n := writeOK.Add(1)
+						// Yield outside Write so concurrent submitters regularly interleave.
+						if n%4 == 0 {
+							time.Sleep(50 * time.Microsecond)
+						} else {
+							runtime.Gosched()
+						}
 					case errors.Is(err, gusset.ErrBufferInFlight):
 						writeInFlight.Add(1)
+						runtime.Gosched()
 					default:
 						t.Errorf("unexpected Write error: %v", err)
 						return
-					}
-					// Yield outside Write so concurrent submitters regularly interleave.
-					runtime.Gosched()
-					if !tc.wantZeroID && gen%4 == 0 {
-						time.Sleep(50 * time.Microsecond)
 					}
 				}
 			})
 
 			// Submitter goroutine racing Handle.Submit + Handle.Wait.
 			submitWG.Go(func() {
-				for attempts := 0; submitOK.Load() < 40 && attempts < 20000; attempts++ {
+				for attempts := 0; (submitOK.Load() < 40 || writeOK.Load() < 10) && ctx.Err() == nil; attempts++ {
 					ticket, err := h.Submit(ctx, buf)
 					if err != nil {
 						if errors.Is(err, gusset.ErrBufferBusy) {
@@ -649,13 +651,17 @@ func TestPitfall_BufferWriteRacesSubmitAndCallBuffer(t *testing.T) {
 						return
 					}
 					assertUniformPayload(t, "Submit+Wait", out)
-					submitOK.Add(1)
+					if n := submitOK.Add(1); n >= 40 || n%8 == 0 {
+						// Periodically leave an idle window outside in-flight jobs so
+						// Buffer.Write is not starved on low-core runners.
+						time.Sleep(100 * time.Microsecond)
+					}
 				}
 			})
 
 			// Submitter goroutine racing Handle.CallBuffer.
 			submitWG.Go(func() {
-				for attempts := 0; callBufOK.Load() < 40 && attempts < 20000; attempts++ {
+				for attempts := 0; (callBufOK.Load() < 40 || writeOK.Load() < 10) && ctx.Err() == nil; attempts++ {
 					outBuf, err := h.CallBuffer(ctx, buf)
 					if err != nil {
 						if errors.Is(err, gusset.ErrBufferBusy) {
@@ -673,7 +679,9 @@ func TestPitfall_BufferWriteRacesSubmitAndCallBuffer(t *testing.T) {
 						t.Errorf("attempt %d: outBuf.Read failed: %v", attempts, err)
 					}
 					_ = outBuf.Free()
-					callBufOK.Add(1)
+					if n := callBufOK.Add(1); n >= 40 || n%8 == 0 {
+						time.Sleep(100 * time.Microsecond)
+					}
 				}
 			})
 
