@@ -63,7 +63,7 @@ func runR1(pass *analysis.Pass) (any, error) {
 		return nil, nil
 	}
 
-	_, exports, err := resolveExports(r1ExportsFlag, info.PkgDir)
+	_, exports, _, err := resolveExports(r1ExportsFlag, info.PkgDir)
 	if err != nil {
 		return nil, err
 	}
