@@ -818,7 +818,7 @@ func parseFallback(u *Unit, src string, lineOffset int) {
 		line int
 	}
 	macros := make(map[string]macro)
-	lines := strings.Split(src, "\n")
+	lines := joinDirectives(strings.Split(src, "\n"))
 	for idx, raw := range lines {
 		lineNo := idx + 1 + lineOffset
 		t := strings.TrimSpace(raw)
@@ -856,59 +856,184 @@ func parseFallback(u *Unit, src string, lineOffset int) {
 	}
 
 	// Strip comments and string literals while keeping newlines intact.
-	stripped := stripCCommentsAndStrings(src)
-	sLines := strings.Split(stripped, "\n")
-	braceDepth := 0
+	sLines := joinDirectives(strings.Split(stripCCommentsAndStrings(src), "\n"))
+
+	type token struct {
+		sym    string
+		line   int
+		isDecl bool // sits where a declaration names what it declares
+	}
 	curFunc := ""
-	for idx, l := range sLines {
-		lineNo := idx + 1 + lineOffset
-		t := strings.TrimSpace(l)
-		if strings.HasPrefix(t, "#") {
-			continue
+	emit := func(t token) {
+		if isCKeyword(t.sym) || t.sym == curFunc {
+			return
 		}
-		if braceDepth == 0 && strings.Contains(l, "(") && strings.Contains(l, "{") {
-			if fn := guessFuncName(l); fn != "" {
-				curFunc = fn
-				u.Functions[fn] = FuncDef{Name: fn, Filename: u.Filename, Line: lineNo}
-			}
+		// Expand macro one level if defined locally.
+		targets := []string{t.sym}
+		if m, ok := macros[t.sym]; ok {
+			targets = append(targets, scanIdents(m.body)...)
 		}
-		// Scan identifiers on this line (avoiding member accesses `.ident` / `->ident`).
-		for _, tok := range scanNonMemberIdents(l) {
-			if isCKeyword(tok) || tok == curFunc {
+		for _, sym := range targets {
+			if isCKeyword(sym) {
 				continue
 			}
-			// Expand macro one level if defined locally.
-			targets := []string{tok}
-			if m, ok := macros[tok]; ok {
-				targets = append(targets, scanIdents(m.body)...)
+			ref := Ref{Symbol: sym, Caller: curFunc, Filename: u.Filename, Line: t.line, Kind: RefValue}
+			if curFunc != "" {
+				u.Edges[curFunc] = append(u.Edges[curFunc], ref)
+			} else {
+				u.GlobalRefs = append(u.GlobalRefs, ref)
 			}
-			for _, sym := range targets {
-				if isCKeyword(sym) {
-					continue
-				}
-				ref := Ref{Symbol: sym, Caller: curFunc, Filename: u.Filename, Line: lineNo, Kind: RefValue}
-				if curFunc != "" {
-					u.Edges[curFunc] = append(u.Edges[curFunc], ref)
-				} else {
-					u.GlobalRefs = append(u.GlobalRefs, ref)
-				}
-				if isAllocForbidden(sym) {
-					u.AllocRefs = append(u.AllocRefs, ref)
-				}
-			}
-		}
-		for i := 0; i < len(l); i++ {
-			if l[i] == '{' {
-				braceDepth++
-			} else if l[i] == '}' {
-				braceDepth--
-				if braceDepth <= 0 {
-					braceDepth = 0
-					curFunc = ""
-				}
+			if isAllocForbidden(sym) {
+				u.AllocRefs = append(u.AllocRefs, ref)
 			}
 		}
 	}
+
+	// Outside a function, stmt is the text since the last ';', '{' or '}' and
+	// pending its identifiers: whose they are is known only at the next '{'.
+	var (
+		stmt     strings.Builder
+		pending  []token
+		scopes   []scopeKind
+		funcAt   int // len(scopes) outside curFunc's body
+		stmtLine int
+	)
+	flush := func() {
+		for _, t := range pending {
+			// In a declaration, `T *free(...)` and `(*free)(...)` declare a name.
+			if !t.isDecl || slices.Contains(scopes, scopeOther) {
+				emit(t)
+			}
+		}
+		pending = pending[:0]
+		stmt.Reset()
+	}
+	for idx, l := range sLines {
+		lineNo := idx + 1 + lineOffset
+		if strings.HasPrefix(strings.TrimSpace(l), "#") {
+			continue
+		}
+		for i := 0; i < len(l); i++ {
+			c := l[i]
+			if isIdentByte(c) {
+				j := i + 1
+				for j < len(l) && isIdentByte(l[j]) {
+					j++
+				}
+				sym, before := l[i:j], l[:i]
+				if curFunc == "" {
+					if strings.TrimSpace(stmt.String()) == "" {
+						stmtLine = lineNo
+					}
+					before = stmt.String()
+					stmt.WriteString(sym)
+				}
+				if !(c >= '0' && c <= '9') && !isMemberAccess(before) {
+					if curFunc == "" {
+						pending = append(pending, token{sym: sym, line: lineNo, isDecl: namesDeclaration(before)})
+					} else if !declaredVoid(before) {
+						emit(token{sym: sym, line: lineNo})
+					}
+				}
+				i = j - 1
+				continue
+			}
+			switch {
+			case c == '{' && curFunc != "":
+				scopes = append(scopes, scopeOther)
+			case c == '{' && strings.Count(stmt.String(), "(") > strings.Count(stmt.String(), ")"):
+				// A braced argument or default value: the statement goes on.
+				scopes = append(scopes, scopeArgument)
+			case c == '{':
+				kind, fn := classifyBrace(stmt.String())
+				funcAt = len(scopes)
+				if fn != "" {
+					curFunc = fn
+					if _, dup := u.Functions[fn]; !dup {
+						u.Functions[fn] = FuncDef{Name: fn, Filename: u.Filename, Line: stmtLine}
+					}
+				}
+				flush()
+				scopes = append(scopes, kind)
+			case c == '}':
+				kind := scopeOther
+				if len(scopes) > 0 {
+					kind = scopes[len(scopes)-1]
+				}
+				if curFunc == "" && kind != scopeArgument {
+					flush()
+				}
+				if len(scopes) > 0 {
+					scopes = scopes[:len(scopes)-1]
+				}
+				if curFunc != "" && len(scopes) <= funcAt {
+					curFunc = ""
+				}
+			case c == ';' && curFunc == "":
+				flush()
+			case curFunc == "":
+				stmt.WriteByte(c)
+			}
+		}
+		if curFunc == "" {
+			stmt.WriteByte('\n')
+		}
+	}
+	flush()
+}
+
+// scopeKind is what an open brace in parseFallback encloses.
+type scopeKind int
+
+const (
+	scopeOther    scopeKind = iota // a function body, block, enum or initializer
+	scopeMembers                   // extern "C", a namespace or a class: functions may follow
+	scopeArgument                  // a braced value inside parentheses
+)
+
+// classifyBrace says what a '{' after stmt opens, and names the function when
+// it opens a function body. String literals in stmt are already blanked.
+func classifyBrace(stmt string) (scopeKind, string) {
+	if fn := guessFuncName(stmt); fn != "" {
+		return scopeOther, fn
+	}
+	words := scanIdents(stmt)
+	if len(words) == 0 || strings.Contains(stmt, "=") {
+		return scopeOther, ""
+	}
+	if len(words) == 1 && words[0] == "extern" {
+		return scopeMembers, ""
+	}
+	for _, w := range words {
+		switch w {
+		case "enum":
+			return scopeOther, ""
+		case "namespace", "class", "struct", "union":
+			return scopeMembers, ""
+		}
+	}
+	return scopeOther, ""
+}
+
+// joinDirectives folds a preprocessor directive's backslash continuations into
+// its first line and leaves the others empty, so line numbers hold.
+func joinDirectives(lines []string) []string {
+	for i := 0; i < len(lines); i++ {
+		if !strings.HasPrefix(strings.TrimSpace(lines[i]), "#") {
+			continue
+		}
+		first := i
+		for i+1 < len(lines) {
+			head, ok := strings.CutSuffix(strings.TrimRight(lines[first], " \t\r"), "\\")
+			if !ok {
+				break
+			}
+			i++
+			lines[first] = head + " " + lines[i]
+			lines[i] = ""
+		}
+	}
+	return lines
 }
 
 func isIdentByte(b byte) bool {
@@ -932,66 +1057,96 @@ func scanIdents(s string) []string {
 	return out
 }
 
-func scanNonMemberIdents(s string) []string {
-	var out []string
-	for i := 0; i < len(s); {
-		if isIdentByte(s[i]) && !(s[i] >= '0' && s[i] <= '9') {
-			prev := i - 1
-			for prev >= 0 && (s[prev] == ' ' || s[prev] == '\t') {
-				prev--
-			}
-			isMember := false
-			if prev >= 0 && s[prev] == '.' {
-				isMember = true
-			} else if prev >= 1 && s[prev] == '>' && s[prev-1] == '-' {
-				isMember = true
-			}
-			j := i + 1
-			for j < len(s) && isIdentByte(s[j]) {
-				j++
-			}
-			if !isMember && !declaredVoid(s[:i]) {
-				out = append(out, s[i:j])
-			}
-			i = j
-		} else {
-			i++
-		}
-	}
-	return out
+// isMemberAccess reports whether before ends in `.` or `->`.
+func isMemberAccess(before string) bool {
+	before = strings.TrimRight(before, " \t")
+	return strings.HasSuffix(before, ".") || strings.HasSuffix(before, "->")
 }
 
 // declaredVoid reports whether before ends in `void` or `void *`, so the next
-// identifier is being declared. C++ headers always take the fallback, and a
-// class there may well have its own `void free(T *)` member.
+// identifier is being declared.
 func declaredVoid(before string) bool {
-	before = strings.TrimRight(before, " \t*")
-	rest, ok := strings.CutSuffix(before, "void")
-	return ok && (rest == "" || !isIdentByte(rest[len(rest)-1]))
+	return lastWord(strings.TrimRight(before, " \t*")) == "void"
 }
 
-func guessFuncName(line string) string {
-	paren := strings.IndexByte(line, '(')
-	if paren <= 0 {
-		return ""
+// lastWord returns the identifier s ends in, or "".
+func lastWord(s string) string {
+	i := len(s)
+	for i > 0 && isIdentByte(s[i-1]) {
+		i--
 	}
-	before := strings.TrimSpace(line[:paren])
-	parts := scanIdents(before)
-	if len(parts) == 0 {
-		return ""
-	}
-	cand := parts[len(parts)-1]
-	if isCKeyword(cand) {
-		return ""
-	}
-	return cand
+	return s[i:]
 }
 
+// expressionWords can stand directly before an expression, so a name after one
+// is used, not declared.
+var expressionWords = map[string]bool{
+	"return": true, "else": true, "do": true, "case": true, "goto": true,
+	"sizeof": true, "throw": true, "new": true, "delete": true, "using": true,
+	"co_return": true, "co_yield": true, "co_await": true, "typeid": true,
+	"and": true, "or": true, "not": true, "xor": true, "operator": true,
+}
+
+// namesDeclaration reports whether the identifier after before, in text outside
+// every function body, is the name being declared: on the same line it follows a
+// type, any `*` and `&`, or the `(*` of a function pointer. C++ headers always take the
+// fallback, and a class may well have a member of its own called free.
+func namesDeclaration(before string) bool {
+	trimmed := strings.TrimRight(before, " \t")
+	head := strings.TrimRight(trimmed, " \t*&")
+	if head != trimmed && strings.HasSuffix(head, "(") {
+		// `(*free)(...)` after a type, not the `= (*free)` of an initializer.
+		return !strings.Contains(head, "=")
+	}
+	if strings.Contains(head, "=") {
+		return false
+	}
+	if strings.HasSuffix(head, ">") && !strings.HasSuffix(head, "->") {
+		return true // vector<T> free(...)
+	}
+	w := lastWord(head)
+	return isCIdent(w) && !expressionWords[w]
+}
+
+// notFunctionNames precede a parenthesis in a declaration without naming it.
+var notFunctionNames = map[string]bool{
+	"__attribute__": true, "__declspec": true, "alignas": true, "decltype": true,
+	"noexcept": true, "explicit": true, "requires": true, "__extension__": true,
+}
+
+// guessFuncName returns the name before the first parenthesis of stmt that
+// could be a parameter list, or "".
+func guessFuncName(stmt string) string {
+	depth := 0
+	for i := 0; i < len(stmt); i++ {
+		switch stmt[i] {
+		case '(':
+			if depth == 0 {
+				name := lastWord(strings.TrimSpace(stmt[:i]))
+				if isCIdent(name) && !isCKeyword(name) && !notFunctionNames[name] {
+					return name
+				}
+			}
+			depth++
+		case ')':
+			depth--
+		}
+	}
+	return ""
+}
+
+// stripCCommentsAndStrings blanks comments and string and character literals,
+// keeping newlines. An ordinary literal ends at its line's end at the latest,
+// so a stray quote cannot hide the rest of the file.
 func stripCCommentsAndStrings(src string) string {
 	var b strings.Builder
 	b.Grow(len(src))
+	word := 0 // where the identifier or number being read starts
 	for i := 0; i < len(src); i++ {
-		if i+1 < len(src) && src[i] == '/' && src[i+1] == '/' {
+		if i == 0 || !isIdentByte(src[i-1]) && src[i-1] != '\'' {
+			word = i
+		}
+		if strings.HasPrefix(src[i:], "//") {
 			for i < len(src) && src[i] != '\n' {
 				i++
 			}
@@ -1000,9 +1155,10 @@ func stripCCommentsAndStrings(src string) string {
 			}
 			continue
 		}
-		if i+1 < len(src) && src[i] == '/' && src[i+1] == '*' {
+		if strings.HasPrefix(src[i:], "/*") {
+			b.WriteByte(' ')
 			i += 2
-			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+			for i < len(src) && !strings.HasPrefix(src[i:], "*/") {
 				if src[i] == '\n' {
 					b.WriteByte('\n')
 				}
@@ -1011,25 +1167,58 @@ func stripCCommentsAndStrings(src string) string {
 			i++ // skip '/'
 			continue
 		}
+		if src[i] == '\'' && i > word && src[word] >= '0' && src[word] <= '9' &&
+			i+1 < len(src) && isIdentByte(src[i+1]) {
+			continue // a C++14 digit separator, 1'000
+		}
+		if src[i] == '"' && isRawPrefix(src[word:i]) {
+			if end := rawStringEnd(src, i); end > 0 {
+				b.WriteByte(' ')
+				b.WriteString(strings.Repeat("\n", strings.Count(src[i:end], "\n")))
+				i = end - 1
+				continue
+			}
+		}
 		if src[i] == '"' || src[i] == '\'' {
 			q := src[i]
 			b.WriteByte(' ')
-			i++
-			for i < len(src) && src[i] != q {
+			for i++; i < len(src) && src[i] != q; i++ {
 				if src[i] == '\\' && i+1 < len(src) {
-					i += 2
+					i++
+					if src[i] == '\n' {
+						b.WriteByte('\n')
+					}
 					continue
 				}
 				if src[i] == '\n' {
 					b.WriteByte('\n')
+					break
 				}
-				i++
 			}
 			continue
 		}
 		b.WriteByte(src[i])
 	}
 	return b.String()
+}
+
+// isRawPrefix reports whether s before a quote starts a C++ raw string.
+func isRawPrefix(s string) bool {
+	return s == "R" || s == "LR" || s == "uR" || s == "UR" || s == "u8R"
+}
+
+// rawStringEnd returns the index after the raw string whose opening quote is at
+// i, or 0 if it is not one.
+func rawStringEnd(src string, i int) int {
+	delim, body, ok := strings.Cut(src[i+1:], "(")
+	if !ok || len(delim) > 16 || strings.ContainsAny(delim, " \t\n\\)\"") {
+		return 0
+	}
+	at := strings.Index(body, ")"+delim+"\"")
+	if at < 0 {
+		return 0
+	}
+	return len(src) - len(body) + at + len(delim) + 2
 }
 
 // FormatChain formats a trampoline call chain like "a -> b -> gusset_submit".
