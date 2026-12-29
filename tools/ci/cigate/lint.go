@@ -852,28 +852,51 @@ func (c *lintConfig) stepGussetvet() error {
 	}
 	sort.Strings(exportDirs)
 
+	mods, err := discoverGoModules(c.root)
+	if err != nil {
+		return err
+	}
+	if len(mods) == 0 {
+		mods = []string{"."}
+	}
+
 	gussetvetPkg := filepath.Join(c.toolRoot, "tools", "gussetvet")
 	runGussetvet := func(args ...string) error {
 		cmdArgs := append([]string{"-C", gussetvetPkg, "run", "."}, args...)
 		return c.runCmd(c.root, c.env, "go", cmdArgs...)
 	}
 	if len(exportDirs) == 0 {
-		return runGussetvet(filepath.Join(c.root, "internal", "ffi"))
+		return runGussetvet(filepath.Join(c.root, "..."))
 	}
 
 	failed := false
-	for _, dir := range exportDirs {
-		absDir := filepath.Join(c.root, filepath.FromSlash(dir))
-		defaultCgo, taggedCgo := discoverCgoShimTags(absDir)
+	for _, mod := range modulesWithShim(mods, exportDirs) {
+		absMod := filepath.Join(c.root, filepath.FromSlash(mod))
+		pattern := filepath.Join(absMod, "...")
+		defaultCgo := false
+		tagSet := map[string]bool{}
+		for _, dir := range exportDirs {
+			if !belongsToModule(dir+"/exports.txt", mod, mods) {
+				continue
+			}
+			dDefault, dTags := discoverCgoShimTags(filepath.Join(c.root, filepath.FromSlash(dir)))
+			if dDefault {
+				defaultCgo = true
+			}
+			for _, t := range dTags {
+				tagSet[t] = true
+			}
+		}
+		taggedCgo := sortedKeys(tagSet)
 		if defaultCgo || len(taggedCgo) == 0 {
-			fmt.Fprintf(c.stdout, "  gussetvet [%s] (default)\n", dir)
-			if err := runGussetvet(absDir); err != nil {
+			fmt.Fprintf(c.stdout, "  gussetvet [%s] (default)\n", mod)
+			if err := runGussetvet(pattern); err != nil {
 				failed = true
 			}
 		}
 		for _, tag := range taggedCgo {
-			fmt.Fprintf(c.stdout, "  gussetvet [%s] (-tags %s)\n", dir, tag)
-			if err := runGussetvet("-tags", tag, absDir); err != nil {
+			fmt.Fprintf(c.stdout, "  gussetvet [%s] (-tags %s)\n", mod, tag)
+			if err := runGussetvet("-tags", tag, pattern); err != nil {
 				failed = true
 			}
 		}
@@ -881,10 +904,6 @@ func (c *lintConfig) stepGussetvet() error {
 	// Every other tracked Go module has no cgo shim of its own, but R4 (no
 	// C.free on Rust memory) and R5 (no //export callback) still hold there.
 	// Ported from #239: gussetvet -scan-module checks just those two rules.
-	mods, err := discoverGoModules(c.root)
-	if err != nil {
-		return err
-	}
 	for _, mod := range nestedModulesWithoutShim(mods, exportDirs) {
 		fmt.Fprintf(c.stdout, "  gussetvet [%s] (-scan-module)\n", mod)
 		absMod := filepath.Join(c.root, filepath.FromSlash(mod))
@@ -896,6 +915,21 @@ func (c *lintConfig) stepGussetvet() error {
 		return errors.New("gussetvet failed")
 	}
 	return nil
+}
+
+// modulesWithShim returns the Go modules that own at least one exports.txt
+// shim directory.
+func modulesWithShim(mods, exportDirs []string) []string {
+	var out []string
+	for _, mod := range mods {
+		for _, dir := range exportDirs {
+			if belongsToModule(dir+"/exports.txt", mod, mods) {
+				out = append(out, mod)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // nestedModulesWithoutShim returns the modules other than the root that hold

@@ -688,3 +688,72 @@ import "C"
 		t.Fatalf("customTags = %v, want %v", tags, want)
 	}
 }
+
+func TestStepGussetvetScansCallerPackagesModuleWide(t *testing.T) {
+	toolRoot, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	files := map[string]string{
+		"go.mod":                   "module example.com/modwide\n\ngo 1.27\n",
+		"internal/ffi/exports.txt": "gusset_init\n",
+		"internal/ffi/ffi.go": `package ffi
+
+/*
+#cgo noescape gusset_init
+#cgo nocallback gusset_init
+void gusset_init(void);
+*/
+import "C"
+
+func Init() { C.gusset_init() }
+`,
+		"caller/caller.go": `package caller
+
+import "unsafe"
+
+type Buffer struct {
+	data []byte
+}
+
+func (b *Buffer) Bytes() []byte { return b.data }
+func (b *Buffer) Free() error   { return nil }
+
+func BadCaller(b *Buffer) string {
+	v := b.Bytes()
+	return unsafe.String(&v[0], len(v))
+}
+`,
+	}
+	for rel, content := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}} {
+		if out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	cfg := &lintConfig{
+		root:     root,
+		toolRoot: toolRoot,
+		env:      prependGoBin(os.Environ()),
+		stdout:   &stdout,
+		stderr:   &stderr,
+	}
+	err = cfg.stepGussetvet()
+	if err == nil {
+		t.Fatalf("stepGussetvet missed caller-package R16 violation!\nstdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "R16: unsafe.String over Rust-owned buffer memory") {
+		t.Errorf("expected R16 diagnostic from caller package in stderr, got:\n%s", stderr.String())
+	}
+}
