@@ -6,12 +6,12 @@ use super::status::{
 };
 use crate::pool::{JobError, PoolError};
 use std::cell::UnsafeCell;
-use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 use std::ptr;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
-use std::thread::{self, ThreadId};
+use std::thread;
 
 /// Panic location with static lifetime guarantees (R3).
 #[derive(Debug, Clone, Copy)]
@@ -128,49 +128,8 @@ pub fn intern_file_string(file: &str) -> &'static str {
     let mut table = FILE_INTERN_TABLE.lock().unwrap_or_else(|e| e.into_inner());
     table.intern(&FILE_STRING_ARENA, file)
 }
-/// Upper bound on remembered panic locations.
-///
-/// An entry is added by the hook and removed by `take_panic_location` on the same
-/// thread, immediately after `catch_unwind` returns. Panics that nobody takes —
-/// adopter code, threads Gusset does not own, a worker dying outside its
-/// `catch_unwind` — leave an entry behind, and `ThreadId`s are never reused, so an
-/// unbounded list grew forever and made every panic an O(n) scan of it.
-///
-/// Overflow evicts the oldest entry. Losing a location degrades one error message to
-/// "unknown", never to a wrong location: entries are keyed by thread id, so an
-/// evicted entry can only ever be missing, not mismatched.
-const MAX_PANIC_LOCATIONS: usize = 256;
-
-/// Inline UTF-8 byte budget for a panic file path stored in a lock-free slot.
+/// Inline UTF-8 byte budget for a panic file path stored in the thread-local slot.
 const MAX_PANIC_FILE_BYTES: usize = 256;
-
-const SLOT_EMPTY: u8 = 0;
-const SLOT_WRITING: u8 = 1;
-const SLOT_READY: u8 = 2;
-const SLOT_READING: u8 = 3;
-
-/// Deterministic, zero-allocation FNV-1a hasher used to tag slot keys so threads
-/// scanning the table do not contend on other threads' slots.
-struct FnvHasher(u64);
-
-impl Hasher for FnvHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01B3);
-        }
-    }
-}
-
-fn key_tag<K: Hash>(key: &K) -> u64 {
-    let mut h = FnvHasher(0xcbf2_9ce4_8422_2325);
-    key.hash(&mut h);
-    h.finish()
-}
 
 /// Copies up to `dst.len()` bytes of `src`, truncating on a UTF-8 character
 /// boundary so the stored prefix is always valid UTF-8.
@@ -180,236 +139,155 @@ fn copy_utf8_prefix(src: &str, dst: &mut [u8]) -> usize {
     end
 }
 
-struct PanicSlotData<K> {
-    key: Option<K>,
-    line: u32,
-    file_len: usize,
+/// Per-thread panic location slot and guard-nesting depth.
+///
+/// Strictly `const`-initialized with no `Drop` implementation so TLS teardown
+/// cannot allocate, run arbitrary code, or fail during thread exit.
+struct ThreadPanicState {
     file_buf: [u8; MAX_PANIC_FILE_BYTES],
+    file_len: usize,
+    line: u32,
+    has_location: bool,
+    guard_depth: u32,
 }
 
-struct PanicSlot<K> {
-    state: AtomicU8,
-    key_tag: AtomicU64,
-    seq: AtomicU64,
-    data: UnsafeCell<PanicSlotData<K>>,
-}
-
-impl<K> PanicSlot<K> {
+impl ThreadPanicState {
     const fn new() -> Self {
         Self {
-            state: AtomicU8::new(SLOT_EMPTY),
-            key_tag: AtomicU64::new(0),
-            seq: AtomicU64::new(0),
-            data: UnsafeCell::new(PanicSlotData {
-                key: None,
-                line: 0,
-                file_len: 0,
-                file_buf: [0u8; MAX_PANIC_FILE_BYTES],
-            }),
+            file_buf: [0u8; MAX_PANIC_FILE_BYTES],
+            file_len: 0,
+            line: 0,
+            has_location: false,
+            guard_depth: 0,
         }
     }
 }
 
-// SAFETY: `PanicSlot::data` is only read or written while the accessing thread
-// holds exclusive state ownership via an atomic `SLOT_WRITING` or `SLOT_READING`
-// transition paired with Acquire/Release ordering on `state`.
-unsafe impl<K: Send> Sync for PanicSlot<K> {}
+const _: () = assert!(!std::mem::needs_drop::<ThreadPanicState>());
 
-struct PanicLocationTable<K, const N: usize> {
-    slots: [PanicSlot<K>; N],
-    next_seq: AtomicU64,
-    /// One past the highest slot index ever written; never lowered.
-    ///
-    /// Every FFI call and every worker job clears its thread's location, so
-    /// [`take_raw`](Self::take_raw) must not walk `N` slots to find nothing.
-    /// It scans `..used`, which is empty until something panics. The writer
-    /// raises it before publishing its slot, and only the recording thread
-    /// looks its key up, so `Relaxed` is enough: a thread always sees its own
-    /// write.
-    used: AtomicUsize,
+// R7 policy exception (reviewed in DECISIONS.md):
+// Go goroutines migrate across OS threads between FFI calls, so persistent
+// cross-call state in `thread_local!` is forbidden. `THREAD_PANIC_STATE` is
+// strictly intra-call: `clear_panic_location()` runs on every guarded entry,
+// `PanicGuardScope` always returns `guard_depth` to 0 on exit, and
+// `ThreadPanicState` is `const`-initialized with no `Drop` implementation.
+// Because a Rust panic unwinds synchronously on the exact OS thread that raised
+// it, a Go goroutine can never migrate between the panic hook and its enclosing
+// `catch_unwind`.
+thread_local! {
+    static THREAD_PANIC_STATE: UnsafeCell<ThreadPanicState> =
+        const { UnsafeCell::new(ThreadPanicState::new()) };
 }
 
-impl<K: Copy + Eq + Hash, const N: usize> PanicLocationTable<K, N> {
-    const fn new() -> Self {
+#[inline]
+fn with_thread_panic_state<R>(
+    f: impl FnOnce(&UnsafeCell<ThreadPanicState>) -> R,
+) -> Result<R, std::thread::AccessError> {
+    THREAD_PANIC_STATE.try_with(f)
+}
+
+/// Count of live recorded panic locations across all threads.
+///
+/// Updated only when a guarded panic records a new location or when
+/// `take_panic_location` / `clear_panic_location` consumes a pending one, so
+/// non-panicking FFI and worker fast paths perform zero global atomic operations.
+static ACTIVE_PANIC_LOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII scope marking the current OS thread as inside a Gusset panic firewall.
+///
+/// `install_panic_hook` records panic locations into `THREAD_PANIC_STATE` only
+/// while `guard_depth > 0`, ensuring non-Gusset panics in the host process incur
+/// zero recording overhead and never leave entries behind.
+pub(crate) struct PanicGuardScope {
+    // Prevent moving across OS threads, which would unbalance `guard_depth`.
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl PanicGuardScope {
+    pub(crate) fn enter() -> Self {
+        let _ = with_thread_panic_state(|cell| {
+            // SAFETY: `cell` is thread-local and this closure performs only a
+            // non-panicking scalar update without re-entering `THREAD_PANIC_STATE`.
+            let state = unsafe { &mut *cell.get() };
+            state.guard_depth = state.guard_depth.saturating_add(1);
+        });
         Self {
-            slots: [const { PanicSlot::new() }; N],
-            next_seq: AtomicU64::new(1),
-            used: AtomicUsize::new(0),
+            _not_send: PhantomData,
         }
     }
+}
 
-    fn next_seq(&self) -> u64 {
-        self.next_seq.fetch_add(1, Ordering::Relaxed)
+impl Drop for PanicGuardScope {
+    fn drop(&mut self) {
+        let _ = with_thread_panic_state(|cell| {
+            // SAFETY: `cell` is thread-local and this closure performs only a
+            // non-panicking scalar update without re-entering `THREAD_PANIC_STATE`.
+            let state = unsafe { &mut *cell.get() };
+            state.guard_depth = state.guard_depth.saturating_sub(1);
+        });
     }
+}
 
-    fn try_write_slot(
-        &self,
-        idx: usize,
-        expected_state: u8,
-        key: K,
-        tag: u64,
-        file: &str,
-        line: u32,
-    ) -> bool {
-        let slot = &self.slots[idx];
-        if slot
-            .state
-            .compare_exchange(
-                expected_state,
-                SLOT_WRITING,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .is_err()
-        {
-            return false;
+/// Records a panic location for the current thread when inside a `PanicGuardScope`,
+/// without locking or allocating.
+fn record_panic_location(file: &str, line: u32) {
+    let _ = with_thread_panic_state(|cell| {
+        // SAFETY: `cell` is thread-local and this closure performs only
+        // non-panicking leaf operations without re-entering `THREAD_PANIC_STATE`.
+        let state = unsafe { &mut *cell.get() };
+        if state.guard_depth == 0 {
+            return;
         }
-        // SAFETY: we exclusively own `slot.data` while `state == SLOT_WRITING`.
-        unsafe {
-            let data = &mut *slot.data.get();
-            data.key = Some(key);
-            data.line = line;
-            data.file_len = copy_utf8_prefix(file, &mut data.file_buf);
+        let was_present = state.has_location;
+        state.file_len = copy_utf8_prefix(file, &mut state.file_buf);
+        state.line = line;
+        state.has_location = true;
+        if !was_present {
+            ACTIVE_PANIC_LOCATIONS.fetch_add(1, Ordering::Relaxed);
         }
-        slot.key_tag.store(tag, Ordering::Relaxed);
-        slot.seq.store(self.next_seq(), Ordering::Relaxed);
-        self.used.fetch_max(idx + 1, Ordering::Relaxed);
-        slot.state.store(SLOT_READY, Ordering::Release);
-        true
-    }
+    });
+}
 
-    /// Records a panic location without locking or allocating.
-    ///
-    /// Updates an existing slot for `key`, claims an empty slot, or evicts the
-    /// oldest ready slot. Contended slots are skipped rather than waited on so
-    /// the global panic hook never blocks during active unwinding.
-    fn record(&self, key: K, file: &str, line: u32) {
-        let tag = key_tag(&key);
-        let mut first_empty: Option<usize> = None;
-        let mut oldest: Option<(usize, u64)> = None;
-
-        for (idx, slot) in self.slots.iter().enumerate() {
-            let st = slot.state.load(Ordering::Acquire);
-            if st == SLOT_EMPTY {
-                if first_empty.is_none() {
-                    first_empty = Some(idx);
-                }
-            } else if st == SLOT_READY {
-                if slot.key_tag.load(Ordering::Relaxed) == tag
-                    && slot
-                        .state
-                        .compare_exchange(
-                            SLOT_READY,
-                            SLOT_READING,
-                            Ordering::Acquire,
-                            Ordering::Relaxed,
-                        )
-                        .is_ok()
-                {
-                    // SAFETY: we exclusively own `slot.data` in `SLOT_READING`.
-                    let matched = unsafe { (*slot.data.get()).key == Some(key) };
-                    if matched {
-                        // SAFETY: we still exclusively own `slot.data` in `SLOT_READING`.
-                        unsafe {
-                            let data = &mut *slot.data.get();
-                            data.line = line;
-                            data.file_len = copy_utf8_prefix(file, &mut data.file_buf);
-                        }
-                        slot.seq.store(self.next_seq(), Ordering::Relaxed);
-                        slot.state.store(SLOT_READY, Ordering::Release);
-                        return;
-                    }
-                    slot.state.store(SLOT_READY, Ordering::Release);
-                }
-                let seq = slot.seq.load(Ordering::Relaxed);
-                if oldest.is_none_or(|(_, best)| seq < best) {
-                    oldest = Some((idx, seq));
-                }
-            }
-        }
-
-        if let Some(idx) = first_empty {
-            if self.try_write_slot(idx, SLOT_EMPTY, key, tag, file, line) {
-                return;
-            }
-            // Another thread claimed `idx`; try any remaining empty slot once.
-            for (idx, slot) in self.slots.iter().enumerate() {
-                if slot.state.load(Ordering::Relaxed) == SLOT_EMPTY
-                    && self.try_write_slot(idx, SLOT_EMPTY, key, tag, file, line)
-                {
-                    return;
-                }
-            }
-        }
-
-        if let Some((idx, _)) = oldest {
-            let _ = self.try_write_slot(idx, SLOT_READY, key, tag, file, line);
-        }
-    }
-
-    /// Takes and removes the recorded raw location for `key` without allocating.
-    fn take_raw(&self, key: K) -> Option<([u8; MAX_PANIC_FILE_BYTES], usize, u32)> {
-        let used = self.used.load(Ordering::Relaxed);
-        if used == 0 {
+/// Takes and clears the raw recorded panic location for the current thread
+/// without allocating.
+fn take_panic_location_raw() -> Option<([u8; MAX_PANIC_FILE_BYTES], usize, u32)> {
+    with_thread_panic_state(|cell| {
+        // SAFETY: `cell` is thread-local and this closure performs only
+        // non-panicking copies/writes without re-entering `THREAD_PANIC_STATE`.
+        let state = unsafe { &mut *cell.get() };
+        if !state.has_location {
             return None;
         }
-        let tag = key_tag(&key);
-        for slot in &self.slots[..used] {
-            if slot.state.load(Ordering::Acquire) != SLOT_READY {
-                continue;
-            }
-            if slot.key_tag.load(Ordering::Relaxed) != tag {
-                continue;
-            }
-            if slot
-                .state
-                .compare_exchange(
-                    SLOT_READY,
-                    SLOT_READING,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                )
-                .is_err()
-            {
-                continue;
-            }
-            // SAFETY: we exclusively own `slot.data` in `SLOT_READING`.
-            let found = unsafe {
-                let data = &mut *slot.data.get();
-                if data.key == Some(key) {
-                    let out = (data.file_buf, data.file_len, data.line);
-                    data.key = None;
-                    Some(out)
-                } else {
-                    None
-                }
-            };
-            if found.is_some() {
-                slot.key_tag.store(0, Ordering::Relaxed);
-                slot.seq.store(0, Ordering::Relaxed);
-                slot.state.store(SLOT_EMPTY, Ordering::Release);
-                return found;
-            }
-            slot.state.store(SLOT_READY, Ordering::Release);
-        }
-        None
-    }
-
-    fn count(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| slot.state.load(Ordering::Relaxed) == SLOT_READY)
-            .count()
-    }
+        state.has_location = false;
+        let file_buf = state.file_buf;
+        let file_len = state.file_len;
+        let line = state.line;
+        state.file_len = 0;
+        state.line = 0;
+        ACTIVE_PANIC_LOCATIONS.fetch_sub(1, Ordering::Relaxed);
+        Some((file_buf, file_len, line))
+    })
+    .ok()
+    .flatten()
 }
-
-static PANIC_LOCATIONS: PanicLocationTable<ThreadId, MAX_PANIC_LOCATIONS> =
-    PanicLocationTable::new();
 
 /// Clears any recorded panic location for the current thread without interning
 /// or allocating.
+///
+/// On the steady-state fast path (`has_location == false`), this performs no
+/// global atomic operations and no slot scans.
 pub(crate) fn clear_panic_location() {
-    let _ = PANIC_LOCATIONS.take_raw(thread::current().id());
+    let _ = with_thread_panic_state(|cell| {
+        // SAFETY: `cell` is thread-local and this closure performs only
+        // non-panicking leaf operations without re-entering `THREAD_PANIC_STATE`.
+        let state = unsafe { &mut *cell.get() };
+        if state.has_location {
+            state.has_location = false;
+            state.file_len = 0;
+            state.line = 0;
+            ACTIVE_PANIC_LOCATIONS.fetch_sub(1, Ordering::Relaxed);
+        }
+    });
 }
 
 fn intern_file_string_guarded(file: &str) -> &'static str {
@@ -425,7 +303,7 @@ fn intern_file_string_guarded(file: &str) -> &'static str {
 
 /// Takes the last recorded panic location on the current thread.
 pub fn take_panic_location() -> Option<PanicLocation> {
-    let (file_buf, file_len, line) = PANIC_LOCATIONS.take_raw(thread::current().id())?;
+    let (file_buf, file_len, line) = take_panic_location_raw()?;
     let file = match std::str::from_utf8(&file_buf[..file_len]) {
         Ok(s) => intern_file_string_guarded(s),
         Err(_) => "unknown_file",
@@ -435,9 +313,9 @@ pub fn take_panic_location() -> Option<PanicLocation> {
 
 /// Installs the Gusset global panic hook once (R2).
 ///
-/// Records source location keyed by thread id into a lock-free, allocation-free
-/// static slot table for the firewall to read after unwinding ends, and skips
-/// chained hooks on `"gusset-w"` workers.
+/// Records source location into the current thread's lock-free, allocation-free
+/// thread-local slot when inside a [`PanicGuardScope`], and skips chained hooks
+/// on `"gusset-w"` workers.
 pub fn install_panic_hook() {
     // A `Once`, not a flag swapped before the hook exists: with the flag, a
     // second caller (another handle opening, gusset_init) returned while the
@@ -451,13 +329,13 @@ pub fn install_panic_hook() {
         // but a worker. libtest prints assertion failures through its hook.
         //
         // The hook itself is lock-free and allocation-free (it writes only to
-        // `PANIC_LOCATIONS`). Pre-warm `FILE_INTERN_TABLE` once here so macOS's
+        // `THREAD_PANIC_STATE`). Pre-warm `FILE_INTERN_TABLE` once here so macOS's
         // std Mutex does not allocate its pthread mutex on first `take_panic_location`.
         drop(FILE_INTERN_TABLE.lock().unwrap_or_else(|e| e.into_inner()));
         let previous = take_hook();
         set_hook(Box::new(move |info| {
             if let Some(l) = info.location() {
-                PANIC_LOCATIONS.record(thread::current().id(), l.file(), l.line());
+                record_panic_location(l.file(), l.line());
             }
             if !thread::current()
                 .name()
@@ -471,7 +349,7 @@ pub fn install_panic_hook() {
 
 /// Number of panic locations currently remembered. Test and diagnostic use.
 pub fn panic_location_count() -> usize {
-    PANIC_LOCATIONS.count()
+    ACTIVE_PANIC_LOCATIONS.load(Ordering::Relaxed)
 }
 
 const MAX_PANIC_PAYLOAD_BYTES: usize = 32 * 1024;
@@ -546,11 +424,15 @@ pub fn extract_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
 ///
 /// On normal completion, the closure's `i32` return value is forwarded unchanged.
 pub fn guard_ffi_init<F: FnOnce() -> i32>(f: F) -> i32 {
-    let _ = take_panic_location();
-    match catch_unwind(AssertUnwindSafe(f)) {
+    clear_panic_location();
+    let res = {
+        let _guard = PanicGuardScope::enter();
+        catch_unwind(AssertUnwindSafe(f))
+    };
+    match res {
         Ok(code) => code,
         Err(payload) => {
-            let _ = take_panic_location();
+            clear_panic_location();
             let msg = extract_panic_payload(payload);
             super::log_event(&format!("gusset: ffi init panicked: {}", msg));
             FFI_PANIC
@@ -568,9 +450,13 @@ pub fn guard_ffi_init<F: FnOnce() -> i32>(f: F) -> i32 {
 /// (preventing a second abort if the payload's `Drop` implementation itself panics)
 /// and recorded to the Gusset diagnostic log ring.
 pub fn guard_ffi_void<F: FnOnce()>(f: F) {
-    let _ = take_panic_location();
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
-        let _ = take_panic_location();
+    clear_panic_location();
+    let res = {
+        let _guard = PanicGuardScope::enter();
+        catch_unwind(AssertUnwindSafe(f))
+    };
+    if let Err(payload) = res {
+        clear_panic_location();
         let msg = extract_panic_payload(payload);
         super::log_event(&format!("gusset: ffi void entry point panicked: {}", msg));
     }
@@ -707,7 +593,11 @@ pub(crate) fn build_guarded_status<F>(
 where
     F: FnOnce() -> FfiStatus,
 {
-    match catch_unwind(AssertUnwindSafe(build)) {
+    let res = {
+        let _guard = PanicGuardScope::enter();
+        catch_unwind(AssertUnwindSafe(build))
+    };
+    match res {
         Ok(st) => st,
         Err(payload) => {
             drop_panic_payload(payload);
@@ -758,7 +648,10 @@ where
     // Go reuses OS threads across cgo calls; drop any location an earlier,
     // already-handled panic on this thread left behind (see execute_unit).
     clear_panic_location();
-    let unwind_result = catch_unwind(AssertUnwindSafe(f));
+    let unwind_result = {
+        let _guard = PanicGuardScope::enter();
+        catch_unwind(AssertUnwindSafe(f))
+    };
 
     match unwind_result {
         Ok(Ok(val)) => {
@@ -1221,89 +1114,91 @@ mod tests {
     }
 
     #[test]
-    fn panic_location_table_records_evicts_truncates_and_skips_contended_slots() {
-        let table: PanicLocationTable<u64, 4> = PanicLocationTable::new();
-        assert_eq!(table.count(), 0);
+    fn thread_panic_slot_records_truncates_overwrites_and_respects_guard_depth() {
+        clear_panic_location();
 
-        // 1. Multi-byte UTF-8 file path longer than MAX_PANIC_FILE_BYTES truncates
-        // cleanly on a char boundary without allocating.
-        let long_path = "€".repeat(MAX_PANIC_FILE_BYTES);
-        table.record(10, &long_path, 42);
-        assert_eq!(table.count(), 1);
-        let Some((buf, len, line)) = table.take_raw(10) else {
-            panic!("recorded location for key 10 missing");
-        };
-        assert_eq!(line, 42);
-        assert!(len <= MAX_PANIC_FILE_BYTES);
-        assert_eq!(len % 3, 0, "3-byte UTF-8 char must not be split");
-        assert!(std::str::from_utf8(&buf[..len]).is_ok());
-        assert_eq!(table.count(), 0);
+        // 1. Unmarked thread (guard_depth == 0) skips recording completely.
+        record_panic_location("unguarded.rs", 10);
+        assert!(
+            take_panic_location_raw().is_none(),
+            "record_panic_location must skip when guard_depth == 0"
+        );
 
-        // 2. Overwriting the same key updates in place without growing count.
-        table.record(1, "a.rs", 10);
-        table.record(1, "b.rs", 20);
-        assert_eq!(table.count(), 1);
-        let Some((buf, len, line)) = table.take_raw(1) else {
-            panic!("updated location for key 1 missing");
-        };
-        assert_eq!(&buf[..len], b"b.rs");
-        assert_eq!(line, 20);
-
-        // 3. Bounded oldest-first eviction across more keys than capacity.
-        for k in 1u64..=10 {
-            table.record(k, "evict.rs", k as u32);
-            assert!(table.count() <= 4);
-        }
-        assert_eq!(table.count(), 4);
-        for k in 1u64..=6 {
-            assert!(
-                table.take_raw(k).is_none(),
-                "older key {k} should have been evicted"
-            );
-        }
-        for k in 7u64..=10 {
-            let Some((_, _, line)) = table.take_raw(k) else {
-                panic!("newest key {k} should have survived eviction");
+        // 2. Inside PanicGuardScope, multi-byte UTF-8 file paths longer than
+        // MAX_PANIC_FILE_BYTES truncate cleanly on a char boundary without allocating.
+        {
+            let _guard = PanicGuardScope::enter();
+            let long_path = "€".repeat(MAX_PANIC_FILE_BYTES);
+            record_panic_location(&long_path, 42);
+            let Some((buf, len, line)) = take_panic_location_raw() else {
+                panic!("recorded location missing inside guard scope");
             };
-            assert_eq!(line, k as u32);
-        }
-        assert_eq!(table.count(), 0);
+            assert_eq!(line, 42);
+            assert!(len <= MAX_PANIC_FILE_BYTES);
+            assert_eq!(len % 3, 0, "3-byte UTF-8 char must not be split");
+            assert!(std::str::from_utf8(&buf[..len]).is_ok());
+            assert!(take_panic_location_raw().is_none());
 
-        // 4. Contended slots are skipped without blocking.
-        for slot in &table.slots {
-            slot.state.store(SLOT_WRITING, Ordering::Relaxed);
+            // 3. Overwriting an existing recorded location updates in place
+            // without double-counting ACTIVE_PANIC_LOCATIONS.
+            record_panic_location("a.rs", 10);
+            record_panic_location("b.rs", 20);
+            let Some((buf, len, line)) = take_panic_location_raw() else {
+                panic!("updated location missing");
+            };
+            assert_eq!(&buf[..len], b"b.rs");
+            assert_eq!(line, 20);
+            assert!(take_panic_location_raw().is_none());
+
+            // 4. clear_panic_location resets pending location cleanly.
+            record_panic_location("stale.rs", 99);
+            clear_panic_location();
+            assert!(take_panic_location_raw().is_none());
         }
-        table.record(99, "contended.rs", 99);
-        assert_eq!(table.count(), 0);
-        for slot in &table.slots {
-            slot.state.store(SLOT_EMPTY, Ordering::Relaxed);
-        }
+
+        // 5. After PanicGuardScope drops, guard_depth is back to 0 and recording
+        // is skipped again.
+        record_panic_location("after_drop.rs", 7);
+        assert!(take_panic_location_raw().is_none());
     }
 
-    /// Every FFI call and every job clears its thread's location first, so the
-    /// lookup must cost nothing until something panics. Walking all 256 slots
-    /// each time made every call about 10% slower (R15).
     #[test]
-    fn a_lookup_scans_only_slots_that_have_been_used() {
-        let table: PanicLocationTable<u64, 4> = PanicLocationTable::new();
-        assert!(table.take_raw(1).is_none());
-        assert_eq!(table.used.load(Ordering::Relaxed), 0);
+    fn nested_panic_guard_scope_restores_depth_on_normal_exit_and_unwind() {
+        let depth = || {
+            with_thread_panic_state(|cell| {
+                // SAFETY: `cell` is thread-local and read-only here.
+                unsafe { (*cell.get()).guard_depth }
+            })
+            .unwrap_or(0)
+        };
 
-        // A recorded and taken location frees its slot for the next one.
-        for k in 1u64..=20 {
-            table.record(k, "a.rs", k as u32);
-            assert!(table.take_raw(k).is_some());
+        assert_eq!(depth(), 0);
+        {
+            let _outer = PanicGuardScope::enter();
+            assert_eq!(depth(), 1);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let _inner = PanicGuardScope::enter();
+                assert_eq!(depth(), 2);
+                panic!("nested unwind");
+            }));
+            assert_eq!(depth(), 1, "inner scope drop must restore depth on unwind");
+            clear_panic_location();
         }
-        assert_eq!(table.used.load(Ordering::Relaxed), 1);
+        assert_eq!(depth(), 0, "outer scope drop must return depth to 0");
+    }
 
-        // Three live at once: all are found, whichever order they are taken in.
-        for k in 1u64..=3 {
-            table.record(k, "a.rs", k as u32);
-        }
-        assert_eq!(table.used.load(Ordering::Relaxed), 3);
-        for k in [3u64, 1, 2] {
-            assert!(table.take_raw(k).is_some(), "key {k} not found");
-        }
+    #[test]
+    fn unguarded_panic_does_not_record_when_hook_is_installed() {
+        install_panic_hook();
+        clear_panic_location();
+
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            panic!("non-gusset panic");
+        }));
+        assert!(
+            take_panic_location().is_none(),
+            "non-gusset panic with guard_depth == 0 must not record a location"
+        );
     }
 
     #[test]

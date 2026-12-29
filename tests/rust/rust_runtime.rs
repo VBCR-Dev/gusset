@@ -239,6 +239,99 @@ fn panic_locations_stay_bounded_across_unclaimed_panics() {
     );
 }
 
+static PANIC_COUNT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 256 non-Gusset panics outside any Gusset guard scope must leave
+/// `panic_location_count()` at 0 and never record entries into Gusset's
+/// thread-local panic slot.
+#[test]
+fn non_gusset_panics_leave_panic_location_count_at_zero() {
+    use gusset::ffi::guard::install_panic_hook;
+
+    let _guard = PANIC_COUNT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    install_panic_hook();
+    for _ in 0..256 {
+        let t = std::thread::spawn(|| {
+            let _ = std::panic::catch_unwind(|| panic!("non-gusset panic"));
+        });
+        let _ = t.join();
+    }
+    assert_eq!(
+        panic_location_count(),
+        0,
+        "256 non-Gusset panics must leave panic_location_count() at 0"
+    );
+}
+
+/// More than 256 concurrent guarded panics must all retain their exact source
+/// file and line without fixed-capacity eviction.
+#[test]
+fn more_than_256_concurrent_guarded_panics_retain_exact_locations() {
+    use gusset::ffi::guard::{FfiError, ffi_guard_code, install_panic_hook};
+    use gusset::ffi::gusset_status_free;
+    use gusset::ffi::status::{FFI_PANIC, FfiStatus};
+    use std::sync::{Arc, Barrier};
+
+    let _guard = PANIC_COUNT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const THREADS: usize = 264;
+    install_panic_hook();
+
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+
+    for _ in 0..THREADS {
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            struct WaitDuringUnwind(Arc<Barrier>);
+            impl Drop for WaitDuringUnwind {
+                fn drop(&mut self) {
+                    // Runs after the panic hook has recorded this thread's
+                    // location and before `ffi_guard_code` calls
+                    // `take_panic_location`, so all THREADS threads hold live
+                    // recorded panic locations simultaneously.
+                    self.0.wait();
+                }
+            }
+
+            let mut st = FfiStatus::ok();
+            let mut expected_line = 0u32;
+            // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
+            let rc: Result<(), i32> = unsafe {
+                ffi_guard_code(&mut st, || -> Result<(), FfiError> {
+                    let _hold = WaitDuringUnwind(b);
+                    expected_line = line!() + 1;
+                    panic!("concurrent guarded panic");
+                })
+            };
+            assert_eq!(rc, Err(FFI_PANIC));
+            assert_eq!(st.code, FFI_PANIC);
+            assert!(
+                !st.file.is_null(),
+                "concurrent guarded panic lost its source file location"
+            );
+            // SAFETY: `st.file` was asserted non-null and points to a `'static`
+            // interned UTF-8 string of length `st.file_len`.
+            let file_bytes = unsafe { std::slice::from_raw_parts(st.file, st.file_len) };
+            let file = String::from_utf8_lossy(file_bytes);
+            assert!(
+                file.ends_with("rust_runtime.rs"),
+                "unexpected panic file: {file}"
+            );
+            assert_eq!(st.line, expected_line, "unexpected panic line");
+            // SAFETY: `st` was populated by `ffi_guard_code` and is freed once here.
+            unsafe { gusset_status_free(&mut st) };
+        }));
+    }
+
+    for h in handles {
+        assert!(h.join().is_ok(), "worker test thread panicked");
+    }
+}
+
 /// Reads until EOF or `deadline`, returning the bytes seen and whether EOF came.
 fn read_until_eof(fd: i32, deadline: Duration) -> (Vec<u8>, bool) {
     let start = Instant::now();

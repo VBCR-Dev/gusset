@@ -13,6 +13,12 @@
 //! Gusset is unix-only by construction (linux-gnu, linux-musl, macos darwin).
 
 #![cfg_attr(kani, feature(allocator_api))]
+// R7 policy exception (reviewed in DECISIONS.md):
+// Required solely for `THREAD_PANIC_STATE` in `ffi/guard.rs`. Clippy evaluates
+// `disallowed_macros` on `std::thread_local!` at crate root (`CRATE_HIR_ID`),
+// ignoring submodule/item `#[allow(clippy::disallowed_macros)]`. No other
+// `thread_local!` is permitted in `ffi/` or `pool/`.
+#![allow(clippy::disallowed_macros)]
 #![deny(
     unsafe_code,
     unsafe_op_in_unsafe_fn,

@@ -49,6 +49,7 @@ var gatedBenchmarks = []string{
 	"bench:BenchmarkGussetSubmitWaitResult",
 	"bench:BenchmarkGussetWaitBuffer",
 	"bench:BenchmarkGussetWaitBufferResultSize",
+	"bench:BenchmarkPanicSteadyState",
 	"bench:BenchmarkStats",
 	"bench:BenchmarkSumSquares",
 	".:BenchmarkCallNoopBare",
@@ -72,6 +73,7 @@ var manualOnlyBenchmarks = map[string]string{
 
 	"crates/gusset/benches/dispatch.rs":       "cargo bench compares its own arms (diagnostic vs registered engine, opcode 0 vs nonzero) interleaved inside one process and has no base-versus-head mode. `make bench-dispatch` records it.",
 	"crates/gusset/benches/alloc_counters.rs": "cargo bench of the allocator counters under 1 to 8 threads, with no base-versus-head mode. `make bench-alloc-counters` records it; its Go side, BenchmarkBufferAllocParallel, is gated.",
+	"crates/gusset/benches/panic_guard.rs":    "cargo bench compares its own arms (fresh vs cleared256 vs occupied256) interleaved inside one process and has no base-versus-head mode. Run with `cargo bench -p gusset --bench panic_guard`; its Go side, BenchmarkPanicSteadyState, is gated.",
 
 	"bench/seed/go:BenchmarkBatch16":              "seed study of the cgo boundary in its own module (bench/seed/go/go.mod); recorded by `make bench-crossover`, not part of the product's regression set.",
 	"bench/seed/go:BenchmarkBatch256":             "seed study; see BenchmarkBatch16.",
