@@ -79,6 +79,20 @@ func TestGoLeadingEdgeReusableWorkflowContract(t *testing.T) {
 		}
 	}
 
+	if hostBody, exists := reusableJobs["go-host"]; exists {
+		for _, want := range []string{
+			"aarch64-apple-darwin",
+			"x86_64-apple-darwin",
+			"arch -x86_64 /usr/bin/true",
+			"rustup target add x86_64-apple-darwin",
+			`-exec "arch -x86_64"`,
+		} {
+			if !strings.Contains(hostBody, want) {
+				t.Errorf("go-leading-edge-reusable.yml job go-host is missing Rosetta requirement %q", want)
+			}
+		}
+	}
+
 	// Verify callers in leading-edge.yml and tip.yml wire the reusable workflow.
 	const wantUses = "./.github/workflows/go-leading-edge-reusable.yml"
 	rcVerRe := regexp.MustCompile(`^\d+\.\d+\.\d+-rc\.\d+$`)

@@ -95,9 +95,22 @@ const ArchiveHash = %q
 // builtArchive returns the first archive cargo may have left, release before
 // debug: a path that does not exist is skipped, and any other failure is an
 // error rather than a reason to look further, because staging would read that
-// file too.
+// file too. When CARGO_BUILD_TARGET is set, only the target-qualified output
+// directories are searched so a host archive is never staged for another
+// architecture.
+func searchPaths() []string {
+	if target := strings.TrimSpace(os.Getenv("CARGO_BUILD_TARGET")); target != "" {
+		return []string{
+			filepath.Join("..", "..", "target", target, "release", "libgusset.a"),
+			filepath.Join("..", "..", "target", target, "debug", "libgusset.a"),
+		}
+	}
+	return searched
+}
+
 func builtArchive() (string, error) {
-	for _, p := range searched {
+	paths := searchPaths()
+	for _, p := range paths {
 		info, err := os.Stat(p)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -112,10 +125,14 @@ func builtArchive() (string, error) {
 	}
 	var msg bytes.Buffer
 	msg.WriteString("no libgusset.a where cargo writes it; searched:")
-	for _, p := range searched {
+	for _, p := range paths {
 		fmt.Fprintf(&msg, "\n  %s", absolute(p))
 	}
-	msg.WriteString("\nrun `cargo build --locked --release` from the repository root first")
+	if target := strings.TrimSpace(os.Getenv("CARGO_BUILD_TARGET")); target != "" {
+		fmt.Fprintf(&msg, "\nrun `cargo build --locked --release --target %s` from the repository root first", target)
+	} else {
+		msg.WriteString("\nrun `cargo build --locked --release` from the repository root first")
+	}
 	if dir := os.Getenv("CARGO_TARGET_DIR"); dir != "" {
 		fmt.Fprintf(&msg, "\nCARGO_TARGET_DIR=%s: cargo writes there, and cgo does not link from it", dir)
 	}

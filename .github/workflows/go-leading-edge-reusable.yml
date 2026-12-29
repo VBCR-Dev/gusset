@@ -34,7 +34,7 @@ env:
 
 jobs:
   go-host:
-    name: Go Leading-Edge (${{ matrix.os }})
+    name: Go Leading-Edge (${{ matrix.label }})
     if: inputs.target != 'musl'
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
@@ -42,8 +42,8 @@ jobs:
       fail-fast: false
       matrix:
         # The matrix context does not exist in a job-level if, so the target picks
-        # its runners here.
-        os: ${{ fromJSON(inputs.target == 'all' && '["ubuntu-latest","ubuntu-24.04-arm","macos-latest"]' || inputs.target == 'linux' && '["ubuntu-latest","ubuntu-24.04-arm"]' || format('["{0}"]', inputs.target)) }}
+        # its runners and architecture legs here.
+        include: ${{ fromJSON(inputs.target == 'all' && '[{"os":"ubuntu-latest","label":"ubuntu-latest","rust_target":"","goarch":""},{"os":"ubuntu-24.04-arm","label":"ubuntu-24.04-arm","rust_target":"","goarch":""},{"os":"macos-latest","label":"macos-latest, aarch64-apple-darwin","rust_target":"","goarch":""},{"os":"macos-latest","label":"macos-latest, x86_64-apple-darwin Rosetta","rust_target":"x86_64-apple-darwin","goarch":"amd64"}]' || inputs.target == 'linux' && '[{"os":"ubuntu-latest","label":"ubuntu-latest","rust_target":"","goarch":""},{"os":"ubuntu-24.04-arm","label":"ubuntu-24.04-arm","rust_target":"","goarch":""}]' || format('[{"os":"{0}","label":"{0}","rust_target":"","goarch":""}]', inputs.target)) }}
     env:
       GO_RC_VERSION: ${{ inputs.go-rc-version }}
     steps:
@@ -57,8 +57,22 @@ jobs:
           toolchain: '1.101.0'
           components: llvm-tools
 
+      - name: Verify Rosetta and add x86_64-apple-darwin Rust target
+        if: matrix.rust_target == 'x86_64-apple-darwin'
+        run: |
+          set -euo pipefail
+          arch -x86_64 /usr/bin/true || { echo "::error::Rosetta is not available"; exit 1; }
+          rustup target add x86_64-apple-darwin
+
       - name: Build Rust static library
-        run: cargo build --locked --release
+        env:
+          TARGET_TRIPLE: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TARGET_TRIPLE" ]; then
+            export CARGO_BUILD_TARGET="$TARGET_TRIPLE"
+          fi
+          cargo build --locked --release
 
       - name: Set up Go RC
         if: inputs.mode == 'rc'
@@ -126,38 +140,72 @@ jobs:
       # Stages the archive ffi.go links from, with its LTO sections removed: the
       # go command refuses them in a local -L directory (GO-2026-6853).
       - name: Stage the archive cgo links
-        run: go generate ./internal/ffi
+        env:
+          TARGET_TRIPLE: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TARGET_TRIPLE" ]; then
+            export CARGO_BUILD_TARGET="$TARGET_TRIPLE"
+          fi
+          go generate ./internal/ffi
 
       - name: Run Go test suite
+        env:
+          TARGET_GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
           go version
-          go test -v -timeout 30m ./...
+          if [ -n "$TARGET_GOARCH" ]; then
+            CGO_ENABLED=1 GOARCH="$TARGET_GOARCH" go test -v -exec "arch -x86_64" -timeout 30m ./...
+          else
+            go test -v -timeout 30m ./...
+          fi
 
       - name: Soak on Go leading-edge
         if: success() || failure()
+        env:
+          TARGET_GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
-          go run ./tools/ci/cigate test-filtered \
-            -require-pass '^TestPitfall_ThreadCapBoundedSoak$' \
-            -require-pass '^TestSoak_GoroutineLeakProfileIsEmptyAfterDrain$' \
-            -- go test -v -timeout 20m \
-            -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
-            ./tests/pitfalls/
+          if [ -n "$TARGET_GOARCH" ]; then
+            go run ./tools/ci/cigate test-filtered \
+              -env CGO_ENABLED=1 \
+              -env "GOARCH=$TARGET_GOARCH" \
+              -require-pass '^TestPitfall_ThreadCapBoundedSoak$' \
+              -require-pass '^TestSoak_GoroutineLeakProfileIsEmptyAfterDrain$' \
+              -- go test -v -exec "arch -x86_64" -timeout 20m \
+              -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
+              ./tests/pitfalls/
+          else
+            go run ./tools/ci/cigate test-filtered \
+              -require-pass '^TestPitfall_ThreadCapBoundedSoak$' \
+              -require-pass '^TestSoak_GoroutineLeakProfileIsEmptyAfterDrain$' \
+              -- go test -v -timeout 20m \
+              -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
+              ./tests/pitfalls/
+          fi
 
       # Vet and gussetvet run after tests so a new upstream vet finding or
       # export-data change (Go 1.28) does not hide the test suite result.
       - name: Go vet and gussetvet
         if: success() || failure()
+        env:
+          TARGET_GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
-          go vet ./...
           GOWORK=off go -C tools/gussetvet test -count=1 ./...
-          go -C tools/gussetvet run . "$(pwd)/internal/ffi"
           GUSSETVET_DIR="$(mktemp -d)"
           trap 'rm -rf "$GUSSETVET_DIR"' EXIT
           GOWORK=off go -C tools/gussetvet build -o "$GUSSETVET_DIR/gussetvet" .
-          go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
+          if [ -n "$TARGET_GOARCH" ]; then
+            CGO_ENABLED=1 GOARCH="$TARGET_GOARCH" go vet ./...
+            CGO_ENABLED=1 GOARCH="$TARGET_GOARCH" go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+            CGO_ENABLED=1 GOARCH="$TARGET_GOARCH" go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
+          else
+            go vet ./...
+            go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+            go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
+          fi
 
       # Tracks Go proposal #81450 (GOEXPERIMENT=cgobindings) against the 17
       # #cgo noescape and #cgo nocallback exports in internal/ffi/ffi.go.
@@ -165,19 +213,30 @@ jobs:
         if: success() || failure()
         env:
           GOEXPERIMENT: cgobindings
+          TARGET_GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
           go version
-          go test -timeout 20m ./...
+          if [ -n "$TARGET_GOARCH" ]; then
+            CGO_ENABLED=1 GOARCH="$TARGET_GOARCH" go test -exec "arch -x86_64" -timeout 20m ./...
+          else
+            go test -timeout 20m ./...
+          fi
 
       - name: Go vet and gussetvet under GOEXPERIMENT=cgobindings
         if: success() || failure()
         env:
           GOEXPERIMENT: cgobindings
+          TARGET_GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
-          go vet ./...
-          go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+          if [ -n "$TARGET_GOARCH" ]; then
+            CGO_ENABLED=1 GOARCH="$TARGET_GOARCH" go vet ./...
+            CGO_ENABLED=1 GOARCH="$TARGET_GOARCH" go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+          else
+            go vet ./...
+            go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+          fi
 
   go-musl:
     name: Go Leading-Edge (Linux musl, ${{ matrix.os }})
