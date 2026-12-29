@@ -129,3 +129,66 @@ func TestRunSoakInjectedFDLeakFails(t *testing.T) {
 		t.Fatalf("got error %q, want open FDs grew", err.Error())
 	}
 }
+
+func TestLatencyWindow_CapturesLateSamplesAfter50k(t *testing.T) {
+	var win latencyWindow
+	// Record 60,000 fast samples (exceeding the legacy 50,000-sample cap).
+	for range 60_000 {
+		win.record(int64(1 * time.Millisecond))
+	}
+	// Record 2,000 late slow samples (>3% of total, so p99 must reflect them).
+	for range 2_000 {
+		win.record(int64(100 * time.Millisecond))
+	}
+
+	p50, _, p99 := win.snapshotAndReset()
+	if p50 < int64(900*time.Microsecond) || p50 > int64(1100*time.Microsecond) {
+		t.Fatalf("p50 = %s, want ~1ms", time.Duration(p50))
+	}
+	if p99 < int64(95*time.Millisecond) || p99 > int64(105*time.Millisecond) {
+		t.Fatalf("p99 = %s, want ~100ms (late samples after 50k must not be dropped)", time.Duration(p99))
+	}
+
+	// Subsequent snapshot after reset must be empty.
+	p50After, p95After, p99After := win.snapshotAndReset()
+	if p50After != 0 || p95After != 0 || p99After != 0 {
+		t.Fatalf("post-reset snapshot = (%d, %d, %d), want (0, 0, 0)", p50After, p95After, p99After)
+	}
+}
+
+func TestEvaluateThresholds_ThreadGrowthAndLowP99Floor(t *testing.T) {
+	cfg := defaultConfig()
+	if cfg.P99Floor != 5*time.Millisecond {
+		t.Fatalf("default P99Floor = %s, want 5ms", cfg.P99Floor)
+	}
+	if cfg.MaxThreadGrowth <= 0 {
+		t.Fatalf("default MaxThreadGrowth = %d, want > 0", cfg.MaxThreadGrowth)
+	}
+
+	base := sample{
+		RSSMiB:        50,
+		OpenFDs:       20,
+		Threads:       10,
+		LiveBytes:     4 << 20,
+		P99NS:         int64(1 * time.Millisecond),
+		SinceLastComp: 10 * time.Millisecond,
+	}
+
+	t.Run("thread growth breach", func(t *testing.T) {
+		cur := base
+		cur.Threads = base.Threads + cfg.MaxThreadGrowth + 1
+		v := evaluateThresholds(base, cur, cfg)
+		if len(v) != 1 || !strings.Contains(v[0], "OS threads grew") {
+			t.Fatalf("got %v, want OS threads growth violation", v)
+		}
+	})
+
+	t.Run("sub-10ms p99 regression caught by 5ms floor", func(t *testing.T) {
+		cur := base
+		cur.P99NS = int64(8 * time.Millisecond) // 8x baseline of 1ms; masked by legacy 50ms floor, caught by 5ms floor
+		v := evaluateThresholds(base, cur, cfg)
+		if len(v) != 1 || !strings.Contains(v[0], "rolling p99 latency drifted") {
+			t.Fatalf("got %v, want p99 drift violation", v)
+		}
+	})
+}

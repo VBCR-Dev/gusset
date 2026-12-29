@@ -12,12 +12,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
 	"runtime/debug"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,11 +35,26 @@ type config struct {
 	Concurrency           int
 	MaxRSSGrowthMiB       float64
 	MaxFDGrowth           int
+	MaxThreadGrowth       int64
 	MaxLiveBytesGrowthMiB float64
 	MaxP99DriftRatio      float64
 	P99Floor              time.Duration
 	StallTimeout          time.Duration
 	InjectLeak            string
+}
+
+func defaultConfig() config {
+	return config{
+		Duration:              30 * time.Second,
+		Interval:              5 * time.Second,
+		MaxRSSGrowthMiB:       128.0,
+		MaxFDGrowth:           16,
+		MaxThreadGrowth:       16,
+		MaxLiveBytesGrowthMiB: 32.0,
+		MaxP99DriftRatio:      5.0,
+		P99Floor:              5 * time.Millisecond,
+		StallTimeout:          5 * time.Second,
+	}
 }
 
 type sample struct {
@@ -59,43 +74,128 @@ type sample struct {
 	SinceLastComp time.Duration
 }
 
+// Fixed-memory log-linear histogram geometry matching tools/loadgen/histogram.go:
+//   - Buckets [0, 256): exact 1 ns resolution for latencies 0..255 ns.
+//   - Buckets [256, 256 + 35*128): 35 power-of-2 decades covering [2^8, 2^43) ns,
+//     each subdivided into 128 linear sub-buckets (< 0.8% relative error).
+//   - Bucket [4736]: overflow bucket for latencies >= 2^43 ns.
+const (
+	histSubBucketBits = 7
+	histSubBuckets    = 1 << histSubBucketBits // 128
+	histExactLimit    = 2 * histSubBuckets     // 256
+	histMaxDecades    = 35                     // covers 2^8 .. 2^43 - 1 ns (~2.4 hours)
+	histOverflowIdx   = histExactLimit + histMaxDecades*histSubBuckets
+	histTotalBuckets  = histOverflowIdx + 1
+)
+
 type latencyWindow struct {
 	mu      sync.Mutex
-	samples []int64
+	buckets [histTotalBuckets]uint64
+	count   uint64
+	minVal  int64
+	maxVal  int64
 }
 
-const maxWindowSamples = 50_000
-
 func (w *latencyWindow) record(ns int64) {
-	w.mu.Lock()
-	if len(w.samples) < maxWindowSamples {
-		w.samples = append(w.samples, ns)
+	if ns < 0 {
+		ns = 0
 	}
+	idx := histBucketIndex(uint64(ns))
+	w.mu.Lock()
+	w.buckets[idx]++
+	if w.count == 0 {
+		w.minVal = ns
+		w.maxVal = ns
+	} else {
+		if ns < w.minVal {
+			w.minVal = ns
+		}
+		if ns > w.maxVal {
+			w.maxVal = ns
+		}
+	}
+	w.count++
 	w.mu.Unlock()
 }
 
 func (w *latencyWindow) snapshotAndReset() (p50, p95, p99 int64) {
 	w.mu.Lock()
-	buf := w.samples
-	w.samples = make([]int64, 0, min(cap(buf), 4096))
-	w.mu.Unlock()
+	defer w.mu.Unlock()
 
-	if len(buf) == 0 {
+	if w.count == 0 {
 		return 0, 0, 0
 	}
-	slices.Sort(buf)
-	return percentileAt(buf, 0.50), percentileAt(buf, 0.95), percentileAt(buf, 0.99)
+	p50 = w.percentileLocked(0.50)
+	p95 = w.percentileLocked(0.95)
+	p99 = w.percentileLocked(0.99)
+
+	clear(w.buckets[:])
+	w.count = 0
+	w.minVal = 0
+	w.maxVal = 0
+	return p50, p95, p99
 }
 
-func percentileAt(sorted []int64, p float64) int64 {
-	if len(sorted) == 0 {
+func (w *latencyWindow) percentileLocked(q float64) int64 {
+	if w.count == 0 {
 		return 0
 	}
-	idx := max(int(math.Ceil(p*float64(len(sorted))))-1, 0)
-	if idx >= len(sorted) {
-		idx = len(sorted) - 1
+	if q <= 0 {
+		return w.minVal
 	}
-	return sorted[idx]
+	if q >= 1 {
+		return w.maxVal
+	}
+	target := uint64(math.Ceil(q * float64(w.count)))
+	if target == 0 {
+		target = 1
+	}
+	var cumulative uint64
+	for idx, c := range w.buckets {
+		if c == 0 {
+			continue
+		}
+		cumulative += c
+		if cumulative >= target {
+			val := histBucketValue(idx)
+			if val < w.minVal {
+				return w.minVal
+			}
+			if val > w.maxVal {
+				return w.maxVal
+			}
+			return val
+		}
+	}
+	return w.maxVal
+}
+
+func histBucketIndex(v uint64) int {
+	if v < histExactLimit {
+		return int(v)
+	}
+	msb := bits.Len64(v) - 1 // msb >= 8
+	decade := msb - histSubBucketBits
+	if decade > histMaxDecades {
+		return histOverflowIdx
+	}
+	sub := int((v >> decade) & (histSubBuckets - 1))
+	return histExactLimit + (decade-1)*histSubBuckets + sub
+}
+
+func histBucketValue(idx int) int64 {
+	if idx < histExactLimit {
+		return int64(idx)
+	}
+	if idx >= histOverflowIdx {
+		return int64(1) << (histSubBucketBits + histMaxDecades + 1)
+	}
+	rel := idx - histExactLimit
+	decade := rel/histSubBuckets + 1
+	sub := rel % histSubBuckets
+	lo := (uint64(histSubBuckets) + uint64(sub)) << decade
+	half := uint64(1) << (decade - 1)
+	return int64(lo + half)
 }
 
 func readRSSMiB() float64 {
@@ -156,6 +256,16 @@ func evaluateThresholds(base, cur sample, cfg config) []string {
 			violations = append(violations, fmt.Sprintf(
 				"open FDs grew by %d (baseline %d -> current %d, max %d)",
 				fdGrowth, base.OpenFDs, cur.OpenFDs, cfg.MaxFDGrowth,
+			))
+		}
+	}
+
+	if cfg.MaxThreadGrowth > 0 && base.Threads > 0 && cur.Threads > 0 {
+		threadGrowth := cur.Threads - base.Threads
+		if threadGrowth > cfg.MaxThreadGrowth {
+			violations = append(violations, fmt.Sprintf(
+				"OS threads grew by %d (baseline %d -> current %d, max %d)",
+				threadGrowth, base.Threads, cur.Threads, cfg.MaxThreadGrowth,
 			))
 		}
 	}
@@ -574,18 +684,19 @@ loop:
 }
 
 func main() {
-	var cfg config
-	flag.DurationVar(&cfg.Duration, "duration", 30*time.Second, "total soak duration")
-	flag.DurationVar(&cfg.Interval, "interval", 5*time.Second, "telemetry sampling interval")
-	flag.IntVar(&cfg.PoolSize, "pool-size", 0, "worker pool size (0 = min(GOMAXPROCS, 8))")
-	flag.IntVar(&cfg.Concurrency, "concurrency", 0, "concurrent caller goroutines (0 = pool-size * 4)")
-	flag.Float64Var(&cfg.MaxRSSGrowthMiB, "max-rss-growth-mib", 128.0, "maximum allowed RSS growth above baseline in MiB")
-	flag.IntVar(&cfg.MaxFDGrowth, "max-fd-growth", 16, "maximum allowed open FD growth above baseline")
-	flag.Float64Var(&cfg.MaxLiveBytesGrowthMiB, "max-live-bytes-growth-mib", 32.0, "maximum allowed Rust LiveBytes growth above baseline in MiB")
-	flag.Float64Var(&cfg.MaxP99DriftRatio, "max-p99-drift-ratio", 5.0, "maximum allowed rolling p99 latency multiplier above baseline")
-	flag.DurationVar(&cfg.P99Floor, "p99-floor", 50*time.Millisecond, "minimum p99 latency threshold before drift ratio triggers")
-	flag.DurationVar(&cfg.StallTimeout, "stall-timeout", 5*time.Second, "maximum duration without a completion before flagging a ring stall")
-	flag.StringVar(&cfg.InjectLeak, "inject-leak", "", "optional fault injection for verification: fd, live-bytes, p99, or stall")
+	cfg := defaultConfig()
+	flag.DurationVar(&cfg.Duration, "duration", cfg.Duration, "total soak duration")
+	flag.DurationVar(&cfg.Interval, "interval", cfg.Interval, "telemetry sampling interval")
+	flag.IntVar(&cfg.PoolSize, "pool-size", cfg.PoolSize, "worker pool size (0 = min(GOMAXPROCS, 8))")
+	flag.IntVar(&cfg.Concurrency, "concurrency", cfg.Concurrency, "concurrent caller goroutines (0 = pool-size * 4)")
+	flag.Float64Var(&cfg.MaxRSSGrowthMiB, "max-rss-growth-mib", cfg.MaxRSSGrowthMiB, "maximum allowed RSS growth above baseline in MiB")
+	flag.IntVar(&cfg.MaxFDGrowth, "max-fd-growth", cfg.MaxFDGrowth, "maximum allowed open FD growth above baseline")
+	flag.Int64Var(&cfg.MaxThreadGrowth, "max-thread-growth", cfg.MaxThreadGrowth, "maximum allowed OS thread growth above baseline")
+	flag.Float64Var(&cfg.MaxLiveBytesGrowthMiB, "max-live-bytes-growth-mib", cfg.MaxLiveBytesGrowthMiB, "maximum allowed Rust LiveBytes growth above baseline in MiB")
+	flag.Float64Var(&cfg.MaxP99DriftRatio, "max-p99-drift-ratio", cfg.MaxP99DriftRatio, "maximum allowed rolling p99 latency multiplier above baseline")
+	flag.DurationVar(&cfg.P99Floor, "p99-floor", cfg.P99Floor, "minimum p99 latency threshold before drift ratio triggers")
+	flag.DurationVar(&cfg.StallTimeout, "stall-timeout", cfg.StallTimeout, "maximum duration without a completion before flagging a ring stall")
+	flag.StringVar(&cfg.InjectLeak, "inject-leak", cfg.InjectLeak, "optional fault injection for verification: fd, live-bytes, p99, or stall")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -163,3 +163,160 @@ func TestComputeRSSSlopeBytesPerMin(t *testing.T) {
 		t.Fatalf("slope = %.2f bytes/min, want %.2f", slope, want)
 	}
 }
+
+func TestLoadPolicyAndEvaluate_AllScenarios(t *testing.T) {
+	policyDir := "policies"
+	entries, err := os.ReadDir(policyDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", policyDir, err)
+	}
+
+	seen := make(map[string]bool)
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		scenario := strings.TrimSuffix(e.Name(), ".json")
+		seen[scenario] = true
+		path := filepath.Join(policyDir, e.Name())
+
+		t.Run(scenario, func(t *testing.T) {
+			policy, err := LoadComparePolicy(path)
+			if err != nil {
+				t.Fatalf("LoadComparePolicy(%s): %v", path, err)
+			}
+
+			// Verify calibrated non-zero bounds are configured.
+			if policy.MaxP99MS <= 0 || policy.MaxP999MS <= 0 {
+				t.Errorf("policy %s has non-positive latency ceilings: p99=%v p999=%v", path, policy.MaxP99MS, policy.MaxP999MS)
+			}
+			if policy.MaxRSSSlopeMiBPerMin <= 0 {
+				t.Errorf("policy %s has non-positive max_rss_slope_mib_per_min: %v", path, policy.MaxRSSSlopeMiBPerMin)
+			}
+			if policy.MaxRustLiveBytesEndMiB <= 0 {
+				t.Errorf("policy %s has non-positive max_rust_live_bytes_end_mib: %v", path, policy.MaxRustLiveBytesEndMiB)
+			}
+			if policy.MaxPeakThreads <= 0 {
+				t.Errorf("policy %s has non-positive max_peak_threads: %v", path, policy.MaxPeakThreads)
+			}
+			if policy.MaxDropRatePct <= 0 {
+				t.Errorf("policy %s has non-positive max_drop_rate_pct: %v", path, policy.MaxDropRatePct)
+			}
+			if policy.MinSuccessRatePct <= 0 {
+				t.Errorf("policy %s has non-positive min_success_rate_pct: %v", path, policy.MinSuccessRatePct)
+			}
+
+			// Synthetic degraded report:
+			// 0 successes, 1,000 timeouts, 9,000 drops, 10,000 ms p99/p99.9,
+			// 512 MiB/min RSS slope, 2,048 peak threads, 512 MiB rust_live_bytes_end.
+			const mib = 1024 * 1024
+			degraded := Report{
+				SchemaVersion: reportSchemaVersion,
+				Provenance: Provenance{
+					CPUIdleBeforePct: 85.0,
+					CPUIdleAfterPct:  84.0,
+					CPUIdleMeasured:  true,
+				},
+				Config: RunConfig{
+					Scenario: scenario,
+					Mode:     "open",
+				},
+				Summary: Summary{
+					ElapsedSec:       60.0,
+					TotalRequests:    1000,
+					Succeeded:        0,
+					DeadlineExceeded: 1000,
+					Dropped:          9000,
+					LatencyNS: LatencySummary{
+						Count: 1000,
+						P50:   5_000_000_000,
+						P95:   9_000_000_000,
+						P99:   10_000_000_000,
+						P999:  10_000_000_000,
+						Max:   10_000_000_000,
+					},
+					RSSSlopeBytesPerMin: 512 * mib,
+					PeakThreads:         2048,
+					RustLiveBytesEnd:    512 * mib,
+				},
+			}
+
+			res := EvaluateReport(nil, degraded, policy)
+			if res.Passed {
+				t.Fatalf("expected synthetic degraded report to FAIL under policy %s, got PASS", path)
+			}
+			joined := strings.Join(res.Failures, "; ")
+			for _, want := range []string{
+				"success rate",
+				"drop rate",
+				"RSS slope",
+				"rust_live_bytes_end",
+				"peak threads",
+				"p99 latency",
+				"p99.9 latency",
+			} {
+				if !strings.Contains(joined, want) {
+					t.Errorf("failures %q missing expected violation %q", joined, want)
+				}
+			}
+
+			// Verify CLI --policy returns exit code 1 on the degraded report.
+			candPath := filepath.Join(t.TempDir(), scenario+"-degraded.json")
+			raw, err := json.Marshal(degraded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(candPath, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var out, errBuf bytes.Buffer
+			if code := runCLI([]string{"compare", "--policy=" + path, candPath}, &out, &errBuf); code != 1 {
+				t.Fatalf("compare --policy=%s exited %d, want 1 (out=%q err=%q)", path, code, out.String(), errBuf.String())
+			}
+		})
+	}
+
+	for _, s := range builtinScenarios {
+		if !seen[s.Name] {
+			t.Errorf("missing policy file %s/%s.json", policyDir, s.Name)
+		}
+	}
+
+	t.Run("rejects unknown JSON fields", func(t *testing.T) {
+		badPath := filepath.Join(t.TempDir(), "typo.json")
+		if err := os.WriteFile(badPath, []byte(`{"max_p99_ms": 100, "max_p999_ms_typo": 200}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadComparePolicy(badPath); err == nil {
+			t.Fatalf("expected LoadComparePolicy to reject unknown JSON field, got nil error")
+		}
+	})
+
+	t.Run("CLI flags override policy file values", func(t *testing.T) {
+		dir := t.TempDir()
+		policyPath := filepath.Join(dir, "strict.json")
+		if err := os.WriteFile(policyPath, []byte(`{"max_p99_ms": 1.0, "max_p999_ms": 2.0}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		candPath := filepath.Join(dir, "cand.json")
+		cand := syntheticReport("oversubscribed", 5_000_000, 10_000_000, 0, 0, 0, 0)
+		raw, err := json.Marshal(cand)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(candPath, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		if code := runCLI([]string{"compare", "--policy=" + policyPath, candPath}, &out, &errBuf); code != 1 {
+			t.Fatalf("strict policy without override exited %d, want 1", code)
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI([]string{"compare", "--policy=" + policyPath, "--max-p99-ms=10", "--max-p999-ms=20", candPath}, &out, &errBuf); code != 0 {
+			t.Fatalf("policy with CLI override exited %d, want 0 (out=%q err=%q)", code, out.String(), errBuf.String())
+		}
+	})
+}

@@ -280,23 +280,68 @@ func compareSubcommand(args []string, stdout, stderr io.Writer) (int, error) {
 	fs := flag.NewFlagSet("compare", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	policy := DefaultComparePolicy()
+	cliPolicy := DefaultComparePolicy()
+	var policyPath string
 	var asJSON bool
 
-	fs.Float64Var(&policy.MaxP99RegressionPct, "max-p99-regression-pct", policy.MaxP99RegressionPct, "max allowed p99 latency regression % vs baseline")
-	fs.Float64Var(&policy.MaxP999RegressionPct, "max-p999-regression-pct", policy.MaxP999RegressionPct, "max allowed p99.9 latency regression % vs baseline")
-	fs.Float64Var(&policy.MaxP99MS, "max-p99-ms", policy.MaxP99MS, "max allowed absolute p99 latency in ms (0 disables)")
-	fs.Float64Var(&policy.MaxP999MS, "max-p999-ms", policy.MaxP999MS, "max allowed absolute p99.9 latency in ms (0 disables)")
-	fs.Float64Var(&policy.MaxRSSSlopeMiBPerMin, "max-rss-slope-mib-per-min", policy.MaxRSSSlopeMiBPerMin, "max allowed positive RSS slope in MiB/min (0 disables)")
-	fs.IntVar(&policy.MaxFDDelta, "max-fd-delta", policy.MaxFDDelta, "max allowed net open FD increase")
-	fs.IntVar(&policy.MaxRingStalls, "max-ring-stalls", policy.MaxRingStalls, "max allowed ring stall intervals")
-	fs.Uint64Var(&policy.MaxUnexpectedErrors, "max-unexpected-errors", policy.MaxUnexpectedErrors, "max allowed unexpected errors")
-	fs.Float64Var(&policy.MinCPUIdlePct, "min-cpu-idle", policy.MinCPUIdlePct, "minimum host CPU idle % before/after run (0 disables)")
+	fs.StringVar(&policyPath, "policy", "", "path to JSON policy file (CLI flags override values from --policy)")
+	fs.Float64Var(&cliPolicy.MaxP99RegressionPct, "max-p99-regression-pct", cliPolicy.MaxP99RegressionPct, "max allowed p99 latency regression % vs baseline")
+	fs.Float64Var(&cliPolicy.MaxP999RegressionPct, "max-p999-regression-pct", cliPolicy.MaxP999RegressionPct, "max allowed p99.9 latency regression % vs baseline")
+	fs.Float64Var(&cliPolicy.MaxP99MS, "max-p99-ms", cliPolicy.MaxP99MS, "max allowed absolute p99 latency in ms (0 disables)")
+	fs.Float64Var(&cliPolicy.MaxP999MS, "max-p999-ms", cliPolicy.MaxP999MS, "max allowed absolute p99.9 latency in ms (0 disables)")
+	fs.Float64Var(&cliPolicy.MaxRSSSlopeMiBPerMin, "max-rss-slope-mib-per-min", cliPolicy.MaxRSSSlopeMiBPerMin, "max allowed positive RSS slope in MiB/min (0 disables)")
+	fs.IntVar(&cliPolicy.MaxFDDelta, "max-fd-delta", cliPolicy.MaxFDDelta, "max allowed net open FD increase")
+	fs.IntVar(&cliPolicy.MaxRingStalls, "max-ring-stalls", cliPolicy.MaxRingStalls, "max allowed ring stall intervals")
+	fs.Uint64Var(&cliPolicy.MaxUnexpectedErrors, "max-unexpected-errors", cliPolicy.MaxUnexpectedErrors, "max allowed unexpected errors")
+	fs.Float64Var(&cliPolicy.MinCPUIdlePct, "min-cpu-idle", cliPolicy.MinCPUIdlePct, "minimum host CPU idle % before/after run (0 disables)")
+	fs.Float64Var(&cliPolicy.MinSuccessRatePct, "min-success-rate-pct", cliPolicy.MinSuccessRatePct, "minimum allowed request success rate % (0 disables)")
+	fs.Float64Var(&cliPolicy.MaxDropRatePct, "max-drop-rate-pct", cliPolicy.MaxDropRatePct, "maximum allowed open-loop arrival drop rate % (0 disables)")
+	fs.Float64Var(&cliPolicy.MaxRustLiveBytesEndMiB, "max-rust-live-bytes-end-mib", cliPolicy.MaxRustLiveBytesEndMiB, "maximum allowed Rust live bytes at end of run in MiB (0 disables)")
+	fs.Int64Var(&cliPolicy.MaxPeakThreads, "max-peak-threads", cliPolicy.MaxPeakThreads, "maximum allowed peak OS threads (0 disables)")
 	fs.BoolVar(&asJSON, "json", false, "emit comparison verdict as JSON")
 
 	if err := fs.Parse(args); err != nil {
 		return 2, err
 	}
+
+	policy := DefaultComparePolicy()
+	if policyPath != "" {
+		loaded, err := LoadComparePolicy(policyPath)
+		if err != nil {
+			return 2, err
+		}
+		policy = loaded
+	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "max-p99-regression-pct":
+			policy.MaxP99RegressionPct = cliPolicy.MaxP99RegressionPct
+		case "max-p999-regression-pct":
+			policy.MaxP999RegressionPct = cliPolicy.MaxP999RegressionPct
+		case "max-p99-ms":
+			policy.MaxP99MS = cliPolicy.MaxP99MS
+		case "max-p999-ms":
+			policy.MaxP999MS = cliPolicy.MaxP999MS
+		case "max-rss-slope-mib-per-min":
+			policy.MaxRSSSlopeMiBPerMin = cliPolicy.MaxRSSSlopeMiBPerMin
+		case "max-fd-delta":
+			policy.MaxFDDelta = cliPolicy.MaxFDDelta
+		case "max-ring-stalls":
+			policy.MaxRingStalls = cliPolicy.MaxRingStalls
+		case "max-unexpected-errors":
+			policy.MaxUnexpectedErrors = cliPolicy.MaxUnexpectedErrors
+		case "min-cpu-idle":
+			policy.MinCPUIdlePct = cliPolicy.MinCPUIdlePct
+		case "min-success-rate-pct":
+			policy.MinSuccessRatePct = cliPolicy.MinSuccessRatePct
+		case "max-drop-rate-pct":
+			policy.MaxDropRatePct = cliPolicy.MaxDropRatePct
+		case "max-rust-live-bytes-end-mib":
+			policy.MaxRustLiveBytesEndMiB = cliPolicy.MaxRustLiveBytesEndMiB
+		case "max-peak-threads":
+			policy.MaxPeakThreads = cliPolicy.MaxPeakThreads
+		}
+	})
 
 	var baseline *Report
 	var candPath string
