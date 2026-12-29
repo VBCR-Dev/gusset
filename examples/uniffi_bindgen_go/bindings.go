@@ -5,20 +5,57 @@ package uniffi_bindgen_go
 import (
 	"context"
 	"fmt"
-	"time"
 )
 
-// MathOperation is a generated UniFFI enum.
-type MathOperation string
+// HashAlgorithm is a generated UniFFI enum.
+type HashAlgorithm int32
 
 const (
-	OpAdd      MathOperation = "Add"
-	OpSubtract MathOperation = "Subtract"
-	OpMultiply MathOperation = "Multiply"
-	OpDivide   MathOperation = "Divide"
-	OpPower    MathOperation = "Power"
-	OpSqrt     MathOperation = "Sqrt"
+	HashAlgorithmFnv1a64   HashAlgorithm = 1
+	HashAlgorithmXorFold32 HashAlgorithm = 2
 )
+
+func (v HashAlgorithm) String() string {
+	switch v {
+	case HashAlgorithmFnv1a64:
+		return "Fnv1a64"
+	case HashAlgorithmXorFold32:
+		return "XorFold32"
+	default:
+		return fmt.Sprintf("HashAlgorithm(%d)", int32(v))
+	}
+}
+
+// MathOperation is a generated UniFFI enum.
+type MathOperation int32
+
+const (
+	MathOperationAdd      MathOperation = 1
+	MathOperationSubtract MathOperation = 2
+	MathOperationMultiply MathOperation = 3
+	MathOperationDivide   MathOperation = 4
+	MathOperationPower    MathOperation = 5
+	MathOperationSqrt     MathOperation = 6
+)
+
+func (v MathOperation) String() string {
+	switch v {
+	case MathOperationAdd:
+		return "Add"
+	case MathOperationSubtract:
+		return "Subtract"
+	case MathOperationMultiply:
+		return "Multiply"
+	case MathOperationDivide:
+		return "Divide"
+	case MathOperationPower:
+		return "Power"
+	case MathOperationSqrt:
+		return "Sqrt"
+	default:
+		return fmt.Sprintf("MathOperation(%d)", int32(v))
+	}
+}
 
 // CalculateRequest is a generated UniFFI record.
 type CalculateRequest struct {
@@ -31,6 +68,22 @@ type CalculateRequest struct {
 type CalculateResponse struct {
 	Result          float64
 	OperationsTotal int64
+}
+
+// HashRequest is a generated UniFFI record.
+type HashRequest struct {
+	Algorithm  HashAlgorithm
+	Payload    []byte
+	Seed       uint64
+	IncludeHex bool
+}
+
+// HashResponse is a generated UniFFI record.
+type HashResponse struct {
+	Digest   []byte
+	Checksum uint64
+	ByteLen  uint32
+	Hex      *string
 }
 
 // TextTransformRequest is a generated UniFFI record.
@@ -46,15 +99,47 @@ type TextTransformResponse struct {
 	Length      int32
 }
 
-// SlowJobRequest is a generated UniFFI record.
-type SlowJobRequest struct {
-	DurationMillis int32
+// TokenSpan is a generated UniFFI record.
+type TokenSpan struct {
+	Start uint32
+	End   uint32
+	Label *string
 }
 
-// SlowJobResponse is a generated UniFFI record.
-type SlowJobResponse struct {
-	ElapsedMillis int64
-	Status        string
+// TokenizeRequest is a generated UniFFI record.
+type TokenizeRequest struct {
+	Text         string
+	MaxTokens    uint32
+	Lowercase    bool
+	TagOverrides map[string]string
+}
+
+// TokenizeResponse is a generated UniFFI record.
+type TokenizeResponse struct {
+	TokenIds  []uint32
+	Spans     []TokenSpan
+	Truncated bool
+	Metadata  map[string]string
+	Warning   *string
+}
+
+// CallbackErrorCode defines domain error codes returned by the Rust engine.
+type CallbackErrorCode int32
+
+const (
+	CallbackErrRejected   CallbackErrorCode = 1
+	CallbackErrTransient  CallbackErrorCode = 2
+	CallbackErrUnexpected CallbackErrorCode = 3
+)
+
+// CallbackError is a typed error returned across the UniFFI boundary.
+type CallbackError struct {
+	Code    CallbackErrorCode
+	Message string
+}
+
+func (e *CallbackError) Error() string {
+	return fmt.Sprintf("uniffi callback error [%d]: %s", e.Code, e.Message)
 }
 
 // MathErrorCode defines domain error codes returned by the Rust engine.
@@ -77,6 +162,592 @@ func (e *MathError) Error() string {
 	return fmt.Sprintf("uniffi math error [%d]: %s", e.Code, e.Message)
 }
 
+func writeCallbackError(w *RustBufferWriter, v *CallbackError) error {
+	if v == nil {
+		return fmt.Errorf("uniffi: nil CallbackError")
+	}
+	w.WriteInt32(int32(v.Code))
+	switch v.Code {
+	case CallbackErrRejected:
+		if err := w.WriteString(v.Message); err != nil {
+			return err
+		}
+	case CallbackErrTransient:
+		if err := w.WriteString(v.Message); err != nil {
+			return err
+		}
+	case CallbackErrUnexpected:
+		if err := w.WriteString(v.Message); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("uniffi: invalid CallbackError code %d", v.Code)
+	}
+	return nil
+}
+
+func readCallbackError(r *RustBufferReader) (*CallbackError, error) {
+	code, err := r.ReadInt32()
+	if err != nil {
+		return nil, err
+	}
+	switch CallbackErrorCode(code) {
+	case CallbackErrRejected:
+		msg, err := r.ReadString()
+		if err != nil {
+			return nil, err
+		}
+		return &CallbackError{Code: CallbackErrRejected, Message: msg}, nil
+	case CallbackErrTransient:
+		msg, err := r.ReadString()
+		if err != nil {
+			return nil, err
+		}
+		return &CallbackError{Code: CallbackErrTransient, Message: msg}, nil
+	case CallbackErrUnexpected:
+		msg, err := r.ReadString()
+		if err != nil {
+			return nil, err
+		}
+		return &CallbackError{Code: CallbackErrUnexpected, Message: msg}, nil
+	default:
+		return nil, fmt.Errorf("uniffi: unknown CallbackError discriminant %d", code)
+	}
+}
+
+func writeHashAlgorithm(w *RustBufferWriter, v HashAlgorithm) error {
+	switch v {
+	case HashAlgorithmFnv1a64, HashAlgorithmXorFold32:
+		w.WriteInt32(int32(v))
+		return nil
+	default:
+		return fmt.Errorf("uniffi: invalid HashAlgorithm discriminant %d", int32(v))
+	}
+}
+
+func readHashAlgorithm(r *RustBufferReader) (HashAlgorithm, error) {
+	raw, err := r.ReadInt32()
+	if err != nil {
+		return 0, err
+	}
+	v := HashAlgorithm(raw)
+	switch v {
+	case HashAlgorithmFnv1a64, HashAlgorithmXorFold32:
+		return v, nil
+	default:
+		return 0, fmt.Errorf("uniffi: unknown HashAlgorithm discriminant %d", raw)
+	}
+}
+
+func writeMathError(w *RustBufferWriter, v *MathError) error {
+	if v == nil {
+		return fmt.Errorf("uniffi: nil MathError")
+	}
+	w.WriteInt32(int32(v.Code))
+	switch v.Code {
+	case MathErrUnknownOp:
+		if err := w.WriteString(v.Message); err != nil {
+			return err
+		}
+	case MathErrDivisionByZero:
+		if err := w.WriteString(v.Message); err != nil {
+			return err
+		}
+	case MathErrNegativeRoot:
+		if err := w.WriteString(v.Message); err != nil {
+			return err
+		}
+	case MathErrOverflow:
+		if err := w.WriteString(v.Message); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("uniffi: invalid MathError code %d", v.Code)
+	}
+	return nil
+}
+
+func readMathError(r *RustBufferReader) (*MathError, error) {
+	code, err := r.ReadInt32()
+	if err != nil {
+		return nil, err
+	}
+	switch MathErrorCode(code) {
+	case MathErrUnknownOp:
+		msg, err := r.ReadString()
+		if err != nil {
+			return nil, err
+		}
+		return &MathError{Code: MathErrUnknownOp, Message: msg}, nil
+	case MathErrDivisionByZero:
+		msg, err := r.ReadString()
+		if err != nil {
+			return nil, err
+		}
+		return &MathError{Code: MathErrDivisionByZero, Message: msg}, nil
+	case MathErrNegativeRoot:
+		msg, err := r.ReadString()
+		if err != nil {
+			return nil, err
+		}
+		return &MathError{Code: MathErrNegativeRoot, Message: msg}, nil
+	case MathErrOverflow:
+		msg, err := r.ReadString()
+		if err != nil {
+			return nil, err
+		}
+		return &MathError{Code: MathErrOverflow, Message: msg}, nil
+	default:
+		return nil, fmt.Errorf("uniffi: unknown MathError discriminant %d", code)
+	}
+}
+
+func writeMathOperation(w *RustBufferWriter, v MathOperation) error {
+	switch v {
+	case MathOperationAdd, MathOperationSubtract, MathOperationMultiply, MathOperationDivide, MathOperationPower, MathOperationSqrt:
+		w.WriteInt32(int32(v))
+		return nil
+	default:
+		return fmt.Errorf("uniffi: invalid MathOperation discriminant %d", int32(v))
+	}
+}
+
+func readMathOperation(r *RustBufferReader) (MathOperation, error) {
+	raw, err := r.ReadInt32()
+	if err != nil {
+		return 0, err
+	}
+	v := MathOperation(raw)
+	switch v {
+	case MathOperationAdd, MathOperationSubtract, MathOperationMultiply, MathOperationDivide, MathOperationPower, MathOperationSqrt:
+		return v, nil
+	default:
+		return 0, fmt.Errorf("uniffi: unknown MathOperation discriminant %d", raw)
+	}
+}
+
+func writeCalculateRequest(w *RustBufferWriter, v CalculateRequest) error {
+	if err := writeMathOperation(w, v.Op); err != nil {
+		return err
+	}
+	w.WriteFloat64(v.A)
+	w.WriteFloat64(v.B)
+	return nil
+}
+
+func readCalculateRequest(r *RustBufferReader) (CalculateRequest, error) {
+	var out CalculateRequest
+	en0, err := readMathOperation(r)
+	if err != nil {
+		return out, err
+	}
+	out.Op = en0
+	v1, err := r.ReadFloat64()
+	if err != nil {
+		return out, err
+	}
+	out.A = v1
+	v2, err := r.ReadFloat64()
+	if err != nil {
+		return out, err
+	}
+	out.B = v2
+	return out, nil
+}
+
+func writeCalculateResponse(w *RustBufferWriter, v CalculateResponse) error {
+	w.WriteFloat64(v.Result)
+	w.WriteInt64(v.OperationsTotal)
+	return nil
+}
+
+func readCalculateResponse(r *RustBufferReader) (CalculateResponse, error) {
+	var out CalculateResponse
+	v0, err := r.ReadFloat64()
+	if err != nil {
+		return out, err
+	}
+	out.Result = v0
+	v1, err := r.ReadInt64()
+	if err != nil {
+		return out, err
+	}
+	out.OperationsTotal = v1
+	return out, nil
+}
+
+func writeHashRequest(w *RustBufferWriter, v HashRequest) error {
+	if err := writeHashAlgorithm(w, v.Algorithm); err != nil {
+		return err
+	}
+	if err := w.WriteBytes(v.Payload); err != nil {
+		return err
+	}
+	w.WriteUint64(v.Seed)
+	w.WriteBool(v.IncludeHex)
+	return nil
+}
+
+func readHashRequest(r *RustBufferReader) (HashRequest, error) {
+	var out HashRequest
+	en0, err := readHashAlgorithm(r)
+	if err != nil {
+		return out, err
+	}
+	out.Algorithm = en0
+	v1, err := r.ReadBytes()
+	if err != nil {
+		return out, err
+	}
+	out.Payload = v1
+	v2, err := r.ReadUint64()
+	if err != nil {
+		return out, err
+	}
+	out.Seed = v2
+	v3, err := r.ReadBool()
+	if err != nil {
+		return out, err
+	}
+	out.IncludeHex = v3
+	return out, nil
+}
+
+func writeHashResponse(w *RustBufferWriter, v HashResponse) error {
+	if err := w.WriteBytes(v.Digest); err != nil {
+		return err
+	}
+	w.WriteUint64(v.Checksum)
+	w.WriteUint32(v.ByteLen)
+	if v.Hex == nil {
+		w.WriteInt8(0)
+	} else {
+		w.WriteInt8(1)
+		if err := w.WriteString(*(v.Hex)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readHashResponse(r *RustBufferReader) (HashResponse, error) {
+	var out HashResponse
+	v0, err := r.ReadBytes()
+	if err != nil {
+		return out, err
+	}
+	out.Digest = v0
+	v1, err := r.ReadUint64()
+	if err != nil {
+		return out, err
+	}
+	out.Checksum = v1
+	v2, err := r.ReadUint32()
+	if err != nil {
+		return out, err
+	}
+	out.ByteLen = v2
+	optTag3, err := r.ReadInt8()
+	if err != nil {
+		return out, err
+	}
+	switch optTag3 {
+	case 0:
+		out.Hex = nil
+	case 1:
+		optVal3, err := r.ReadString()
+		if err != nil {
+			return out, err
+		}
+		out.Hex = &optVal3
+	default:
+		return out, fmt.Errorf("uniffi: invalid option tag %d", optTag3)
+	}
+	return out, nil
+}
+
+func writeTextTransformRequest(w *RustBufferWriter, v TextTransformRequest) error {
+	if err := w.WriteString(v.Text); err != nil {
+		return err
+	}
+	w.WriteBool(v.ToUppercase)
+	w.WriteBool(v.Reverse)
+	return nil
+}
+
+func readTextTransformRequest(r *RustBufferReader) (TextTransformRequest, error) {
+	var out TextTransformRequest
+	v0, err := r.ReadString()
+	if err != nil {
+		return out, err
+	}
+	out.Text = v0
+	v1, err := r.ReadBool()
+	if err != nil {
+		return out, err
+	}
+	out.ToUppercase = v1
+	v2, err := r.ReadBool()
+	if err != nil {
+		return out, err
+	}
+	out.Reverse = v2
+	return out, nil
+}
+
+func writeTextTransformResponse(w *RustBufferWriter, v TextTransformResponse) error {
+	if err := w.WriteString(v.Transformed); err != nil {
+		return err
+	}
+	w.WriteInt32(v.Length)
+	return nil
+}
+
+func readTextTransformResponse(r *RustBufferReader) (TextTransformResponse, error) {
+	var out TextTransformResponse
+	v0, err := r.ReadString()
+	if err != nil {
+		return out, err
+	}
+	out.Transformed = v0
+	v1, err := r.ReadInt32()
+	if err != nil {
+		return out, err
+	}
+	out.Length = v1
+	return out, nil
+}
+
+func writeTokenSpan(w *RustBufferWriter, v TokenSpan) error {
+	w.WriteUint32(v.Start)
+	w.WriteUint32(v.End)
+	if v.Label == nil {
+		w.WriteInt8(0)
+	} else {
+		w.WriteInt8(1)
+		if err := w.WriteString(*(v.Label)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readTokenSpan(r *RustBufferReader) (TokenSpan, error) {
+	var out TokenSpan
+	v0, err := r.ReadUint32()
+	if err != nil {
+		return out, err
+	}
+	out.Start = v0
+	v1, err := r.ReadUint32()
+	if err != nil {
+		return out, err
+	}
+	out.End = v1
+	optTag2, err := r.ReadInt8()
+	if err != nil {
+		return out, err
+	}
+	switch optTag2 {
+	case 0:
+		out.Label = nil
+	case 1:
+		optVal2, err := r.ReadString()
+		if err != nil {
+			return out, err
+		}
+		out.Label = &optVal2
+	default:
+		return out, fmt.Errorf("uniffi: invalid option tag %d", optTag2)
+	}
+	return out, nil
+}
+
+func writeTokenizeRequest(w *RustBufferWriter, v TokenizeRequest) error {
+	if err := w.WriteString(v.Text); err != nil {
+		return err
+	}
+	w.WriteUint32(v.MaxTokens)
+	w.WriteBool(v.Lowercase)
+	mapLen0, err := lengthPrefix(len(v.TagOverrides))
+	if err != nil {
+		return err
+	}
+	w.WriteInt32(mapLen0)
+	for mk0, mv0 := range v.TagOverrides {
+		if err := w.WriteString(mk0); err != nil {
+			return err
+		}
+		if err := w.WriteString(mv0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readTokenizeRequest(r *RustBufferReader) (TokenizeRequest, error) {
+	var out TokenizeRequest
+	v0, err := r.ReadString()
+	if err != nil {
+		return out, err
+	}
+	out.Text = v0
+	v1, err := r.ReadUint32()
+	if err != nil {
+		return out, err
+	}
+	out.MaxTokens = v1
+	v2, err := r.ReadBool()
+	if err != nil {
+		return out, err
+	}
+	out.Lowercase = v2
+	mapLen3, err := r.ReadInt32()
+	if err != nil {
+		return out, err
+	}
+	if mapLen3 < 0 || int(mapLen3) > r.Remaining() {
+		return out, ErrBufferUnderflow
+	}
+	mp3 := make(map[string]string, mapLen3)
+	for range mapLen3 {
+		mk3, err := r.ReadString()
+		if err != nil {
+			return out, err
+		}
+		mv3, err := r.ReadString()
+		if err != nil {
+			return out, err
+		}
+		mp3[mk3] = mv3
+	}
+	out.TagOverrides = mp3
+	return out, nil
+}
+
+func writeTokenizeResponse(w *RustBufferWriter, v TokenizeResponse) error {
+	seqLen0, err := lengthPrefix(len(v.TokenIds))
+	if err != nil {
+		return err
+	}
+	w.WriteInt32(seqLen0)
+	for _, elem0 := range v.TokenIds {
+		w.WriteUint32(elem0)
+	}
+	seqLen1, err := lengthPrefix(len(v.Spans))
+	if err != nil {
+		return err
+	}
+	w.WriteInt32(seqLen1)
+	for _, elem1 := range v.Spans {
+		if err := writeTokenSpan(w, elem1); err != nil {
+			return err
+		}
+	}
+	w.WriteBool(v.Truncated)
+	mapLen2, err := lengthPrefix(len(v.Metadata))
+	if err != nil {
+		return err
+	}
+	w.WriteInt32(mapLen2)
+	for mk2, mv2 := range v.Metadata {
+		if err := w.WriteString(mk2); err != nil {
+			return err
+		}
+		if err := w.WriteString(mv2); err != nil {
+			return err
+		}
+	}
+	if v.Warning == nil {
+		w.WriteInt8(0)
+	} else {
+		w.WriteInt8(1)
+		if err := w.WriteString(*(v.Warning)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readTokenizeResponse(r *RustBufferReader) (TokenizeResponse, error) {
+	var out TokenizeResponse
+	seqLen0, err := r.ReadInt32()
+	if err != nil {
+		return out, err
+	}
+	if seqLen0 < 0 || int(seqLen0) > r.Remaining() {
+		return out, ErrBufferUnderflow
+	}
+	seq0 := make([]uint32, seqLen0)
+	for i0 := range seqLen0 {
+		elem0, err := r.ReadUint32()
+		if err != nil {
+			return out, err
+		}
+		seq0[i0] = elem0
+	}
+	out.TokenIds = seq0
+	seqLen1, err := r.ReadInt32()
+	if err != nil {
+		return out, err
+	}
+	if seqLen1 < 0 || int(seqLen1) > r.Remaining() {
+		return out, ErrBufferUnderflow
+	}
+	seq1 := make([]TokenSpan, seqLen1)
+	for i1 := range seqLen1 {
+		rec2, err := readTokenSpan(r)
+		if err != nil {
+			return out, err
+		}
+		elem1 := rec2
+		seq1[i1] = elem1
+	}
+	out.Spans = seq1
+	v3, err := r.ReadBool()
+	if err != nil {
+		return out, err
+	}
+	out.Truncated = v3
+	mapLen4, err := r.ReadInt32()
+	if err != nil {
+		return out, err
+	}
+	if mapLen4 < 0 || int(mapLen4) > r.Remaining() {
+		return out, ErrBufferUnderflow
+	}
+	mp4 := make(map[string]string, mapLen4)
+	for range mapLen4 {
+		mk4, err := r.ReadString()
+		if err != nil {
+			return out, err
+		}
+		mv4, err := r.ReadString()
+		if err != nil {
+			return out, err
+		}
+		mp4[mk4] = mv4
+	}
+	out.Metadata = mp4
+	optTag5, err := r.ReadInt8()
+	if err != nil {
+		return out, err
+	}
+	switch optTag5 {
+	case 0:
+		out.Warning = nil
+	case 1:
+		optVal5, err := r.ReadString()
+		if err != nil {
+			return out, err
+		}
+		out.Warning = &optVal5
+	default:
+		return out, fmt.Errorf("uniffi: invalid option tag %d", optTag5)
+	}
+	return out, nil
+}
+
 // IfaceIDHostCallback is the deterministic interface ID for HostCallback.
 const IfaceIDHostCallback uint32 = 0x30da6d1a
 
@@ -85,11 +756,13 @@ type HostCallback interface {
 	OnCall(ctx context.Context, key string, seq int32) (string, error)
 }
 
-// MathServiceClient is the typed client interface generated by uniffi-bindgen-go,
-// backed by Gusset's runtime execution contract.
-type MathServiceClient interface {
+// UniffiBindgenGoClient is the typed client interface generated by uniffi-bindgen-go
+// for namespace "uniffi_bindgen_go", backed by Gusset's runtime execution contract.
+type UniffiBindgenGoClient interface {
 	Calculate(ctx context.Context, req CalculateRequest) (*CalculateResponse, error)
+	HashPayload(ctx context.Context, req HashRequest) (*HashResponse, error)
+	InvokeHostCallbacks(ctx context.Context, callback HostCallback, key string, count int32) (string, error)
+	Tokenize(ctx context.Context, req TokenizeRequest) (*TokenizeResponse, error)
 	TransformText(ctx context.Context, req TextTransformRequest) (*TextTransformResponse, error)
-	ExecuteSlowJob(ctx context.Context, delay time.Duration) (*SlowJobResponse, error)
 	TriggerPanic(ctx context.Context) error
 }

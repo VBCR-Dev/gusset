@@ -1,12 +1,97 @@
-//! Yield-resume streaming, foreign callback interface, and panic-on-resume
-//! continuations demonstrating non-blocking Rust workers over Gusset.
+//! Gusset-specific streaming and cancellation extension demos alongside the
+//! upstream UniFFI generated dispatch handler.
 
-use crate::scaffolding_gen::{
-    IFACE_ID_HOSTCALLBACK, METHOD_ID_HOSTCALLBACK_ON_CALL, STATUS_SUCCESS, read_string, write_i32,
-    write_string, write_u8,
-};
+use std::time::{Duration, Instant};
+
 use gusset_core::alloc::{count_buffer_alloc, count_buffer_dealloc};
-use gusset_core::{Continuation, JobContext, JobOutput, TurnOutput};
+use gusset_core::continuation::{
+    FRAME_REQ_CALL, FRAME_REQ_CANCEL, FRAME_REQ_RESUME, dispatch_framed,
+};
+use gusset_core::{
+    Continuation, JobContext, JobError, JobOutput, TurnOutput, register_typed_engine,
+};
+
+pub const FN_EXT_EXECUTE_SLOW_JOB: u8 = 240;
+pub const FN_EXT_STREAM_BYTES: u8 = 241;
+pub const FN_EXT_STREAM_WITH_RETAINED_STATE: u8 = 242;
+pub const FN_EXT_SINGLE_SHOT_BYTES: u8 = 243;
+pub const FN_EXT_PANIC_ON_RESUME: u8 = 244;
+
+/// Registers the example engine combining generated UniFFI dispatch with
+/// Gusset streaming/cancellation extension opcodes.
+pub fn register_example_engine(opcode: u32) -> Result<(), String> {
+    register_typed_engine(opcode, dispatch_with_extensions)
+}
+
+pub fn dispatch_with_extensions(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, JobError> {
+    if input.is_empty() {
+        return Err(JobError::from("uniffi: empty payload"));
+    }
+    match input[0] {
+        FRAME_REQ_CALL | FRAME_REQ_RESUME | FRAME_REQ_CANCEL => {
+            dispatch_framed(ctx, input, dispatch_framed_with_extensions).map_err(JobError::from)
+        }
+        FN_EXT_EXECUTE_SLOW_JOB => {
+            let mut payload = &input[1..];
+            let duration_millis = read_i32(&mut payload).map_err(JobError::from)?;
+            execute_slow_job(ctx, duration_millis)
+        }
+        _ => crate::scaffolding_gen::dispatch_direct(ctx, input),
+    }
+}
+
+fn dispatch_framed_with_extensions(
+    ctx: &JobContext,
+    fn_id: u8,
+    mut payload: &[u8],
+) -> Result<TurnOutput, String> {
+    match fn_id {
+        FN_EXT_STREAM_BYTES => {
+            let total_bytes = read_i32(&mut payload)?;
+            let chunk_size = read_i32(&mut payload)?;
+            stream_bytes(total_bytes, chunk_size)
+        }
+        FN_EXT_STREAM_WITH_RETAINED_STATE => {
+            let total_bytes = read_i32(&mut payload)?;
+            let chunk_size = read_i32(&mut payload)?;
+            let retained_bytes = read_i32(&mut payload)?;
+            stream_with_retained_state(total_bytes, chunk_size, retained_bytes)
+        }
+        FN_EXT_SINGLE_SHOT_BYTES => {
+            let total_bytes = read_i32(&mut payload)?;
+            single_shot_bytes(total_bytes)
+        }
+        FN_EXT_PANIC_ON_RESUME => panic_on_resume(),
+        _ => crate::scaffolding_gen::dispatch_framed_start(ctx, fn_id, payload),
+    }
+}
+
+fn read_i32(input: &mut &[u8]) -> Result<i32, String> {
+    if input.len() < 4 {
+        return Err("underflow reading i32".to_string());
+    }
+    let b = [input[0], input[1], input[2], input[3]];
+    *input = &input[4..];
+    Ok(i32::from_be_bytes(b))
+}
+
+fn execute_slow_job(ctx: &JobContext, duration_millis: i32) -> Result<JobOutput, JobError> {
+    let (start, total) = (
+        Instant::now(),
+        Duration::from_millis(duration_millis.max(0) as u64),
+    );
+    while start.elapsed() < total {
+        ctx.check()?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let elapsed_millis = start.elapsed().as_millis() as i64;
+    let status = "completed";
+    let mut out = Vec::with_capacity(8 + 4 + status.len());
+    out.extend_from_slice(&elapsed_millis.to_be_bytes());
+    out.extend_from_slice(&(status.len() as i32).to_be_bytes());
+    out.extend_from_slice(status.as_bytes());
+    Ok(out.into())
+}
 
 /// Retained byte buffer accounted in `gusset_alloc_stats` so mid-stream
 /// cancellation and handle-poison tests can verify deterministic release.
@@ -27,11 +112,6 @@ impl Drop for TrackedScratch {
             count_buffer_dealloc(self.0.len());
         }
     }
-}
-
-#[uniffi::export(callback_interface)]
-pub trait HostCallback {
-    fn on_call(&self, key: String, seq: i32) -> Result<String, String>;
 }
 
 struct ByteStreamCont {
@@ -81,7 +161,6 @@ impl Continuation for DoneCont {
     }
 }
 
-#[uniffi::export(streaming)]
 pub fn stream_bytes(total_bytes: i32, chunk_size: i32) -> Result<TurnOutput, String> {
     if total_bytes < 0 || chunk_size <= 0 {
         return Err("invalid stream_bytes parameters".to_string());
@@ -95,7 +174,6 @@ pub fn stream_bytes(total_bytes: i32, chunk_size: i32) -> Result<TurnOutput, Str
     Ok(cont.next_turn())
 }
 
-#[uniffi::export(streaming)]
 pub fn stream_with_retained_state(
     total_bytes: i32,
     chunk_size: i32,
@@ -113,7 +191,6 @@ pub fn stream_with_retained_state(
     Ok(cont.next_turn())
 }
 
-#[uniffi::export(framed, returns = "Vec<u8>")]
 pub fn single_shot_bytes(total_bytes: i32) -> Result<TurnOutput, String> {
     if total_bytes < 0 {
         return Err("invalid single_shot_bytes parameter".to_string());
@@ -126,64 +203,6 @@ pub fn single_shot_bytes(total_bytes: i32) -> Result<TurnOutput, String> {
     Ok(TurnOutput::Final(JobOutput::Bytes(data)))
 }
 
-struct CallbackLoopCont {
-    key: String,
-    remaining: i32,
-    seq: i32,
-    last_reply: String,
-}
-
-impl CallbackLoopCont {
-    fn make_host_call(self) -> TurnOutput {
-        let mut args = Vec::with_capacity(self.key.len() + 8);
-        write_string(&mut args, &self.key);
-        write_i32(&mut args, self.seq);
-        TurnOutput::HostCall {
-            iface_id: IFACE_ID_HOSTCALLBACK,
-            method_id: METHOD_ID_HOSTCALLBACK_ON_CALL,
-            args,
-            next: Box::new(self),
-        }
-    }
-}
-
-impl Continuation for CallbackLoopCont {
-    fn resume(
-        mut self: Box<Self>,
-        ctx: &JobContext,
-        mut input: &[u8],
-    ) -> Result<TurnOutput, String> {
-        ctx.check()?;
-        self.last_reply = read_string(&mut input)?;
-        self.remaining -= 1;
-        self.seq += 1;
-        if self.remaining <= 0 {
-            let mut out = Vec::with_capacity(self.last_reply.len() + 8);
-            write_u8(&mut out, STATUS_SUCCESS);
-            write_string(&mut out, &self.last_reply);
-            return Ok(TurnOutput::Final(JobOutput::Bytes(out)));
-        }
-        Ok((*self).make_host_call())
-    }
-}
-
-#[uniffi::export(framed, returns = "String")]
-pub fn invoke_host_callbacks(key: String, count: i32) -> Result<TurnOutput, String> {
-    if count <= 0 {
-        let mut out = Vec::with_capacity(8);
-        write_u8(&mut out, STATUS_SUCCESS);
-        write_string(&mut out, "");
-        return Ok(TurnOutput::Final(JobOutput::Bytes(out)));
-    }
-    let cont = CallbackLoopCont {
-        key,
-        remaining: count,
-        seq: 0,
-        last_reply: String::new(),
-    };
-    Ok(cont.make_host_call())
-}
-
 struct PanicOnResumeCont;
 impl Continuation for PanicOnResumeCont {
     fn resume(self: Box<Self>, _ctx: &JobContext, _input: &[u8]) -> Result<TurnOutput, String> {
@@ -191,7 +210,6 @@ impl Continuation for PanicOnResumeCont {
     }
 }
 
-#[uniffi::export(streaming)]
 pub fn panic_on_resume() -> Result<TurnOutput, String> {
     Ok(TurnOutput::Chunk {
         bytes: b"first-chunk".to_vec(),

@@ -6,44 +6,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
-	"time"
 
 	"github.com/bharathvbcr/gusset"
 )
 
-// ErrDelayOutOfRange is returned by ExecuteSlowJob for a delay whose millisecond
-// count does not fit the engine's signed 32-bit field (about 24.8 days).
-var ErrDelayOutOfRange = errors.New("uniffi: delay exceeds the engine's 32-bit millisecond range")
-
-func delayMillis(d time.Duration) (int32, error) {
-	ms := d.Milliseconds()
-	if ms < 0 {
-		return 0, nil
-	}
-	if ms > math.MaxInt32 {
-		return 0, fmt.Errorf("%w: %v", ErrDelayOutOfRange, d)
-	}
-	return int32(ms), nil
-}
-
 // Function IDs / opcodes for UniFFI dispatch.
 const (
-	FnCalculate               uint8 = 1
-	FnTransformText           uint8 = 2
-	FnExecuteSlowJob          uint8 = 3
-	FnTriggerPanic            uint8 = 4
-	FnStreamBytes             uint8 = 5
-	FnStreamWithRetainedState uint8 = 6
-	FnSingleShotBytes         uint8 = 7
-	FnInvokeHostCallbacks     uint8 = 8
-	FnPanicOnResume           uint8 = 9
-)
-
-// Status codes returned by the UniFFI engine.
-const (
-	StatusSuccess uint8 = 0
-	StatusError   uint8 = 1
+	FnCalculate           uint8 = 1
+	FnHashPayload         uint8 = 2
+	FnInvokeHostCallbacks uint8 = 3
+	FnTokenize            uint8 = 4
+	FnTransformText       uint8 = 5
+	FnTriggerPanic        uint8 = 6
 )
 
 // Client implements the generated UniFFI client over GussetTransport.
@@ -56,14 +30,12 @@ func NewClient(transport Transport) *Client {
 	return &Client{transport: transport}
 }
 
-// RegisterHostCallback registers a Go HostCallback implementation on the underlying FramedTransport.
-func (c *Client) RegisterHostCallback(impl HostCallback) error {
-	ft, ok := c.transport.(FramedTransport)
-	if !ok {
-		return ErrFramedUnsupported
-	}
-	ft.RegisterCallback(IfaceIDHostCallback, func(ctx context.Context, methodID uint32, args []byte) ([]byte, error) {
+var _ UniffiBindgenGoClient = (*Client)(nil)
+
+func makeHostCallbackHandler(impl HostCallback) CallbackHandler {
+	return func(ctx context.Context, methodID uint32, args []byte) ([]byte, error) {
 		r := NewReader(args)
+		_ = r
 		switch methodID {
 		case 1:
 			key, err := r.ReadString()
@@ -76,6 +48,13 @@ func (c *Client) RegisterHostCallback(impl HostCallback) error {
 			}
 			res, err := impl.OnCall(ctx, key, seq)
 			if err != nil {
+				if typedErr, ok := errors.AsType[*CallbackError](err); ok {
+					ew := NewWriter(32)
+					if werr := writeCallbackError(ew, typedErr); werr != nil {
+						return nil, werr
+					}
+					return nil, &CallbackErrorPayload{Payload: ew.Bytes(), Cause: err}
+				}
 				return nil, err
 			}
 			w := NewWriter(32)
@@ -86,7 +65,16 @@ func (c *Client) RegisterHostCallback(impl HostCallback) error {
 		default:
 			return nil, fmt.Errorf("uniffi: unknown HostCallback method %d", methodID)
 		}
-	})
+	}
+}
+
+// RegisterHostCallback registers a default Go HostCallback implementation on the underlying FramedTransport.
+func (c *Client) RegisterHostCallback(impl HostCallback) error {
+	ft, ok := c.transport.(FramedTransport)
+	if !ok {
+		return ErrFramedUnsupported
+	}
+	ft.RegisterCallback(IfaceIDHostCallback, makeHostCallbackHandler(impl))
 	return nil
 }
 
@@ -94,152 +82,62 @@ func (c *Client) RegisterHostCallback(impl HostCallback) error {
 func (c *Client) Calculate(ctx context.Context, req CalculateRequest) (*CalculateResponse, error) {
 	w := NewWriter(32)
 	w.WriteUint8(FnCalculate)
-	if err := w.WriteString(string(req.Op)); err != nil {
+	if err := writeCalculateRequest(w, req); err != nil {
 		return nil, err
 	}
-	w.WriteFloat64(req.A)
-	w.WriteFloat64(req.B)
 	out, err := c.transport.Call(ctx, w.Bytes())
 	if err != nil {
-		var ge *gusset.Error
-		if errors.As(err, &ge) && ge.DomainCode != 0 {
+		if ge, ok := errors.AsType[*gusset.Error](err); ok && ge.DomainCode != 0 {
 			return nil, &MathError{Code: MathErrorCode(ge.DomainCode), Message: ge.Msg}
 		}
 		return nil, err
 	}
 	r := NewReader(out)
-	fieldResult, err := r.ReadFloat64()
+	val, err := readCalculateResponse(r)
 	if err != nil {
 		return nil, err
 	}
-	fieldOperationsTotal, err := r.ReadInt64()
-	if err != nil {
-		return nil, err
-	}
-	return &CalculateResponse{
-		Result:          fieldResult,
-		OperationsTotal: fieldOperationsTotal,
-	}, nil
+	return &val, nil
 }
 
-// TransformText invokes the transform_text UniFFI function over Gusset.
-func (c *Client) TransformText(ctx context.Context, req TextTransformRequest) (*TextTransformResponse, error) {
+// HashPayload invokes the hash_payload UniFFI function over Gusset.
+func (c *Client) HashPayload(ctx context.Context, req HashRequest) (*HashResponse, error) {
 	w := NewWriter(32)
-	w.WriteUint8(FnTransformText)
-	if err := w.WriteString(req.Text); err != nil {
+	w.WriteUint8(FnHashPayload)
+	if err := writeHashRequest(w, req); err != nil {
 		return nil, err
 	}
-	w.WriteBool(req.ToUppercase)
-	w.WriteBool(req.Reverse)
 	out, err := c.transport.Call(ctx, w.Bytes())
 	if err != nil {
 		return nil, err
 	}
 	r := NewReader(out)
-	fieldTransformed, err := r.ReadString()
+	val, err := readHashResponse(r)
 	if err != nil {
 		return nil, err
 	}
-	fieldLength, err := r.ReadInt32()
-	if err != nil {
-		return nil, err
-	}
-	return &TextTransformResponse{
-		Transformed: fieldTransformed,
-		Length:      fieldLength,
-	}, nil
+	return &val, nil
 }
 
-// ExecuteSlowJob invokes the execute_slow_job UniFFI function over Gusset.
-func (c *Client) ExecuteSlowJob(ctx context.Context, delay time.Duration) (*SlowJobResponse, error) {
-	ms, err := delayMillis(delay)
-	if err != nil {
-		return nil, err
-	}
-	w := NewWriter(8)
-	w.WriteUint8(FnExecuteSlowJob)
-	w.WriteInt32(ms)
-	out, err := c.transport.Call(ctx, w.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	r := NewReader(out)
-	fieldElapsedMillis, err := r.ReadInt64()
-	if err != nil {
-		return nil, err
-	}
-	fieldStatus, err := r.ReadString()
-	if err != nil {
-		return nil, err
-	}
-	return &SlowJobResponse{
-		ElapsedMillis: fieldElapsedMillis,
-		Status:        fieldStatus,
-	}, nil
-}
-
-// TriggerPanic invokes the trigger_panic UniFFI function over Gusset.
-func (c *Client) TriggerPanic(ctx context.Context) error {
-	w := NewWriter(32)
-	w.WriteUint8(FnTriggerPanic)
-	_, err := c.transport.Call(ctx, w.Bytes())
-	return err
-}
-
-// StreamBytes streams bounded chunks from Rust via Gusset yield-resume continuations.
-func (c *Client) StreamBytes(ctx context.Context, totalBytes int32, chunkSize int32, onChunk func([]byte) error) error {
-	ft, ok := c.transport.(FramedTransport)
-	if !ok {
-		return ErrFramedUnsupported
-	}
-	w := NewWriter(32)
-	w.WriteInt32(totalBytes)
-	w.WriteInt32(chunkSize)
-	_, err := ft.CallFramed(ctx, FnStreamBytes, w.Bytes(), onChunk)
-	return err
-}
-
-// StreamWithRetainedState streams bounded chunks from Rust via Gusset yield-resume continuations.
-func (c *Client) StreamWithRetainedState(ctx context.Context, totalBytes int32, chunkSize int32, retainedBytes int32, onChunk func([]byte) error) error {
-	ft, ok := c.transport.(FramedTransport)
-	if !ok {
-		return ErrFramedUnsupported
-	}
-	w := NewWriter(32)
-	w.WriteInt32(totalBytes)
-	w.WriteInt32(chunkSize)
-	w.WriteInt32(retainedBytes)
-	_, err := ft.CallFramed(ctx, FnStreamWithRetainedState, w.Bytes(), onChunk)
-	return err
-}
-
-// SingleShotBytes executes a framed yield-resume call supporting Go host callbacks.
-func (c *Client) SingleShotBytes(ctx context.Context, totalBytes int32) ([]byte, error) {
-	ft, ok := c.transport.(FramedTransport)
-	if !ok {
-		return nil, ErrFramedUnsupported
-	}
-	w := NewWriter(32)
-	w.WriteInt32(totalBytes)
-	out, err := ft.CallFramed(ctx, FnSingleShotBytes, w.Bytes(), nil)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// InvokeHostCallbacks executes a framed yield-resume call supporting Go host callbacks.
-func (c *Client) InvokeHostCallbacks(ctx context.Context, key string, count int32) (string, error) {
+// InvokeHostCallbacks executes the async invoke_host_callbacks UniFFI function over Gusset's framed yield-resume loop
+// with per-call callback isolation for HostCallback.
+func (c *Client) InvokeHostCallbacks(ctx context.Context, callback HostCallback, key string, count int32) (string, error) {
 	ft, ok := c.transport.(FramedTransport)
 	if !ok {
 		return "", ErrFramedUnsupported
+	}
+	var callCallbacks map[uint32]CallbackHandler
+	if callback != nil {
+		callCallbacks = map[uint32]CallbackHandler{
+			IfaceIDHostCallback: makeHostCallbackHandler(callback),
+		}
 	}
 	w := NewWriter(32)
 	if err := w.WriteString(key); err != nil {
 		return "", err
 	}
 	w.WriteInt32(count)
-	out, err := ft.CallFramed(ctx, FnInvokeHostCallbacks, w.Bytes(), nil)
+	out, err := ft.CallFramedWithCallbacks(ctx, FnInvokeHostCallbacks, w.Bytes(), nil, callCallbacks)
 	if err != nil {
 		return "", err
 	}
@@ -249,11 +147,14 @@ func (c *Client) InvokeHostCallbacks(ctx context.Context, key string, count int3
 		return "", err
 	}
 	if status == StatusError {
-		msg, err := r.ReadString()
+		domErr, err := readCallbackError(r)
 		if err != nil {
 			return "", err
 		}
-		return "", fmt.Errorf("uniffi invoke_host_callbacks error: %s", msg)
+		return "", domErr
+	}
+	if status != StatusSuccess {
+		return "", fmt.Errorf("uniffi invoke_host_callbacks: unexpected status %d", status)
 	}
 	retVal, err := r.ReadString()
 	if err != nil {
@@ -262,13 +163,52 @@ func (c *Client) InvokeHostCallbacks(ctx context.Context, key string, count int3
 	return retVal, nil
 }
 
-// PanicOnResume streams bounded chunks from Rust via Gusset yield-resume continuations.
-func (c *Client) PanicOnResume(ctx context.Context, onChunk func([]byte) error) error {
-	ft, ok := c.transport.(FramedTransport)
-	if !ok {
-		return ErrFramedUnsupported
-	}
+// Tokenize invokes the tokenize UniFFI function over Gusset.
+func (c *Client) Tokenize(ctx context.Context, req TokenizeRequest) (*TokenizeResponse, error) {
 	w := NewWriter(32)
-	_, err := ft.CallFramed(ctx, FnPanicOnResume, w.Bytes(), onChunk)
-	return err
+	w.WriteUint8(FnTokenize)
+	if err := writeTokenizeRequest(w, req); err != nil {
+		return nil, err
+	}
+	out, err := c.transport.Call(ctx, w.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	r := NewReader(out)
+	val, err := readTokenizeResponse(r)
+	if err != nil {
+		return nil, err
+	}
+	return &val, nil
+}
+
+// TransformText invokes the transform_text UniFFI function over Gusset.
+func (c *Client) TransformText(ctx context.Context, req TextTransformRequest) (*TextTransformResponse, error) {
+	w := NewWriter(32)
+	w.WriteUint8(FnTransformText)
+	if err := writeTextTransformRequest(w, req); err != nil {
+		return nil, err
+	}
+	out, err := c.transport.Call(ctx, w.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	r := NewReader(out)
+	val, err := readTextTransformResponse(r)
+	if err != nil {
+		return nil, err
+	}
+	return &val, nil
+}
+
+// TriggerPanic invokes the trigger_panic UniFFI function over Gusset.
+func (c *Client) TriggerPanic(ctx context.Context) error {
+	w := NewWriter(32)
+	w.WriteUint8(FnTriggerPanic)
+	out, err := c.transport.Call(ctx, w.Bytes())
+	if err != nil {
+		return err
+	}
+	_ = out
+	return nil
 }

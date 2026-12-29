@@ -56,6 +56,13 @@ func (w *RustBufferWriter) WriteInt16(v int16) {
 	w.buf = append(w.buf, b[:]...)
 }
 
+// WriteUint16 writes an unsigned 16-bit integer in big-endian order.
+func (w *RustBufferWriter) WriteUint16(v uint16) {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], v)
+	w.buf = append(w.buf, b[:]...)
+}
+
 // WriteInt32 writes a signed 32-bit integer in big-endian order.
 func (w *RustBufferWriter) WriteInt32(v int32) {
 	var b [4]byte
@@ -81,6 +88,13 @@ func (w *RustBufferWriter) WriteInt64(v int64) {
 func (w *RustBufferWriter) WriteUint64(v uint64) {
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], v)
+	w.buf = append(w.buf, b[:]...)
+}
+
+// WriteFloat32 writes a 32-bit IEEE float in big-endian order.
+func (w *RustBufferWriter) WriteFloat32(v float32) {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], math.Float32bits(v))
 	w.buf = append(w.buf, b[:]...)
 }
 
@@ -178,6 +192,16 @@ func (r *RustBufferReader) ReadInt16() (int16, error) {
 	return v, nil
 }
 
+// ReadUint16 reads a uint16 in big-endian order.
+func (r *RustBufferReader) ReadUint16() (uint16, error) {
+	if r.Remaining() < 2 {
+		return 0, ErrBufferUnderflow
+	}
+	v := binary.BigEndian.Uint16(r.buf[r.offset : r.offset+2])
+	r.offset += 2
+	return v, nil
+}
+
 // ReadInt32 reads an int32 in big-endian order.
 func (r *RustBufferReader) ReadInt32() (int32, error) {
 	if r.Remaining() < 4 {
@@ -218,6 +242,16 @@ func (r *RustBufferReader) ReadUint64() (uint64, error) {
 	return v, nil
 }
 
+// ReadFloat32 reads a 32-bit IEEE float in big-endian order.
+func (r *RustBufferReader) ReadFloat32() (float32, error) {
+	if r.Remaining() < 4 {
+		return 0, ErrBufferUnderflow
+	}
+	bits := binary.BigEndian.Uint32(r.buf[r.offset : r.offset+4])
+	r.offset += 4
+	return math.Float32frombits(bits), nil
+}
+
 // ReadFloat64 reads a 64-bit IEEE float in big-endian order.
 func (r *RustBufferReader) ReadFloat64() (float64, error) {
 	if r.Remaining() < 8 {
@@ -228,14 +262,21 @@ func (r *RustBufferReader) ReadFloat64() (float64, error) {
 	return math.Float64frombits(bits), nil
 }
 
-// ReadBool reads a boolean.
+// ReadBool reads a UniFFI boolean (0 = false, 1 = true).
 func (r *RustBufferReader) ReadBool() (bool, error) {
 	if r.Remaining() < 1 {
 		return false, ErrBufferUnderflow
 	}
-	v := r.buf[r.offset] != 0
+	b := r.buf[r.offset]
 	r.offset++
-	return v, nil
+	switch b {
+	case 0:
+		return false, nil
+	case 1:
+		return true, nil
+	default:
+		return false, fmt.Errorf("uniffi: invalid bool byte 0x%02x", b)
+	}
 }
 
 // ReadString reads a 4-byte length-prefixed UTF-8 string.

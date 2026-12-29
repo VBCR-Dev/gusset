@@ -58,10 +58,11 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 
 	switch fnID {
 	case uniffi.FnCalculate:
-		op, err := r.ReadString()
+		rawOp, err := r.ReadInt32()
 		if err != nil {
 			return nil, err
 		}
+		op := uniffi.MathOperation(rawOp)
 		a, err := r.ReadFloat64()
 		if err != nil {
 			return nil, err
@@ -72,7 +73,7 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 		}
 
 		switch op {
-		case string(uniffi.OpAdd):
+		case uniffi.OpAdd:
 			t.mu.Lock()
 			t.opsCount++
 			cnt := t.opsCount
@@ -80,7 +81,7 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 
 			w.WriteFloat64(a + b)
 			w.WriteInt64(cnt)
-		case string(uniffi.OpSubtract):
+		case uniffi.OpSubtract:
 			t.mu.Lock()
 			t.opsCount++
 			cnt := t.opsCount
@@ -88,7 +89,7 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 
 			w.WriteFloat64(a - b)
 			w.WriteInt64(cnt)
-		case string(uniffi.OpMultiply):
+		case uniffi.OpMultiply:
 			t.mu.Lock()
 			t.opsCount++
 			cnt := t.opsCount
@@ -96,7 +97,7 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 
 			w.WriteFloat64(a * b)
 			w.WriteInt64(cnt)
-		case string(uniffi.OpDivide):
+		case uniffi.OpDivide:
 			if b == 0.0 {
 				return nil, &gusset.Error{
 					Code:       gusset.ErrGeneric.Code,
@@ -111,7 +112,7 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 
 			w.WriteFloat64(a / b)
 			w.WriteInt64(cnt)
-		case string(uniffi.OpSqrt):
+		case uniffi.OpSqrt:
 			if a < 0.0 {
 				return nil, &gusset.Error{
 					Code:       gusset.ErrGeneric.Code,
@@ -130,7 +131,7 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 			return nil, &gusset.Error{
 				Code:       gusset.ErrGeneric.Code,
 				DomainCode: uint32(uniffi.MathErrUnknownOp),
-				Msg:        "unsupported operation: " + op,
+				Msg:        "unsupported operation: " + op.String(),
 			}
 		}
 		return w.Bytes(), nil

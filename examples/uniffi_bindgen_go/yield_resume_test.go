@@ -75,8 +75,8 @@ func TestYieldResume_HostCallbacks_SequentialAndConcurrent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// 1,000 sequential host callbacks.
-	last, err := client.InvokeHostCallbacks(ctx, "seq", 1000)
+	// 1,000 sequential host callbacks (passing per-call callback directly).
+	last, err := client.InvokeHostCallbacks(ctx, cb, "seq", 1000)
 	if err != nil {
 		t.Fatalf("sequential InvokeHostCallbacks(1000): %v", err)
 	}
@@ -107,7 +107,7 @@ func TestYieldResume_HostCallbacks_SequentialAndConcurrent(t *testing.T) {
 		go func(id, n int) {
 			defer wg.Done()
 			key := fmt.Sprintf("g%d", id)
-			reply, callErr := client.InvokeHostCallbacks(ctx, key, int32(n))
+			reply, callErr := client.InvokeHostCallbacks(ctx, nil, key, int32(n))
 			if callErr != nil {
 				errCh <- fmt.Errorf("goroutine %d: %w", id, callErr)
 				return
@@ -126,6 +126,114 @@ func TestYieldResume_HostCallbacks_SequentialAndConcurrent(t *testing.T) {
 	}
 	if got := cb.calls.Load(); got != totalCalls {
 		t.Fatalf("concurrent callback count = %d, want %d", got, totalCalls)
+	}
+}
+
+type isolatedHostCallback struct {
+	tag     string
+	calls   atomic.Int64
+	failAt  int32
+	failErr error
+}
+
+func (cb *isolatedHostCallback) OnCall(_ context.Context, key string, seq int32) (string, error) {
+	cb.calls.Add(1)
+	if cb.failErr != nil && seq == cb.failAt {
+		return "", cb.failErr
+	}
+	return fmt.Sprintf("%s|%s:%d", cb.tag, key, seq), nil
+}
+
+// Verifies per-call callback isolation across concurrent goroutines sharing one
+// Client/GussetTransport, and Go-to-Rust typed and untyped callback error
+// propagation inside FRAME_REQ_RESUME without leaking continuations or poisoning.
+func TestYieldResume_PerCallCallbackIsolationAndErrorPropagation(t *testing.T) {
+	ensureDefaultEngineRegistered(t)
+
+	h, err := gusset.Open(
+		gusset.WithPoolSize(4),
+		gusset.WithOpcode(uniffi.DefaultOpcode),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	client := uniffi.NewClient(uniffi.NewGussetTransport(h))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// 16 concurrent calls each with a distinct per-call HostCallback instance.
+	const callers = 16
+	const iters = 25
+	var wg sync.WaitGroup
+	errCh := make(chan error, callers)
+	cbs := make([]*isolatedHostCallback, callers)
+
+	for i := range callers {
+		cbs[i] = &isolatedHostCallback{tag: fmt.Sprintf("caller-%d", i)}
+		wg.Add(1)
+		go func(id int, cb *isolatedHostCallback) {
+			defer wg.Done()
+			got, callErr := client.InvokeHostCallbacks(ctx, cb, fmt.Sprintf("k%d", id), iters)
+			if callErr != nil {
+				errCh <- fmt.Errorf("caller %d: %w", id, callErr)
+				return
+			}
+			want := fmt.Sprintf("caller-%d|k%d:%d", id, id, iters-1)
+			if got != want {
+				errCh <- fmt.Errorf("caller %d: got %q, want %q (callback cross-talk)", id, got, want)
+			}
+		}(i, cbs[i])
+	}
+	wg.Wait()
+	close(errCh)
+	for callErr := range errCh {
+		t.Error(callErr)
+	}
+	for i, cb := range cbs {
+		if got := cb.calls.Load(); got != iters {
+			t.Errorf("caller %d callback count = %d, want %d", i, got, iters)
+		}
+	}
+
+	// Typed Go callback error propagation: Go returns *CallbackError, which
+	// travels inside FRAME_REQ_RESUME (StatusError), is lifted by Rust's
+	// uniffi::Lift, and returned by InvokeHostCallbacks as the exact typed error.
+	baseline := gusset.Stats().LiveBytes
+	typedCB := &isolatedHostCallback{
+		tag:     "typed-err",
+		failAt:  2,
+		failErr: &uniffi.CallbackError{Code: uniffi.CallbackErrRejected, Message: "quota exceeded"},
+	}
+	_, err = client.InvokeHostCallbacks(ctx, typedCB, "billing", 5)
+	var cbErr *uniffi.CallbackError
+	if !errors.As(err, &cbErr) || cbErr.Code != uniffi.CallbackErrRejected || cbErr.Message != "quota exceeded" {
+		t.Fatalf("typed callback error: got %v, want CallbackError{Rejected, %q}", err, "quota exceeded")
+	}
+	if got := typedCB.calls.Load(); got != 3 {
+		t.Fatalf("typed error callback calls = %d, want 3 (stopped on seq=2)", got)
+	}
+
+	// Untyped Go error propagation: wrapped into CallbackErrUnexpected on Rust side.
+	untypedCB := &isolatedHostCallback{
+		tag:     "untyped-err",
+		failAt:  1,
+		failErr: errors.New("upstream unavailable"),
+	}
+	_, err = client.InvokeHostCallbacks(ctx, untypedCB, "auth", 4)
+	var unexpErr *uniffi.CallbackError
+	if !errors.As(err, &unexpErr) || unexpErr.Code != uniffi.CallbackErrUnexpected || !errors.Is(err, unexpErr) || unexpErr.Message != "upstream unavailable" {
+		t.Fatalf("untyped callback error: got %v, want CallbackError{Unexpected, %q}", err, "upstream unavailable")
+	}
+
+	// Handle remains healthy and zero bytes leaked.
+	okReply, err := client.InvokeHostCallbacks(ctx, &isolatedHostCallback{tag: "healthy"}, "ok", 2)
+	if err != nil || okReply != "healthy|ok:1" {
+		t.Fatalf("post-error call: got %q, %v; want %q, nil", okReply, err, "healthy|ok:1")
+	}
+	if after := gusset.Stats().LiveBytes; after != baseline {
+		t.Fatalf("live bytes after callback errors = %d, want baseline %d", after, baseline)
 	}
 }
 
@@ -447,7 +555,7 @@ func BenchmarkHostCallbackRoundTrip(b *testing.B) {
 	const batch = 10
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := client.InvokeHostCallbacks(ctx, "bench", batch); err != nil {
+		if _, err := client.InvokeHostCallbacks(ctx, nil, "bench", batch); err != nil {
 			b.Fatal(err)
 		}
 	}

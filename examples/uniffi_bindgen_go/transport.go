@@ -24,6 +24,11 @@ const (
 	FrameRespChunk    uint8 = 0x01
 	FrameRespHostCall uint8 = 0x02
 
+	// Status prefixes inside FRAME_REQ_RESUME callback replies and framed results.
+	StatusSuccess         uint8 = 0
+	StatusError           uint8 = 1
+	StatusUnexpectedError uint8 = 2
+
 	maxInlineTurnBytes = 4096
 )
 
@@ -39,6 +44,25 @@ var (
 	// ErrUnknownCallback is returned when Rust invokes an unregistered callback interface ID.
 	ErrUnknownCallback = errors.New("uniffi: callback interface not registered")
 )
+
+// CallbackErrorPayload carries a UniFFI-serialized domain error from a Go
+// callback handler back to Rust inside a FRAME_REQ_RESUME reply with
+// StatusError framing instead of canceling the continuation.
+type CallbackErrorPayload struct {
+	Payload []byte
+	Cause   error
+}
+
+func (e *CallbackErrorPayload) Error() string {
+	if e.Cause != nil {
+		return e.Cause.Error()
+	}
+	return "uniffi: callback returned domain error"
+}
+
+func (e *CallbackErrorPayload) Unwrap() error {
+	return e.Cause
+}
 
 // Transport defines the execution layer between UniFFI serialization and the native engine.
 type Transport interface {
@@ -60,6 +84,7 @@ type CallbackHandler func(ctx context.Context, methodID uint32, args []byte) ([]
 type FramedTransport interface {
 	Transport
 	CallFramed(ctx context.Context, fnID uint8, args []byte, onChunk func([]byte) error) ([]byte, error)
+	CallFramedWithCallbacks(ctx context.Context, fnID uint8, args []byte, onChunk func([]byte) error, callCallbacks map[uint32]CallbackHandler) ([]byte, error)
 	RegisterCallback(ifaceID uint32, handler CallbackHandler)
 	UnregisterCallback(ifaceID uint32)
 }
@@ -85,7 +110,8 @@ func (g *GussetTransport) Handle() *gusset.Handle {
 	return g.handle
 }
 
-// RegisterCallback registers a Go foreign callback interface handler by ifaceID.
+// RegisterCallback registers a default Go foreign callback interface handler by ifaceID.
+// Per-call callbacks supplied to CallFramedWithCallbacks take precedence over defaults.
 func (g *GussetTransport) RegisterCallback(ifaceID uint32, handler CallbackHandler) {
 	g.cbMu.Lock()
 	defer g.cbMu.Unlock()
@@ -95,7 +121,7 @@ func (g *GussetTransport) RegisterCallback(ifaceID uint32, handler CallbackHandl
 	g.callbacks[ifaceID] = handler
 }
 
-// UnregisterCallback removes a previously registered callback interface handler.
+// UnregisterCallback removes a previously registered default callback interface handler.
 func (g *GussetTransport) UnregisterCallback(ifaceID uint32) {
 	g.cbMu.Lock()
 	defer g.cbMu.Unlock()
@@ -207,14 +233,22 @@ func (g *GussetTransport) cancelContinuation(token uint64) {
 	_, _ = g.handle.Call(cancelCtx, frame[:])
 }
 
-// CallFramed executes a framed UniFFI call through the yield-resume trampoline.
+// CallFramed executes a framed UniFFI call through the yield-resume trampoline
+// using transport-level registered callbacks.
+func (g *GussetTransport) CallFramed(ctx context.Context, fnID uint8, args []byte, onChunk func([]byte) error) ([]byte, error) {
+	return g.CallFramedWithCallbacks(ctx, fnID, args, onChunk, nil)
+}
+
+// CallFramedWithCallbacks executes a framed UniFFI call with per-call callback
+// handlers isolated to this invocation.
 //
 // Each Chunk frame is delivered to onChunk and its backing *gusset.Buffer is freed
 // immediately before pulling the next turn. Each HostCall frame invokes the
-// registered Go callback interface on the caller's goroutine (never holding a Rust
-// worker thread) and submits a Resume frame with the serialized reply. Context
-// cancellation or callback errors send a Cancel frame to release Rust state.
-func (g *GussetTransport) CallFramed(ctx context.Context, fnID uint8, args []byte, onChunk func([]byte) error) ([]byte, error) {
+// per-call (or fallback transport-registered) Go callback on the caller's goroutine
+// (never holding a Rust worker thread) and sends a status-prefixed reply inside
+// FRAME_REQ_RESUME so Go callback errors propagate back into Rust. Context
+// cancellation or unregistered callbacks send a Cancel frame to release Rust state.
+func (g *GussetTransport) CallFramedWithCallbacks(ctx context.Context, fnID uint8, args []byte, onChunk func([]byte) error, callCallbacks map[uint32]CallbackHandler) ([]byte, error) {
 	if g.handle == nil {
 		return nil, ErrTransportClosed
 	}
@@ -314,25 +348,51 @@ func (g *GussetTransport) CallFramed(ctx context.Context, fnID uint8, args []byt
 			_ = outBuf.Free()
 
 			activeToken = token
-			handler, ok := g.lookupCallback(ifaceID)
+			var (
+				handler CallbackHandler
+				ok      bool
+			)
+			if callCallbacks != nil {
+				handler, ok = callCallbacks[ifaceID]
+			}
+			if !ok {
+				handler, ok = g.lookupCallback(ifaceID)
+			}
 			if !ok {
 				g.cancelContinuation(token)
 				return nil, fmt.Errorf("%w: iface_id=0x%08x", ErrUnknownCallback, ifaceID)
 			}
+
 			reply, cbErr := handler(ctx, methodID, callArgs)
-			if cbErr != nil {
-				g.cancelContinuation(token)
-				return nil, cbErr
-			}
 			if err := ctx.Err(); err != nil {
 				g.cancelContinuation(token)
 				return nil, err
 			}
-			resume := make([]byte, 13+len(reply))
+
+			var status byte
+			var body []byte
+			if cbErr == nil {
+				status = StatusSuccess
+				body = reply
+			} else {
+				if cep, ok := errors.AsType[*CallbackErrorPayload](cbErr); ok {
+					status = StatusError
+					body = cep.Payload
+				} else {
+					status = StatusUnexpectedError
+					ew := NewWriter(len(cbErr.Error()) + 4)
+					_ = ew.WriteString(cbErr.Error())
+					body = ew.Bytes()
+				}
+			}
+
+			payloadLen := 1 + len(body)
+			resume := make([]byte, 13+payloadLen)
 			resume[0] = FrameReqResume
 			binary.BigEndian.PutUint64(resume[1:9], token)
-			binary.BigEndian.PutUint32(resume[9:13], uint32(len(reply)))
-			copy(resume[13:], reply)
+			binary.BigEndian.PutUint32(resume[9:13], uint32(payloadLen))
+			resume[13] = status
+			copy(resume[14:], body)
 			req = resume
 
 		default:

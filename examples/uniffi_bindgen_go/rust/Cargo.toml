@@ -17,8 +17,9 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 # Renamed, because this crate's lib is itself called `gusset`.
+async-trait = "0.1"
 gusset_core = { package = "gusset", path = "../../../crates/gusset" }
-uniffi = { package = "gusset-uniffi-macros", path = "../../../crates/gusset-uniffi-macros" }
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
 
 [workspace]
 

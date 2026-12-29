@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"debug/elf"
+	"debug/macho"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -123,6 +127,11 @@ func stageArchive(ctx context.Context, in, out string) (string, error) {
 		return "", fmt.Errorf("staging %s: %w", in, err)
 	}
 
+	if err := localizeUniFFISymbols(ctx, out); err != nil {
+		_ = os.Remove(out)
+		return "", fmt.Errorf("staging %s: %w", in, err)
+	}
+
 	if err := verifyStagedDir(dir); err != nil {
 		_ = os.Remove(out)
 		return "", fmt.Errorf("staged directory %s failed verification: %w", dir, err)
@@ -213,6 +222,105 @@ func verifyStagedDir(dir string) error {
 	}
 	if scanned == 0 {
 		return errors.New("staging directory is empty")
+	}
+	return nil
+}
+
+func isUpstreamUniFFISymbol(name string) bool {
+	trimmed := strings.TrimPrefix(name, "_")
+	return strings.HasPrefix(trimmed, "uniffi_") ||
+		strings.HasPrefix(trimmed, "ffi_") ||
+		strings.HasPrefix(trimmed, "UNIFFI_META")
+}
+
+// findLeakedUniFFIGlobals scans every object member of archivePath and returns
+// any defined global symbols belonging to upstream UniFFI C scaffolding
+// (uniffi_*, ffi_*, UNIFFI_META*).
+func findLeakedUniFFIGlobals(archivePath string) ([]string, error) {
+	members, err := ltostrip.ReadArchive(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	var leaked []string
+	for _, m := range members {
+		if bytes.HasPrefix(m.Data, []byte("\x7fELF")) {
+			f, err := elf.NewFile(bytes.NewReader(m.Data))
+			if err != nil {
+				return nil, fmt.Errorf("read ELF member %s: %w", m.Name, err)
+			}
+			syms, err := f.Symbols()
+			_ = f.Close()
+			if err != nil && !errors.Is(err, elf.ErrNoSymbols) {
+				return nil, fmt.Errorf("read ELF symbols in %s: %w", m.Name, err)
+			}
+			for _, s := range syms {
+				bind := elf.ST_BIND(s.Info)
+				if s.Section != elf.SHN_UNDEF && (bind == elf.STB_GLOBAL || bind == elf.STB_WEAK) && isUpstreamUniFFISymbol(s.Name) {
+					leaked = append(leaked, s.Name)
+				}
+			}
+		} else if len(m.Data) >= 4 {
+			if f, err := macho.NewFile(bytes.NewReader(m.Data)); err == nil {
+				if f.Symtab != nil {
+					for _, s := range f.Symtab.Syms {
+						const nExt = 0x01
+						const nType = 0x0e
+						const nSect = 0x0e
+						if (s.Type&nExt) != 0 && (s.Type&nType) == nSect && isUpstreamUniFFISymbol(s.Name) {
+							leaked = append(leaked, s.Name)
+						}
+					}
+				}
+				_ = f.Close()
+			}
+		}
+	}
+	return leaked, nil
+}
+
+// localizeUniFFISymbols localizes any upstream UniFFI per-function C export
+// symbols (uniffi_*, ffi_*, UNIFFI_META*) in the staged archive so they cannot
+// leak into the linked Go binary or violate Gusset's 17-symbol C ABI (R1/R5).
+func localizeUniFFISymbols(ctx context.Context, archivePath string) error {
+	leaked, err := findLeakedUniFFIGlobals(archivePath)
+	if err != nil {
+		return fmt.Errorf("scan UniFFI symbols: %w", err)
+	}
+	if len(leaked) == 0 {
+		return nil
+	}
+	tool, err := ltostrip.FindTool(ctx)
+	if err != nil {
+		return fmt.Errorf("localize %d upstream UniFFI symbol(s): %w", len(leaked), err)
+	}
+	absArchive, err := ltostrip.ToolPath(archivePath)
+	if err != nil {
+		return err
+	}
+	args := []string{
+		"--wildcard",
+		"--localize-symbol=uniffi_*",
+		"--localize-symbol=ffi_*",
+		"--localize-symbol=UNIFFI_META*",
+		"--localize-symbol=_uniffi_*",
+		"--localize-symbol=_ffi_*",
+		"--localize-symbol=_UNIFFI_META*",
+		absArchive,
+	}
+	cmd := exec.CommandContext(ctx, tool, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s failed localizing UniFFI symbols: %w\n%s", tool, err, strings.TrimSpace(string(out)))
+	}
+	remaining, err := findLeakedUniFFIGlobals(archivePath)
+	if err != nil {
+		return fmt.Errorf("re-verify UniFFI symbols: %w", err)
+	}
+	if len(remaining) > 0 {
+		sample := remaining
+		if len(sample) > maxReported {
+			sample = sample[:maxReported]
+		}
+		return fmt.Errorf("staged archive still exports %d upstream UniFFI symbol(s): %s", len(remaining), strings.Join(sample, ", "))
 	}
 	return nil
 }

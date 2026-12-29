@@ -1,10 +1,11 @@
 // Command uniffi-bindgen-go generates Go bindings and Rust Gusset scaffolding
-// from Rust domain crates annotated with #[uniffi::export].
+// from upstream UniFFI component metadata (compiled library UNIFFI_META_*
+// symbols or a uniffi_meta JSON export).
 //
 // Usage:
 //
 //	go run ./tools/uniffi-bindgen-go --transport gusset \
-//	  --source examples/uniffi_bindgen_go/rust/src/lib.rs \
+//	  --library examples/uniffi_bindgen_go/rust/target/debug/libgusset.a \
 //	  --go-out examples/uniffi_bindgen_go \
 //	  --go-package uniffi_bindgen_go \
 //	  --rust-out examples/uniffi_bindgen_go/rust/src/scaffolding_gen.rs \
@@ -30,26 +31,28 @@ func main() {
 }
 
 type config struct {
-	transport  string
-	source     string
-	goOut      string
-	goPackage  string
-	rustOut    string
-	namespace  string
-	initSymbol string
-	buildTag   string
-	check      bool
+	transport    string
+	library      string
+	metadataJSON string
+	goOut        string
+	goPackage    string
+	rustOut      string
+	namespace    string
+	initSymbol   string
+	buildTag     string
+	check        bool
 }
 
 func run(args []string) error {
 	fs := flag.NewFlagSet("uniffi-bindgen-go", flag.ContinueOnError)
 	var cfg config
 	fs.StringVar(&cfg.transport, "transport", "", "transport backend to generate (supported: gusset)")
-	fs.StringVar(&cfg.source, "source", "", "path to Rust source file with #[uniffi::export] items")
+	fs.StringVar(&cfg.library, "library", "", "path to compiled Rust library (.a, .rlib, .so, .dylib) containing UNIFFI_META_* symbols")
+	fs.StringVar(&cfg.metadataJSON, "metadata-json", "", "path to upstream uniffi_meta JSON export")
 	fs.StringVar(&cfg.goOut, "go-out", "", "output directory for generated Go bindings")
 	fs.StringVar(&cfg.goPackage, "go-package", "", "Go package name (defaults to --go-out base name)")
 	fs.StringVar(&cfg.rustOut, "rust-out", "", "output file path for generated Rust scaffolding")
-	fs.StringVar(&cfg.namespace, "namespace", "", "UniFFI component namespace (used for deterministic opcode)")
+	fs.StringVar(&cfg.namespace, "namespace", "", "UniFFI component namespace override (defaults to metadata namespace)")
 	fs.StringVar(&cfg.initSymbol, "init-symbol", "", "C init symbol name (defaults to init_<namespace>_engine)")
 	fs.StringVar(&cfg.buildTag, "build-tag", "", "optional Go build tag for engine_link.go")
 	fs.BoolVar(&cfg.check, "check", false, "verify generated files match disk without writing")
@@ -60,8 +63,11 @@ func run(args []string) error {
 	if cfg.transport != "gusset" {
 		return fmt.Errorf("unsupported --transport %q (expected \"gusset\")", cfg.transport)
 	}
-	if cfg.source == "" {
-		return fmt.Errorf("--source is required")
+	if cfg.library == "" && cfg.metadataJSON == "" {
+		return fmt.Errorf("one of --library or --metadata-json is required")
+	}
+	if cfg.library != "" && cfg.metadataJSON != "" {
+		return fmt.Errorf("--library and --metadata-json are mutually exclusive")
 	}
 	if cfg.goOut == "" && cfg.rustOut == "" {
 		return fmt.Errorf("at least one of --go-out or --rust-out is required")
@@ -69,34 +75,25 @@ func run(args []string) error {
 	if cfg.goPackage == "" && cfg.goOut != "" {
 		cfg.goPackage = filepath.Base(filepath.Clean(cfg.goOut))
 	}
-	if cfg.namespace == "" {
-		if cfg.goPackage != "" {
-			cfg.namespace = cfg.goPackage
-		} else {
-			cfg.namespace = "uniffi_component"
-		}
-	}
-	if cfg.initSymbol == "" {
-		cfg.initSymbol = "init_" + cfg.namespace + "_engine"
-	}
 
-	var combined strings.Builder
-	for _, p := range strings.Split(cfg.source, ",") {
-		p = strings.TrimSpace(p)
+	var (
+		meta *ComponentMetadata
+		err  error
+	)
+	if cfg.metadataJSON != "" || strings.HasSuffix(cfg.library, ".json") {
+		p := cfg.metadataJSON
 		if p == "" {
-			continue
+			p = cfg.library
 		}
-		srcBytes, err := os.ReadFile(p)
+		meta, err = loadMetadataFromJSON(p, cfg.namespace, cfg.initSymbol)
 		if err != nil {
-			return fmt.Errorf("read source %s: %w", p, err)
+			return fmt.Errorf("load metadata JSON %s: %w", p, err)
 		}
-		combined.Write(srcBytes)
-		combined.WriteByte('\n')
-	}
-
-	meta, err := parseRustSource(combined.String(), cfg.namespace, cfg.initSymbol)
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", cfg.source, err)
+	} else {
+		meta, err = loadMetadataFromLibrary(cfg.library, cfg.namespace, cfg.initSymbol)
+		if err != nil {
+			return fmt.Errorf("load library metadata %s: %w", cfg.library, err)
+		}
 	}
 
 	files := map[string][]byte{}

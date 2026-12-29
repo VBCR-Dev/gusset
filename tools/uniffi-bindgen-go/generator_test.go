@@ -1,59 +1,117 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-const sampleRust = `
-#[derive(uniffi::Enum)]
-pub enum MathOperation {
-    Add,
-    Divide,
-}
+const sampleMetadataJSON = `{
+  "namespace": "demo_ns",
+  "crate_name": "demo_crate",
+  "enums": [
+    {
+      "name": "HashAlgorithm",
+      "variants": [
+        {"name": "Sha256"},
+        {"name": "Blake3"}
+      ]
+    },
+    {
+      "name": "DemoError",
+      "is_error": true,
+      "variants": [
+        {"name": "InvalidInput", "fields": [{"name": "message", "type": {"kind": "string"}}]},
+        {"name": "Overflow", "fields": [{"name": "message", "type": {"kind": "string"}}]}
+      ]
+    },
+    {
+      "name": "CallbackError",
+      "is_error": true,
+      "variants": [
+        {"name": "Rejected", "fields": [{"name": "message", "type": {"kind": "string"}}]}
+      ]
+    }
+  ],
+  "records": [
+    {
+      "name": "TokenSpan",
+      "fields": [
+        {"name": "start", "type": {"kind": "u32"}},
+        {"name": "end", "type": {"kind": "u32"}},
+        {"name": "label", "type": {"kind": "optional", "inner": {"kind": "string"}}}
+      ]
+    },
+    {
+      "name": "HashRequest",
+      "fields": [
+        {"name": "algorithm", "type": {"kind": "enum", "name": "HashAlgorithm"}},
+        {"name": "payload", "type": {"kind": "bytes"}},
+        {"name": "seed", "type": {"kind": "u64"}},
+        {"name": "include_hex", "type": {"kind": "bool"}}
+      ]
+    },
+    {
+      "name": "TokenizeResponse",
+      "fields": [
+        {"name": "token_ids", "type": {"kind": "sequence", "inner": {"kind": "u32"}}},
+        {"name": "spans", "type": {"kind": "sequence", "inner": {"kind": "record", "name": "TokenSpan"}}},
+        {"name": "truncated", "type": {"kind": "bool"}},
+        {"name": "metadata", "type": {"kind": "map", "key": {"kind": "string"}, "value": {"kind": "string"}}},
+        {"name": "warning", "type": {"kind": "optional", "inner": {"kind": "string"}}}
+      ]
+    }
+  ],
+  "callback_interfaces": [
+    {
+      "name": "CredProvider",
+      "methods": [
+        {
+          "name": "fetch_token",
+          "index": 0,
+          "is_async": true,
+          "params": [{"name": "scope", "type": {"kind": "string"}}],
+          "return_type": {"kind": "string"},
+          "error_type": {"kind": "enum", "name": "CallbackError"}
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "hash_payload",
+      "params": [{"name": "req", "type": {"kind": "record", "name": "HashRequest"}}],
+      "return_type": {"kind": "bytes"},
+      "error_type": {"kind": "enum", "name": "DemoError"}
+    },
+    {
+      "name": "tokenize",
+      "params": [
+        {"name": "text", "type": {"kind": "string"}},
+        {"name": "max_tokens", "type": {"kind": "u32"}}
+      ],
+      "return_type": {"kind": "record", "name": "TokenizeResponse"}
+    },
+    {
+      "name": "run_with_creds",
+      "is_async": true,
+      "params": [
+        {"name": "scope", "type": {"kind": "string"}},
+        {"name": "provider", "type": {"kind": "callback_interface", "name": "CredProvider"}}
+      ],
+      "return_type": {"kind": "string"},
+      "error_type": {"kind": "enum", "name": "CallbackError"}
+    }
+  ]
+}`
 
-#[derive(uniffi::Error)]
-pub enum MathErrorCode {
-    UnknownOp = 1,
-    DivisionByZero = 2,
-}
-
-#[derive(uniffi::Record)]
-pub struct CalcReq {
-    pub op: MathOperation,
-    pub a: f64,
-    pub b: f64,
-}
-
-#[derive(uniffi::Record)]
-pub struct CalcResp {
-    pub result: f64,
-}
-
-#[uniffi::export(callback_interface)]
-pub trait CredProvider {
-    fn fetch_token(&self, scope: String) -> Result<String, String>;
-}
-
-#[uniffi::export]
-pub fn calc(req: CalcReq) -> Result<CalcResp, MathError> {
-    let _ = req;
-    unimplemented!()
-}
-
-#[uniffi::export(streaming)]
-pub fn stream_chunks(total: i32, chunk_size: i32) -> Result<TurnOutput, String> {
-    let _ = (total, chunk_size);
-    unimplemented!()
-}
-`
-
-func TestParserAndCodegenRoundTrip(t *testing.T) {
+func TestMetadataJSONAndCodegenRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	srcPath := filepath.Join(dir, "lib.rs")
-	if err := os.WriteFile(srcPath, []byte(sampleRust), 0o644); err != nil {
+	jsonPath := filepath.Join(dir, "meta.json")
+	if err := os.WriteFile(jsonPath, []byte(sampleMetadataJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	goOut := filepath.Join(dir, "go_out")
@@ -61,11 +119,10 @@ func TestParserAndCodegenRoundTrip(t *testing.T) {
 
 	args := []string{
 		"--transport", "gusset",
-		"--source", srcPath,
+		"--metadata-json", jsonPath,
 		"--go-out", goOut,
 		"--go-package", "demo",
 		"--rust-out", rustOut,
-		"--namespace", "demo_ns",
 		"--init-symbol", "init_demo_engine",
 	}
 	if err := run(args); err != nil {
@@ -77,7 +134,6 @@ func TestParserAndCodegenRoundTrip(t *testing.T) {
 		t.Fatalf("run --check failed: %v", err)
 	}
 
-	// Verify expected Go files exist and contain GussetTransport + noescape/nocallback.
 	for _, name := range []string{"rustbuffer.go", "transport.go", "bindings.go", "client.go", "engine_link.go"} {
 		data, err := os.ReadFile(filepath.Join(goOut, name))
 		if err != nil {
@@ -85,6 +141,42 @@ func TestParserAndCodegenRoundTrip(t *testing.T) {
 		}
 		if !strings.Contains(string(data), "Code generated by uniffi-bindgen-go --transport gusset") {
 			t.Errorf("%s missing generated header", name)
+		}
+	}
+
+	bindingsData, err := os.ReadFile(filepath.Join(goOut, "bindings.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindingsStr := string(bindingsData)
+	if strings.Contains(bindingsStr, "MathServiceClient") {
+		t.Errorf("bindings.go must not hardcode MathServiceClient")
+	}
+	for _, want := range []string{
+		"type DemoNsClient interface",
+		"type HashAlgorithm int32",
+		"type HashRequest struct",
+		"Payload    []byte",
+		"Seed       uint64",
+		"IncludeHex bool",
+		"TokenIds  []uint32",
+		"Spans     []TokenSpan",
+		"Metadata  map[string]string",
+		"Warning   *string",
+		"type CredProvider interface",
+	} {
+		if !strings.Contains(bindingsStr, want) {
+			t.Errorf("bindings.go missing %q", want)
+		}
+	}
+
+	transportData, err := os.ReadFile(filepath.Join(goOut, "transport.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"CallFramedWithCallbacks", "CallbackErrorPayload", "StatusSuccess", "StatusError"} {
+		if !strings.Contains(string(transportData), want) {
+			t.Errorf("transport.go missing %q", want)
 		}
 	}
 
@@ -102,21 +194,159 @@ func TestParserAndCodegenRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"macro_rules! register_uniffi_gusset_engine", "COMPONENT_OPCODE", "dispatch_framed", "FN_CALC", "FN_STREAM_CHUNKS"} {
-		if !strings.Contains(string(rustData), want) {
+	rustStr := string(rustData)
+	for _, want := range []string{
+		"macro_rules! register_uniffi_gusset_engine",
+		"COMPONENT_OPCODE",
+		"dispatch_framed",
+		"FN_HASH_PAYLOAD",
+		"FN_TOKENIZE",
+		"FN_RUN_WITH_CREDS",
+		"uniffi_lift::<crate::HashRequest>",
+		"uniffi_lower::<crate::TokenizeResponse>",
+		"struct GussetCredProviderProxy",
+		"struct FutureContinuation",
+		"TurnOutput::HostCall",
+	} {
+		if !strings.Contains(rustStr, want) {
 			t.Errorf("scaffolding_gen.rs missing %q", want)
 		}
+	}
+	if strings.Contains(rustStr, "thread_local!") {
+		t.Errorf("scaffolding_gen.rs must not use thread_local!")
+	}
+}
+
+func TestFailClosedOnUnsupportedItemsAndTypes(t *testing.T) {
+	tests := []struct {
+		name    string
+		json    string
+		wantErr string
+	}{
+		{
+			name:    "unsupported_items",
+			json:    `{"namespace":"demo","unsupported_items":["Interface(Foo)"]}`,
+			wantErr: "unsupported uniffi_meta item",
+		},
+		{
+			name:    "unsupported_type_kind",
+			json:    `{"namespace":"demo","records":[{"name":"Bad","fields":[{"name":"ts","type":{"kind":"timestamp"}}]}]}`,
+			wantErr: "unsupported UniFFI type kind",
+		},
+		{
+			name: "synchronous_callback_interface",
+			json: `{
+				"namespace":"demo",
+				"callback_interfaces":[{"name":"SyncCb","methods":[{"name":"call","index":0,"is_async":false}]}]
+			}`,
+			wantErr: "must be async",
+		},
+		{
+			name: "sync_function_taking_callback",
+			json: `{
+				"namespace":"demo",
+				"callback_interfaces":[{"name":"AsyncCb","methods":[{"name":"call","index":0,"is_async":true}]}],
+				"functions":[{"name":"bad_fn","is_async":false,"params":[{"name":"cb","type":{"kind":"callback_interface","name":"AsyncCb"}}]}]
+			}`,
+			wantErr: "must be async",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseMetadataJSON([]byte(tc.json), "", "")
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got error %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestDecodeBinaryMetaBlobs(t *testing.T) {
+	writeStr := func(buf *bytes.Buffer, s string) {
+		buf.WriteByte(byte(len(s)))
+		buf.WriteString(s)
+	}
+	writeLongStr := func(buf *bytes.Buffer, s string) {
+		var l [2]byte
+		binary.LittleEndian.PutUint16(l[:], uint16(len(s)))
+		buf.Write(l[:])
+		buf.WriteString(s)
+	}
+	writeU32 := func(buf *bytes.Buffer, v uint32) {
+		var b [4]byte
+		binary.LittleEndian.PutUint32(b[:], v)
+		buf.Write(b[:])
+	}
+
+	// Build UNIFFI_META_NAMESPACE blob
+	var nsBuf bytes.Buffer
+	nsBuf.WriteByte(metaCodeNamespace)
+	writeStr(&nsBuf, "my_crate")
+	writeStr(&nsBuf, "my_service")
+
+	// Build UNIFFI_META_FUNC blob: fn echo(data: Vec<u8>) -> Option<String>
+	var fnBuf bytes.Buffer
+	fnBuf.WriteByte(metaCodeFunc)
+	writeStr(&fnBuf, "my_crate")
+	writeStr(&fnBuf, "echo")
+	fnBuf.WriteByte(0)  // no rename
+	fnBuf.WriteByte(0)  // is_async = false
+	writeU32(&fnBuf, 1) // 1 param
+	writeStr(&fnBuf, "data")
+	fnBuf.WriteByte(typeCodeVec)
+	fnBuf.WriteByte(typeCodeU8)
+	fnBuf.WriteByte(0) // by_ref = false
+	fnBuf.WriteByte(0) // by_mut_ref = false
+	fnBuf.WriteByte(0) // no default
+	// return type: Option<String>
+	fnBuf.WriteByte(typeCodeOption)
+	fnBuf.WriteByte(typeCodeString)
+	writeLongStr(&fnBuf, "") // docstring
+
+	meta, err := decodeMetaBlobs([]rawMetaSymbol{
+		{name: "UNIFFI_META_NAMESPACE_MY_CRATE", data: nsBuf.Bytes()},
+		{name: "UNIFFI_META_FUNC_ECHO", data: fnBuf.Bytes()},
+	}, "", "")
+	if err != nil {
+		t.Fatalf("decodeMetaBlobs failed: %v", err)
+	}
+	if meta.Namespace != "my_service" {
+		t.Fatalf("Namespace = %q, want %q", meta.Namespace, "my_service")
+	}
+	if meta.ClientInterfaceName() != "MyServiceClient" {
+		t.Fatalf("ClientInterfaceName = %q, want MyServiceClient", meta.ClientInterfaceName())
+	}
+	if len(meta.Functions) != 1 || meta.Functions[0].Name != "echo" {
+		t.Fatalf("unexpected functions: %+v", meta.Functions)
+	}
+	if meta.Functions[0].Params[0].Type.Kind != "bytes" {
+		t.Fatalf("param kind = %q, want bytes", meta.Functions[0].Params[0].Type.Kind)
+	}
+	if meta.Functions[0].ReturnType == nil || meta.Functions[0].ReturnType.Kind != "optional" || meta.Functions[0].ReturnType.Inner.Kind != "string" {
+		t.Fatalf("unexpected return type: %+v", meta.Functions[0].ReturnType)
+	}
+
+	// Unsupported binary item code (Interface = 4) must fail closed.
+	_, err = decodeMetaBlobs([]rawMetaSymbol{
+		{name: "UNIFFI_META_NAMESPACE_MY_CRATE", data: nsBuf.Bytes()},
+		{name: "UNIFFI_META_INTERFACE_FOO", data: []byte{metaCodeInterface}},
+	}, "", "")
+	if err == nil || !strings.Contains(err.Error(), "unsupported uniffi_meta item") {
+		t.Fatalf("expected unsupported item error, got %v", err)
 	}
 }
 
 func TestRejectsUnsupportedTransport(t *testing.T) {
-	if err := run([]string{"--transport", "raw-cgo", "--source", "x.rs", "--go-out", "."}); err == nil {
+	if err := run([]string{"--transport", "raw-cgo", "--metadata-json", "x.json", "--go-out", "."}); err == nil {
 		t.Fatal("expected error for unsupported transport")
 	}
 }
 
 func TestComponentOpcodeMatchesRustFNV1a(t *testing.T) {
-	// FNV-1a 32-bit of "uniffi_bindgen_go" must be deterministic and nonzero.
 	op := componentOpcode("uniffi_bindgen_go")
 	if op == 0 {
 		t.Fatal("componentOpcode returned 0")

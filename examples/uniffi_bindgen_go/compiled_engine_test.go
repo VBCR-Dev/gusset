@@ -85,9 +85,69 @@ func TestCompiledEngine_TypedClientMatchesGolden(t *testing.T) {
 		t.Fatalf("Open after the panic: %v", err)
 	}
 	defer h2.Close()
-	calc, err := uniffi.NewClient(uniffi.NewGussetTransport(h2)).Calculate(ctx,
-		uniffi.CalculateRequest{Op: uniffi.OpAdd, A: 2, B: 3})
+	c2 := uniffi.NewClient(uniffi.NewGussetTransport(h2))
+	calc, err := c2.Calculate(ctx, uniffi.CalculateRequest{Op: uniffi.OpAdd, A: 2, B: 3})
 	if err != nil || calc.Result != 5 || calc.OperationsTotal != 6 {
 		t.Fatalf("Calculate on a fresh handle: got %+v, %v; want 5 with OperationsTotal 6", calc, err)
+	}
+
+	// Verify binary (Vec<u8>), unsigned (u32, u64), bool, enum, and Option<String>
+	// round-trip through upstream uniffi::Lift/Lower.
+	hashResp, err := c2.HashPayload(ctx, uniffi.HashRequest{
+		Algorithm:  uniffi.HashAlgorithmFnv1a64,
+		Payload:    []byte{0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0xFF},
+		Seed:       0x0102030405060708,
+		IncludeHex: true,
+	})
+	if err != nil {
+		t.Fatalf("HashPayload(Fnv1a64, includeHex=true): %v", err)
+	}
+	if hashResp.ByteLen != 6 || len(hashResp.Digest) != 8 || hashResp.Hex == nil || len(*hashResp.Hex) != 16 {
+		t.Fatalf("HashPayload(Fnv1a64): unexpected response %+v", hashResp)
+	}
+	hashNoHex, err := c2.HashPayload(ctx, uniffi.HashRequest{
+		Algorithm:  uniffi.HashAlgorithmXorFold32,
+		Payload:    []byte("gusset"),
+		Seed:       42,
+		IncludeHex: false,
+	})
+	if err != nil {
+		t.Fatalf("HashPayload(XorFold32, includeHex=false): %v", err)
+	}
+	if hashNoHex.ByteLen != 6 || len(hashNoHex.Digest) != 4 || hashNoHex.Hex != nil {
+		t.Fatalf("HashPayload(XorFold32): unexpected response %+v", hashNoHex)
+	}
+
+	// Verify Vec<u32>, nested Vec<TokenSpan> with Option<String>, bool,
+	// HashMap<String, String>, and Option<String> round-trip.
+	tokResp, err := c2.Tokenize(ctx, uniffi.TokenizeRequest{
+		Text:      "Hello Gusset UniFFI World",
+		MaxTokens: 3,
+		Lowercase: true,
+		TagOverrides: map[string]string{
+			"gusset": "runtime",
+			"uniffi": "bindgen",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Tokenize: %v", err)
+	}
+	if len(tokResp.TokenIds) != 3 || len(tokResp.Spans) != 3 || !tokResp.Truncated {
+		t.Fatalf("Tokenize: unexpected counts/truncated: %+v", tokResp)
+	}
+	if tokResp.Warning == nil || *tokResp.Warning != "truncated to 3 tokens" {
+		t.Fatalf("Tokenize: warning = %v, want %q", tokResp.Warning, "truncated to 3 tokens")
+	}
+	if tokResp.Spans[0].Label != nil {
+		t.Fatalf("Tokenize: spans[0].Label = %q, want nil", *tokResp.Spans[0].Label)
+	}
+	if tokResp.Spans[1].Label == nil || *tokResp.Spans[1].Label != "runtime" {
+		t.Fatalf("Tokenize: spans[1].Label = %v, want %q", tokResp.Spans[1].Label, "runtime")
+	}
+	if tokResp.Spans[2].Label == nil || *tokResp.Spans[2].Label != "bindgen" {
+		t.Fatalf("Tokenize: spans[2].Label = %v, want %q", tokResp.Spans[2].Label, "bindgen")
+	}
+	if tokResp.Metadata["token_count"] != "3" || tokResp.Metadata["input_bytes"] != "25" {
+		t.Fatalf("Tokenize: unexpected metadata %+v", tokResp.Metadata)
 	}
 }

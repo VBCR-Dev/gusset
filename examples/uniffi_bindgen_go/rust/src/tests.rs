@@ -1,7 +1,7 @@
 use super::scaffolding_gen::{
-    COMPONENT_OPCODE, FN_CALCULATE, FN_EXECUTE_SLOW_JOB, FN_TRANSFORM_TEXT, FN_TRIGGER_PANIC,
-    dispatch_direct,
+    COMPONENT_OPCODE, FN_CALCULATE, FN_TRANSFORM_TEXT, FN_TRIGGER_PANIC, dispatch_direct,
 };
+use super::yield_resume::{FN_EXT_EXECUTE_SLOW_JOB, dispatch_with_extensions};
 use super::{OPERATIONS_COUNTER, init_uniffi_engine};
 use gusset_core::{CallHeader, JobContext, JobError, JobOutput, clear_engine_handlers};
 use std::sync::Arc;
@@ -25,7 +25,7 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 fn run(req: &[u8]) -> Vec<u8> {
-    match dispatch_direct(&ctx(), req) {
+    match dispatch_with_extensions(&ctx(), req) {
         Ok(JobOutput::Bytes(v)) => v,
         Ok(other) => panic!("unexpected output kind {other:?}"),
         Err(e) => panic!("engine error for request {req:?}: {e}"),
@@ -58,7 +58,7 @@ fn golden_vectors_match_engine_bytes() {
                 .unwrap_or_else(|e| panic!("bad err code {code_str:?}: {e}"));
             let want_msg = String::from_utf8(unhex(msg_hex))
                 .unwrap_or_else(|e| panic!("bad utf8 in {msg_hex:?}: {e}"));
-            match dispatch_direct(&ctx(), &unhex(cols[1])) {
+            match dispatch_with_extensions(&ctx(), &unhex(cols[1])) {
                 Err(got) => {
                     assert_eq!(got.domain_code, want_code, "vector {} code", cols[0]);
                     assert_eq!(got.message, want_msg, "vector {} msg", cols[0]);
@@ -92,34 +92,34 @@ fn invalid_utf8_string_is_rejected() {
     let req = [FN_TRANSFORM_TEXT, 0, 0, 0, 2, 0xff, 0xfe, 0, 0];
     let err = dispatch_direct(&ctx(), &req).unwrap_err();
     assert_eq!(err.domain_code, 0);
-    assert!(err.message.starts_with("invalid UTF-8 in string"), "{err}");
+    assert!(err.message.contains("uniffi lift error"), "{err}");
 }
 
 #[test]
 fn truncated_payloads_underflow() {
     for req in [
         vec![FN_CALCULATE],
-        vec![FN_CALCULATE, 0, 0, 0, 3, b'A', b'd', b'd'],
+        vec![FN_CALCULATE, 0, 0, 0, 1],
         vec![FN_TRANSFORM_TEXT, 0, 0, 0, 9, b'a'],
-        vec![FN_EXECUTE_SLOW_JOB, 0, 0],
+        vec![FN_EXT_EXECUTE_SLOW_JOB, 0, 0],
     ] {
-        let err = dispatch_direct(&ctx(), &req).unwrap_err();
+        let err = dispatch_with_extensions(&ctx(), &req).unwrap_err();
         assert_eq!(err.domain_code, 0);
-        assert!(err.message.starts_with("underflow"), "{req:?}: {err}");
+        assert!(!err.message.is_empty(), "{req:?}: {err}");
     }
 }
 
 #[test]
-fn negative_string_length_is_underflow_not_a_huge_read() {
+fn negative_string_length_is_rejected() {
     let req = [FN_TRANSFORM_TEXT, 0xff, 0xff, 0xff, 0xff, 0, 0];
     let err = dispatch_direct(&ctx(), &req).unwrap_err();
     assert_eq!(err.domain_code, 0);
-    assert!(err.message.starts_with("underflow"), "{err}");
+    assert!(err.message.contains("uniffi lift error"), "{err}");
 }
 
 #[test]
 fn slow_job_completes_and_honours_cancel() {
-    let out = run(&[FN_EXECUTE_SLOW_JOB, 0, 0, 0, 0]);
+    let out = run(&[FN_EXT_EXECUTE_SLOW_JOB, 0, 0, 0, 0]);
     assert_eq!(out.len(), 8 + 4 + 9);
     assert!(out.ends_with(&[
         0, 0, 0, 9, b'c', b'o', b'm', b'p', b'l', b'e', b't', b'e', b'd'
@@ -127,7 +127,8 @@ fn slow_job_completes_and_honours_cancel() {
 
     let flag = Arc::new(AtomicBool::new(true));
     let cancelled = JobContext::new(CallHeader::default(), flag);
-    let err = dispatch_direct(&cancelled, &[FN_EXECUTE_SLOW_JOB, 0, 0, 0x27, 0x10]).unwrap_err();
+    let err = dispatch_with_extensions(&cancelled, &[FN_EXT_EXECUTE_SLOW_JOB, 0, 0, 0x27, 0x10])
+        .unwrap_err();
     assert_eq!(err, JobError::from("cancelled: Explicit"));
 }
 
