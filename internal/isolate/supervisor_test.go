@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ipccore"
 )
 
 // supHarness starts workers from this test binary. modeOf is called with the
@@ -153,12 +154,12 @@ func (h *supHarness) pids() []int {
 }
 
 func pidOf(s *Supervisor) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.live == nil || s.live.proc == nil || s.live.proc.cmd == nil || s.live.proc.cmd.Process == nil {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	if s.Live == nil || s.Live.Proc == nil || s.Live.Proc.Cmd == nil || s.Live.Proc.Cmd.Process == nil {
 		return 0
 	}
-	return s.live.proc.cmd.Process.Pid
+	return s.Live.Proc.Cmd.Process.Pid
 }
 
 func pidAlive(pid int) bool {
@@ -432,16 +433,16 @@ func TestProc_CutWriteReturnsTheDeadlineEvenWhenTheReaderIsDone(t *testing.T) {
 	p := startWorkerMode(t, "deaf")
 	fillStdin(t, p)
 	gate := func() {
-		if err := syscall.Kill(p.cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		if err := syscall.Kill(p.Cmd.Process.Pid, syscall.SIGKILL); err != nil {
 			t.Error(err)
 		}
 		select {
-		case <-p.readerDone:
+		case <-p.ReaderDone:
 		case <-time.After(10 * time.Second):
 			t.Error("the reader did not finish after the worker was killed")
 		}
 	}
-	p.sendFailGate.Store(&gate)
+	p.SendFailGate.Store(&gate)
 
 	ctx := softDeadlineCtx{Context: context.Background(), d: time.Now().Add(100 * time.Millisecond)}
 	var err error
@@ -451,22 +452,22 @@ func TestProc_CutWriteReturnsTheDeadlineEvenWhenTheReaderIsDone(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("cut Submit = %v; want the deadline the write hit, not the worker's exit", err)
 	}
-	if got := len(p.sem); got != 0 {
+	if got := len(p.Sem); got != 0 {
 		t.Fatalf("%d permits held after the cut Submit", got)
 	}
 }
 
 // A cancellable context with no deadline gets the internal write bound
-// (internalWriteDeadline), and when it fires Submit reports
+// (ipccore.InternalWriteDeadline), and when it fires Submit reports
 // context.DeadlineExceeded although the caller set no deadline. That is
 // deliberate: this Proc is unsupervised (retire is nil), its worker never reads
 // stdin and never exits, so poisoning the stream only closes stdin and the
 // reader never finishes. Waiting for the reader instead would leave Submit
 // unbounded until the caller cancels. The 10s bound only catches that hang.
 func TestProc_InternalWriteBoundIsBoundedAndReportsDeadlineExceeded(t *testing.T) {
-	old := internalWriteDeadline
-	internalWriteDeadline = 100 * time.Millisecond
-	t.Cleanup(func() { internalWriteDeadline = old })
+	old := ipccore.InternalWriteDeadline
+	ipccore.InternalWriteDeadline = 100 * time.Millisecond
+	t.Cleanup(func() { ipccore.InternalWriteDeadline = old })
 	p := startWorkerMode(t, "deaf")
 	fillStdin(t, p)
 
@@ -481,7 +482,7 @@ func TestProc_InternalWriteBoundIsBoundedAndReportsDeadlineExceeded(t *testing.T
 	if ctx.Err() != nil {
 		t.Fatalf("the caller's context ended (%v); the write must be cut by the internal bound", ctx.Err())
 	}
-	if got := len(p.sem); got != 0 {
+	if got := len(p.Sem); got != 0 {
 		t.Fatalf("%d permits held after the cut Submit", got)
 	}
 }
@@ -498,10 +499,10 @@ func TestSupervisor_CutWriteRetiresOneRestart(t *testing.T) {
 	if _, err := h.s.Submit(ctx, []byte{0}); err != nil {
 		t.Fatal(err)
 	}
-	h.s.mu.Lock()
-	p := h.s.live.proc
-	h.s.mu.Unlock()
-	fillStdin(t, p)
+	h.s.Mu.Lock()
+	p := h.s.Live.Proc
+	h.s.Mu.Unlock()
+	fillStdin(t, &Proc{Proc: p})
 
 	wctx, wcancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer wcancel()
@@ -666,12 +667,12 @@ func TestSupervisor_StoredResultDoesNotAliasChildID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.s.mu.Lock()
-	ref1 := h.s.tickets[id1]
-	h.s.mu.Unlock()
-	waitStored(t, ref1.gen.proc, ref1.child)
-	if ref1.child != 1 {
-		t.Fatalf("first child id = %d; want 1", ref1.child)
+	h.s.Mu.Lock()
+	ref1 := h.s.Tickets[id1]
+	h.s.Mu.Unlock()
+	waitStored(t, &Proc{Proc: ref1.Gen.Proc}, ref1.Child)
+	if ref1.Child != 1 {
+		t.Fatalf("first child id = %d; want 1", ref1.Child)
 	}
 	old := pidOf(h.s)
 	if err := syscall.Kill(old, syscall.SIGKILL); err != nil {
@@ -700,14 +701,14 @@ func TestSupervisor_StoredResultDoesNotAliasChildID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Submit on the replacement = %v", err)
 	}
-	h.s.mu.Lock()
-	ref2 := h.s.tickets[id2]
-	h.s.mu.Unlock()
+	h.s.Mu.Lock()
+	ref2 := h.s.Tickets[id2]
+	h.s.Mu.Unlock()
 	if id1 == id2 {
 		t.Fatalf("supervisor issued %d for both generations", id1)
 	}
-	if ref2.child != 1 {
-		t.Fatalf("replacement child id = %d; want 1", ref2.child)
+	if ref2.Child != 1 {
+		t.Fatalf("replacement child id = %d; want 1", ref2.Child)
 	}
 	out1, err := h.s.Wait(ctx, id1)
 	if err != nil || !bytes.Equal(out1, first) {
@@ -727,9 +728,9 @@ func TestSupervisor_CloseRacingKillDoesNotRestart(t *testing.T) {
 	go func() { errc <- h.s.Close() }()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		h.s.mu.Lock()
-		latched := h.s.stop
-		h.s.mu.Unlock()
+		h.s.Mu.Lock()
+		latched := h.s.Stop
+		h.s.Mu.Unlock()
 		if latched {
 			break
 		}
@@ -828,7 +829,7 @@ func TestSupervisor_GrandchildDrainBeforeNextHello(t *testing.T) {
 			mode = "grandchild"
 		} else if p := gen1.Load(); p != nil {
 			select {
-			case <-p.readerDone:
+			case <-p.ReaderDone:
 			default:
 				early.Store(true)
 			}
@@ -850,10 +851,10 @@ func TestSupervisor_GrandchildDrainBeforeNextHello(t *testing.T) {
 	if _, err := s.Submit(sctx, []byte{0, 1}); err != nil {
 		t.Fatal(err)
 	}
-	s.mu.Lock()
-	gen1.Store(s.live.proc)
-	pid := s.live.proc.cmd.Process.Pid
-	s.mu.Unlock()
+	s.Mu.Lock()
+	gen1.Store(&Proc{Proc: s.Live.Proc})
+	pid := s.Live.Proc.Cmd.Process.Pid
+	s.Mu.Unlock()
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
@@ -899,7 +900,7 @@ func TestSupervisor_WindowSlides(t *testing.T) {
 	h := newHarness(t, Policy{MaxRestarts: 1, Window: window}, nil)
 	var offset atomic.Int64
 	base := time.Now()
-	h.s.now = func() time.Time { return base.Add(time.Duration(offset.Load())) }
+	h.s.Now = func() time.Time { return base.Add(time.Duration(offset.Load())) }
 	pid := h.echo()
 	pid = h.killAndEcho(pid)
 	if h.starts.Load() != 2 {
@@ -923,19 +924,19 @@ func TestSupervisor_WindowSlides(t *testing.T) {
 func TestSupervisor_TicketIDsStopAtTheCeiling(t *testing.T) {
 	h := newHarness(t, DefaultPolicy, nil)
 	h.echo()
-	h.s.mu.Lock()
-	h.s.next = supervisorIDCeiling
-	h.s.mu.Unlock()
+	h.s.Mu.Lock()
+	h.s.Next = supervisorIDCeiling
+	h.s.Mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err := h.s.Submit(ctx, []byte{0, 1})
 	if !errors.Is(err, errTicketSpace) {
 		t.Fatalf("Submit at the ceiling = %v; want %v", err, errTicketSpace)
 	}
-	h.s.mu.Lock()
-	next := h.s.next
-	h.s.next = 2
-	h.s.mu.Unlock()
+	h.s.Mu.Lock()
+	next := h.s.Next
+	h.s.Next = 2
+	h.s.Mu.Unlock()
 	if next != supervisorIDCeiling {
 		t.Fatalf("next = %d; a refused id advanced the counter", next)
 	}
@@ -954,7 +955,7 @@ func TestSupervisor_TicketIDsStopAtTheCeiling(t *testing.T) {
 // from a separate ensure, which a replacement between the two calls would make
 // a different worker), and fails the test if a later Submit binds another one,
 // since then the returned Proc's pool is not the one stranded. It is read
-// before any permit is stranded: after a stall retirement s.live is nil until
+// before any permit is stranded: after a stall retirement s.Live is nil until
 // the next caller starts a replacement, so the proc cannot be read back from
 // the supervisor later.
 func abandonPool(t *testing.T, h *supHarness, payload []byte) *Proc {
@@ -967,16 +968,16 @@ func abandonPool(t *testing.T, h *supHarness, payload []byte) *Proc {
 		if err != nil {
 			t.Fatalf("Submit %d while abandoning the pool = %v", i, err)
 		}
-		h.s.mu.Lock()
-		tk, ok := h.s.tickets[id]
-		h.s.mu.Unlock()
-		if !ok || tk.gen == nil {
+		h.s.Mu.Lock()
+		tk, ok := h.s.Tickets[id]
+		h.s.Mu.Unlock()
+		if !ok || tk.Gen == nil {
 			t.Fatalf("Submit %d returned ticket %d, which the supervisor no longer holds", i, id)
 		}
-		got := tk.gen.proc
+		got := tk.Gen.Proc
 		if bound == nil {
-			bound = got
-		} else if got != bound {
+			bound = &Proc{Proc: got}
+		} else if got != bound.Proc {
 			t.Fatalf("Submit %d bound a different worker than Submit 0; the pool was not stranded on one", i)
 		}
 		wctx, wcancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -1015,14 +1016,14 @@ func stallRetiredAsUnresponsive(t *testing.T, mode string) {
 	}()
 
 	deadline := time.After(5 * time.Second)
-	for !old.exited() {
+	for !old.Exited() {
 		select {
 		case <-deadline:
 			t.Fatalf("worker still alive %v after its permits were stranded (stall bound 300ms); starts=%d", time.Since(abandoned), h.starts.Load())
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	if got := old.retireReason(); got != "unresponsive" {
+	if got := old.RetireReason(); got != "unresponsive" {
 		t.Fatalf("retire cause = %q; want %q", got, "unresponsive")
 	}
 	select {
@@ -1075,14 +1076,14 @@ func TestSupervisor_SlowWorkerThatAnswersIsNotRetired(t *testing.T) {
 	for time.Since(begin) < 1500*time.Millisecond {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if len(p.sem) != 0 {
-		t.Fatalf("%d permits still held; the slow jobs should have answered", len(p.sem))
+	if len(p.Sem) != 0 {
+		t.Fatalf("%d permits still held; the slow jobs should have answered", len(p.Sem))
 	}
-	p.mu.Lock()
-	sent := p.retireSent
-	p.mu.Unlock()
-	if sent || p.exited() {
-		t.Fatalf("a worker that answered was retired (signal %v, exited %v)", sent, p.exited())
+	p.Mu.Lock()
+	sent := p.RetireSent
+	p.Mu.Unlock()
+	if sent || p.Exited() {
+		t.Fatalf("a worker that answered was retired (signal %v, exited %v)", sent, p.Exited())
 	}
 	if h.starts.Load() != 1 {
 		t.Fatalf("starts = %d; the slow worker was replaced", h.starts.Load())
@@ -1169,8 +1170,8 @@ func TestSupervise_LivenessBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if s.policy.StartTimeout != defaultStartTimeout || s.policy.StallTimeout != defaultStallTimeout {
-		t.Fatalf("zero timeouts resolved to %v, %v; want the documented defaults", s.policy.StartTimeout, s.policy.StallTimeout)
+	if s.Policy.StartTimeout != defaultStartTimeout || s.Policy.StallTimeout != defaultStallTimeout {
+		t.Fatalf("zero timeouts resolved to %v, %v; want the documented defaults", s.Policy.StartTimeout, s.Policy.StallTimeout)
 	}
 }
 
@@ -1247,18 +1248,18 @@ func TestSupervisor_RetireKillsWorkerGroup(t *testing.T) {
 			h.forkSleep = filepath.Join(t.TempDir(), "helper.pid")
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			g, err := h.s.ensure(ctx)
+			g, err := h.s.Ensure(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
 			helper := helperPID(t, h.forkSleep)
 			if tc.kill {
-				if err := syscall.Kill(g.proc.cmd.Process.Pid, syscall.SIGKILL); err != nil {
+				if err := syscall.Kill(g.Proc.Cmd.Process.Pid, syscall.SIGKILL); err != nil {
 					t.Fatal(err)
 				}
 			}
 			select {
-			case <-g.settled:
+			case <-g.Settled:
 			case <-time.After(10 * time.Second):
 				t.Fatal("generation was never retired")
 			}
@@ -1277,24 +1278,24 @@ func TestSupervisor_RetireKillsWorkerGroupWhenTheReapWinsTheRace(t *testing.T) {
 	h.forkSleep = filepath.Join(t.TempDir(), "helper.pid")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	g, err := h.s.ensure(ctx)
+	g, err := h.s.Ensure(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	helper := helperPID(t, h.forkSleep)
 	gate := func() {
 		select {
-		case <-g.proc.procExited:
+		case <-g.Proc.ProcExited:
 		case <-time.After(10 * time.Second):
 			t.Error("the worker was not reaped within 10s of its protocol stream ending")
 		}
 	}
-	g.proc.killGate.Store(&gate)
-	if err := syscall.Kill(g.proc.cmd.Process.Pid, syscall.SIGKILL); err != nil {
+	g.Proc.KillGate.Store(&gate)
+	if err := syscall.Kill(g.Proc.Cmd.Process.Pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case <-g.settled:
+	case <-g.Settled:
 	case <-time.After(10 * time.Second):
 		t.Fatal("generation was never retired")
 	}
@@ -1337,12 +1338,12 @@ func TestProc_CloseBudgetKillsGroupWhenTheReapWinsTheRace(t *testing.T) {
 	helper := helperPID(t, path)
 	gate := func() {
 		select {
-		case <-p.procExited:
+		case <-p.ProcExited:
 		case <-time.After(10 * time.Second):
 			t.Error("the worker was not reaped within 10s of its protocol stream failing")
 		}
 	}
-	p.killGate.Store(&gate)
+	p.KillGate.Store(&gate)
 	err = p.close(300 * time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "killed") {
 		t.Fatalf("close = %v; a worker that ignores stdin EOF must be killed at the budget", err)
@@ -1441,14 +1442,14 @@ func TestSupervisor_CrashPlusFailingReplacementSpendsOneRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := func() *generation {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.live
+		s.Mu.Lock()
+		defer s.Mu.Unlock()
+		return s.Live
 	}()
-	if err := syscall.Kill(g.proc.cmd.Process.Pid, syscall.SIGKILL); err != nil {
+	if err := syscall.Kill(g.Proc.Cmd.Process.Pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
-	<-g.settled
+	<-g.Settled
 	if got := s.restartsInWindow(); got != 1 {
 		t.Fatalf("restarts charged after the crash = %d; want 1", got)
 	}
@@ -1474,9 +1475,9 @@ func TestSupervisor_CrashPlusFailingReplacementSpendsOneRestart(t *testing.T) {
 }
 
 func (s *Supervisor) restartsInWindow() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.inWindowLocked(time.Now())
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	return s.InWindowLocked(time.Now())
 }
 
 func TestSupervisor_DieAfterHelloIsNotRespawnedUntilCalled(t *testing.T) {
@@ -1490,14 +1491,14 @@ func TestSupervisor_DieAfterHelloIsNotRespawnedUntilCalled(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Submit = %v", err)
 		}
-		h.s.mu.Lock()
-		g := h.s.tickets[id].gen
-		h.s.mu.Unlock()
+		h.s.Mu.Lock()
+		g := h.s.Tickets[id].Gen
+		h.s.Mu.Unlock()
 		if _, err := h.s.Wait(ctx, id); err == nil {
 			t.Fatal("Wait = nil; the worker exits without answering")
 		}
 		select {
-		case <-g.settled:
+		case <-g.Settled:
 		case <-time.After(10 * time.Second):
 			t.Fatal("generation never settled")
 		}
@@ -1579,14 +1580,14 @@ func TestSupervisor_SubmitOnDyingGeneration(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = s.Close() })
-			g, err := s.ensure(ctx)
+			g, err := s.Ensure(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := syscall.Kill(g.proc.cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			if err := syscall.Kill(g.Proc.Cmd.Process.Pid, syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
-			<-g.proc.procExited // the generation has died; the caller still holds it
+			<-g.Proc.ProcExited // the generation has died; the caller still holds it
 
 			id, err := s.submitVia(ctx, []byte{0, 0x42}, g)
 			switch {
@@ -1622,7 +1623,7 @@ func TestSupervisor_SubmitOnDyingGeneration(t *testing.T) {
 func TestSupervisedRefusal_DropsTheCloseAdvice(t *testing.T) {
 	for _, in := range []error{
 		workerExitError(nil, nil),
-		(&Proc{poisoned: true}).refusalLocked(),
+		(&Proc{Proc: &ipccore.Proc{Poisoned: true}}).RefusalLocked(),
 	} {
 		if !strings.Contains(in.Error(), "Close it") {
 			t.Fatalf("fixture error %q has no Close advice to remove", in)
@@ -1965,9 +1966,9 @@ func TestSupervisor_RestartBackoff(t *testing.T) {
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("factory calls = %d; want 1", got)
 		}
-		s.mu.Lock()
-		restarts := len(s.restarts)
-		s.mu.Unlock()
+		s.Mu.Lock()
+		restarts := len(s.Restarts)
+		s.Mu.Unlock()
 		if restarts != 1 {
 			t.Fatalf("restarts recorded = %d; want 1 (cancelled backoff must not spend a restart)", restarts)
 		}

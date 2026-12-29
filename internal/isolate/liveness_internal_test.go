@@ -82,16 +82,16 @@ func holdAndWaitStats(t *testing.T, c Caller, stats func() gusset.AllocStats, ba
 }
 
 func liveProc(s *Supervisor) *Proc {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.live.proc
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	return &Proc{Proc: s.Live.Proc}
 }
 
 // pingInFlight reports whether a control exchange is under way.
 func pingInFlight(p *Proc) bool {
-	tr := p.transport.(*pipeTransport)
-	if tr.ctrlMu.TryLock() {
-		tr.ctrlMu.Unlock()
+	tr := p.Transport.(*pipeTransport)
+	if tr.CtrlMu.TryLock() {
+		tr.CtrlMu.Unlock()
 		return false
 	}
 	return true
@@ -100,7 +100,7 @@ func pingInFlight(p *Proc) bool {
 func assertSameGeneration(t *testing.T, h *supHarness, p *Proc, pid int) {
 	t.Helper()
 	if got := h.echo(); got != pid {
-		t.Fatalf("pid %d after the pause; want the same worker %d (retire cause %q)", got, pid, p.retireReason())
+		t.Fatalf("pid %d after the pause; want the same worker %d (retire cause %q)", got, pid, p.RetireReason())
 	}
 	if n := h.starts.Load(); n != 1 {
 		t.Fatalf("starts = %d; want 1", n)
@@ -160,7 +160,7 @@ func TestAllocStats_BoundedWhileAHeartbeatIsBlocked(t *testing.T) {
 // releases a ping that never got its answer.
 func TestAllocStats_BareProcSurvivesAPauseAndCloseReleasesThePing(t *testing.T) {
 	p := startWorker(t)
-	pid := p.cmd.Process.Pid
+	pid := p.Cmd.Process.Pid
 	base := timedStats(t, p)
 
 	thaw := freeze(t, pid)
@@ -176,7 +176,7 @@ func TestAllocStats_BareProcSurvivesAPauseAndCloseReleasesThePing(t *testing.T) 
 	closed := make(chan error, 1)
 	go func() { closed <- p.close(2 * time.Second) }()
 	select {
-	case <-p.ctrlDone: // well before the close budget kills the worker
+	case <-p.CtrlDone: // well before the close budget kills the worker
 	case <-time.After(time.Second):
 		t.Fatal("Close did not release the ping in flight")
 	}
@@ -236,7 +236,7 @@ func TestHeartbeat_ExpiredJobNobodyCancelledIsNotRetired(t *testing.T) {
 			after := tc.giveUp(t, h, id)
 
 			time.Sleep(deadline + 4*stall)
-			if got := len(p.sem); got == 0 {
+			if got := len(p.Sem); got == 0 {
 				t.Fatal("the slow job already finished or its worker is gone; it must outlive StallTimeout")
 			}
 			assertSameGeneration(t, h, p, pid)
@@ -267,17 +267,17 @@ func TestHeartbeat_WorkerBlockedOnALargeResponseIsNotRetired(t *testing.T) {
 		ids[i] = id
 	}
 
-	// The reader needs p.mu to deliver the first frame, so holding it leaves
+	// The reader needs p.Mu to deliver the first frame, so holding it leaves
 	// the second one half-written in a full pipe.
-	p.mu.Lock()
+	p.Mu.Lock()
 	pending := 0
-	for _, tk := range p.tickets {
-		if tk.res == nil {
+	for _, tk := range p.Tickets {
+		if tk.Res == nil {
 			pending++
 		}
 	}
 	time.Sleep(500*time.Millisecond + 4*stall)
-	p.mu.Unlock()
+	p.Mu.Unlock()
 	if pending != len(ids) {
 		t.Fatalf("%d tickets unanswered when the reader was stalled; want %d", pending, len(ids))
 	}
@@ -302,7 +302,7 @@ func TestHeartbeat_CancelDelayedByABusyPipeStillRetiresTheWedge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
-	writeMu := p.transport.(*pipeTransport).writeMu
+	writeMu := p.Transport.(*pipeTransport).WriteMu
 	writeMu <- struct{}{}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
@@ -313,9 +313,9 @@ func TestHeartbeat_CancelDelayedByABusyPipeStillRetiresTheWedge(t *testing.T) {
 	<-writeMu
 
 	sent := func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.retireSent
+		p.Mu.Lock()
+		defer p.Mu.Unlock()
+		return p.RetireSent
 	}
 	for deadline := time.Now().Add(3 * time.Second); !sent(); {
 		if time.Now().After(deadline) {
@@ -323,7 +323,7 @@ func TestHeartbeat_CancelDelayedByABusyPipeStillRetiresTheWedge(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := p.retireReason(); got != "unresponsive" {
+	if got := p.RetireReason(); got != "unresponsive" {
 		t.Fatalf("retire cause = %q; want unresponsive", got)
 	}
 	if got := h.echo(); got == pid {

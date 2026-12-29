@@ -4,14 +4,14 @@
 
 | Entity | Defined in | Notes |
 | :--- | :--- | :--- |
-| `request` | `internal/isolate/wire.go` | Operation (`submit`, `cancel`), ticket id, input bytes, relative timeout in nanoseconds, optional opcode, optional 24-byte trace carrier with a W3C trace-flags byte. |
-| `response` | `internal/isolate/wire.go` | Either a hello (version and pool size) or a result (ticket id, output bytes, error). |
-| `wireError` | `internal/isolate/wire.go` | A `*gusset.Error` crosses as code, FFI kind, domain code, message, file and line; other errors cross as a kind (`closed`, `shutdown`, `shutdown_incomplete`, `deadline`, `canceled`, `other`) plus text. Both carry the tags of every exported sentinel they matched, so `errors.Is` works on the host without reading the message. |
-| `ctrlPing`, `ctrlPong` | `internal/isolate/wire.go` | Heartbeat pair on the control pipes. The pong echoes the sequence number and carries the worker's `AllocStats` and the age of the oldest job still running after a host cancel. |
-| `Transport` | `internal/isolate/transport.go` | Frame I/O and pings behind an interface; `pipeTransport` is the only production implementation. |
-| `Proc` | `internal/isolate/proc.go` | Host side of one worker. Methods `Call`, `Submit`, `Wait`, `Discard`, `Close`, `AllocStats`; poison-on-death. |
-| `Supervisor`, `Policy` | `internal/isolate/supervisor.go` | `Policy` carries `MaxRestarts`, `Window`, `StartTimeout`, `StallTimeout`, `MaxInputBytes`, `InitialBackoff`, `MaxBackoff`. `DefaultPolicy` is 3 restarts in one minute. |
-| `Caller` | `internal/isolate/` | The five-method interface shared by the in-process handle and `*Proc`, used by the parity tests. |
+| `request` | `internal/ipccore/wire.go` (aliased in `internal/isolate/wire.go`) | Operation (`submit`, `cancel`), ticket id, input bytes, relative timeout in nanoseconds, optional opcode, optional 24-byte trace carrier with a W3C trace-flags byte. |
+| `response` | `internal/ipccore/wire.go` (aliased in `internal/isolate/wire.go`) | Either a hello (version and pool size) or a result (ticket id, output bytes, error). |
+| `wireError` | `internal/ipccore/wire.go` (aliased in `internal/isolate/wire.go`) | A `*gusset.Error` crosses as code, FFI kind, domain code, message, file and line; other errors cross as a kind (`closed`, `shutdown`, `shutdown_incomplete`, `deadline`, `canceled`, `other`) plus text. Both carry the tags of every exported sentinel they matched, so `errors.Is` works on the host without reading the message. |
+| `ctrlPing`, `ctrlPong` | `internal/ipccore/wire.go` (aliased in `internal/isolate/wire.go`) | Heartbeat pair on the control pipes. The pong echoes the sequence number and carries the worker's `AllocStats` and the age of the oldest job still running after a host cancel. |
+| `Transport` | `internal/ipccore/transport.go` (aliased in `internal/isolate/transport.go`) | Frame I/O and pings behind an interface; `PipeTransport` (`pipeTransport`) is the only production implementation. |
+| `Proc` | `internal/ipccore/proc.go` (wrapped by `internal/isolate/proc.go` and `ipc/proc.go`) | Host side of one worker. Methods `Call`, `Submit`, `Wait`, `Discard`, `Close`, `AllocStats`; poison-on-death. |
+| `Supervisor`, `Policy` | `internal/ipccore/supervisor.go` (wrapped by `internal/isolate/supervisor.go` and `ipc/supervisor.go`) | `Policy` carries `MaxRestarts`, `Window`, `StartTimeout`, `StallTimeout`, `MaxInputBytes`, `InitialBackoff`, `MaxBackoff`. `DefaultPolicy` is 3 restarts in one minute. |
+| `Caller` | `internal/ipccore/serve.go` (aliased in `internal/isolate/` and `ipc/`) | The five-method interface shared by the in-process handle and `*Proc`, used by the parity tests. |
 
 ## 2. Invariants
 

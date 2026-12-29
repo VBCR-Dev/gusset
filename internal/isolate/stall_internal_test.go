@@ -5,39 +5,41 @@ package isolate
 import (
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/gusset/internal/ipccore"
 )
 
 // stallProc is a Proc with only what judgeStallLocked reads: a supervisor
 // signal, a stall bound and a two-permit pool. No worker runs.
 func stallProc(stall time.Duration) *Proc {
-	return &Proc{
-		sem:     make(chan struct{}, 2),
-		tickets: make(map[uint64]*ticketState),
-		retire:  make(chan struct{}, 1),
-		stall:   stall,
-	}
+	return &Proc{Proc: &ipccore.Proc{
+		Sem:     make(chan struct{}, 2),
+		Tickets: make(map[uint64]*ticketState),
+		Retire:  make(chan struct{}, 1),
+		Stall:   stall,
+	}}
 }
 
 // strand records a ticket whose caller gave up and sent the cancel frame,
 // then runs the judgement as Wait does after abandoning it.
 func (p *Proc) strand(id uint64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.tickets[id] = &ticketState{cancelled: true}
-	p.judgeStallLocked()
+	p.Mu.Lock()
+	defer p.Mu.Unlock()
+	p.Tickets[id] = &ticketState{Cancelled: true}
+	p.JudgeStallLocked()
 }
 
 // answer delivers a frame for a stranded ticket, as the reader does.
 func (p *Proc) answer(id uint64) {
-	p.mu.Lock()
-	delete(p.tickets, id)
-	p.mu.Unlock()
-	p.frames.Add(1)
+	p.Mu.Lock()
+	delete(p.Tickets, id)
+	p.Mu.Unlock()
+	p.Frames.Add(1)
 }
 
 func retired(p *Proc, within time.Duration) bool {
 	select {
-	case <-p.retire:
+	case <-p.Retire:
 		return true
 	case <-time.After(within):
 		return false
@@ -59,12 +61,12 @@ func TestStall_StrandedAgainInsideTheWindowIsStillRetired(t *testing.T) {
 	p.strand(3) // ...and the next one wedges, while the timer is still pending
 
 	if !retired(p, 20*stall) {
-		p.mu.Lock()
-		armed, stalled := p.stallArmed, p.stalledLocked()
-		p.mu.Unlock()
+		p.Mu.Lock()
+		armed, stalled := p.StallArmed, p.StalledLocked()
+		p.Mu.Unlock()
 		t.Fatalf("not retired %v after the permits were stranded again (stall %v); stalled=%v armed=%v", 20*stall, stall, stalled, armed)
 	}
-	if got := p.retireReason(); got != "unresponsive" {
+	if got := p.RetireReason(); got != "unresponsive" {
 		t.Fatalf("retire cause = %q; want unresponsive", got)
 	}
 }
@@ -83,9 +85,9 @@ func TestStall_AnsweredInsideTheWindowIsNotRetired(t *testing.T) {
 	if retired(p, 6*stall) {
 		t.Fatal("a generation that answered and has a free permit was retired")
 	}
-	p.mu.Lock()
-	armed := p.stallArmed
-	p.mu.Unlock()
+	p.Mu.Lock()
+	armed := p.StallArmed
+	p.Mu.Unlock()
 	if armed {
 		t.Fatal("the judgement is still armed with a permit free")
 	}
@@ -112,17 +114,17 @@ func TestStall_ProgressEveryWindowIsNotRetired(t *testing.T) {
 
 func TestStall_CloseStopsArmedTimerImmediately(t *testing.T) {
 	p := stallProc(time.Hour)
-	p.readerDone = make(chan struct{})
-	close(p.readerDone)
-	p.closeDone = make(chan struct{})
+	p.ReaderDone = make(chan struct{})
+	close(p.ReaderDone)
+	p.CloseDone = make(chan struct{})
 
 	p.strand(1)
 	p.strand(2)
 
-	p.mu.Lock()
-	timerBefore := p.stallTimer
-	armedBefore := p.stallArmed
-	p.mu.Unlock()
+	p.Mu.Lock()
+	timerBefore := p.StallTimer
+	armedBefore := p.StallArmed
+	p.Mu.Unlock()
 	if timerBefore == nil || !armedBefore {
 		t.Fatalf("expected armed stallTimer before Close; timer=%v armed=%v", timerBefore, armedBefore)
 	}
@@ -131,10 +133,10 @@ func TestStall_CloseStopsArmedTimerImmediately(t *testing.T) {
 		t.Fatalf("Proc.Close = %v", err)
 	}
 
-	p.mu.Lock()
-	timerAfter := p.stallTimer
-	armedAfter := p.stallArmed
-	p.mu.Unlock()
+	p.Mu.Lock()
+	timerAfter := p.StallTimer
+	armedAfter := p.StallArmed
+	p.Mu.Unlock()
 	if timerAfter != nil || armedAfter {
 		t.Fatalf("expected stallTimer nil and stallArmed false after Close; timer=%v armed=%v", timerAfter, armedAfter)
 	}
@@ -148,15 +150,15 @@ func TestStall_NotifyRetireStopsArmedTimer(t *testing.T) {
 	p.strand(1)
 	p.strand(2)
 
-	p.mu.Lock()
-	if p.stallTimer == nil {
-		p.mu.Unlock()
+	p.Mu.Lock()
+	if p.StallTimer == nil {
+		p.Mu.Unlock()
 		t.Fatal("expected armed stallTimer before retirement")
 	}
-	p.notifyRetireLocked("engine poison")
-	timerAfter := p.stallTimer
-	armedAfter := p.stallArmed
-	p.mu.Unlock()
+	p.NotifyRetireLocked("engine poison")
+	timerAfter := p.StallTimer
+	armedAfter := p.StallArmed
+	p.Mu.Unlock()
 
 	if timerAfter != nil || armedAfter {
 		t.Fatalf("expected stallTimer nil and stallArmed false after notifyRetireLocked; timer=%v armed=%v", timerAfter, armedAfter)

@@ -26,6 +26,7 @@ import (
 	"github.com/bharathvbcr/gusset"
 	"github.com/bharathvbcr/gusset/internal/ffi"
 	"github.com/bharathvbcr/gusset/internal/hostprobe"
+	"github.com/bharathvbcr/gusset/internal/ipccore"
 )
 
 // workerEnv makes the test binary the worker: TestMain runs Serve on its own
@@ -1058,8 +1059,8 @@ func TestReadFrame_PropagatesFinalChunkReadError(t *testing.T) {
 	if !errors.As(err, &fe) {
 		t.Fatalf("readFrame error %T is not *frameError", err)
 	}
-	if !bytes.Equal(fe.consumed, raw.Bytes()) {
-		t.Fatalf("frameError.consumed = %q; want %q", fe.consumed, raw.Bytes())
+	if !bytes.Equal(fe.Consumed, raw.Bytes()) {
+		t.Fatalf("frameError.consumed = %q; want %q", fe.Consumed, raw.Bytes())
 	}
 	if got.ID != 0 || got.Op != "" {
 		t.Fatalf("readFrame unmarshaled into v despite read error: %+v", got)
@@ -1114,7 +1115,7 @@ func TestWireError_KeepsErrorsIs(t *testing.T) {
 		{gusset.ErrShutdown, []error{gusset.ErrShutdown}},
 		{gusset.ErrShutdownIncomplete, []error{gusset.ErrShutdownIncomplete}},
 	} {
-		got := encodeError(tc.err).decode()
+		got := encodeError(tc.err).Decode()
 		if got.Error() != tc.err.Error() {
 			t.Errorf("text %q became %q", tc.err, got)
 		}
@@ -1140,7 +1141,7 @@ func TestWireError_KeepsErrorsIs(t *testing.T) {
 		"gusset runtime is shutting down",
 		"shutdown drain budget expired with work in flight",
 	} {
-		got := encodeError(&gusset.Error{Code: gusset.ErrGeneric.Code, Msg: msg}).decode()
+		got := encodeError(&gusset.Error{Code: gusset.ErrGeneric.Code, Msg: msg}).Decode()
 		if !errors.Is(got, gusset.ErrGeneric) {
 			t.Errorf("spoofed %q lost ErrGeneric match: %v", msg, got)
 		}
@@ -1322,7 +1323,7 @@ func TestClose_BoundedWhileAWriterIsBlockedOnAFullStdin(t *testing.T) {
 	go func() {
 		in := make([]byte, inProcInlineLimit)
 		for id := uint64(1); ; id++ {
-			if err := p.send(context.Background(), &request{Op: opSubmit, ID: id, In: in}); err != nil {
+			if err := p.SendFrame(context.Background(), &request{Op: opSubmit, ID: id, In: in}); err != nil {
 				writer <- err
 				return
 			}
@@ -1365,7 +1366,7 @@ func blockOnFullStdin(t *testing.T, p *Proc) <-chan struct{} {
 		defer close(done)
 		in := make([]byte, inProcInlineLimit)
 		for id := uint64(1); ; id++ {
-			if err := p.send(context.Background(), &request{Op: opSubmit, ID: id, In: in}); err != nil {
+			if err := p.SendFrame(context.Background(), &request{Op: opSubmit, ID: id, In: in}); err != nil {
 				return
 			}
 		}
@@ -1406,11 +1407,11 @@ func TestProc_FullStdinSubmitHonorsDeadline(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Submit = %v; want DeadlineExceeded", err)
 	}
-	p.mu.Lock()
-	poisoned := p.poisoned
-	p.mu.Unlock()
-	if !poisoned && len(p.sem) != 0 {
-		t.Fatalf("permit leaked: sem len %d and the Proc is not poisoned", len(p.sem))
+	p.Mu.Lock()
+	poisoned := p.Poisoned
+	p.Mu.Unlock()
+	if !poisoned && len(p.Sem) != 0 {
+		t.Fatalf("permit leaked: sem len %d and the Proc is not poisoned", len(p.Sem))
 	}
 	select {
 	case <-blocked:
@@ -1466,7 +1467,7 @@ func TestProc_WaitReturnsWhileSendBlocked(t *testing.T) {
 // pipe stays full and writeMu stays free: nothing is left blocked in send.
 func fillStdin(t *testing.T, p *Proc) {
 	t.Helper()
-	stdin := p.transport.(*pipeTransport).stdin
+	stdin := p.Transport.(*pipeTransport).Stdin
 	buf := bytes.Repeat([]byte{'x'}, 256<<10)
 	if err := stdin.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
@@ -1506,14 +1507,14 @@ func TestProc_SubmitWriteOnFullPipeHonorsDeadline(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Submit = %v; want DeadlineExceeded", err)
 	}
-	p.mu.Lock()
-	poisoned := p.poisoned
-	p.mu.Unlock()
+	p.Mu.Lock()
+	poisoned := p.Poisoned
+	p.Mu.Unlock()
 	if !poisoned {
 		t.Fatal("a deadline during the write did not poison the Proc")
 	}
-	if len(p.sem) != 0 {
-		t.Fatalf("permit leaked: sem len %d", len(p.sem))
+	if len(p.Sem) != 0 {
+		t.Fatalf("permit leaked: sem len %d", len(p.Sem))
 	}
 }
 
@@ -1532,7 +1533,7 @@ func TestProc_ExternalKillWithGrandchildPoisonsQuickly(t *testing.T) {
 		waited <- err
 	}()
 	time.Sleep(50 * time.Millisecond)
-	if err := syscall.Kill(p.cmd.Process.Pid, syscall.SIGKILL); err != nil {
+	if err := syscall.Kill(p.Cmd.Process.Pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
 	killed := time.Now()
@@ -1570,9 +1571,9 @@ func TestProc_ProtocolFDIsCloseOnExec(t *testing.T) {
 		_, last = p.Submit(ctx, []byte{0})
 		cancel()
 		if errors.Is(last, gusset.ErrPoisoned) {
-			p.mu.Lock()
-			waitErr := p.waitErr
-			p.mu.Unlock()
+			p.Mu.Lock()
+			waitErr := p.WaitErr
+			p.Mu.Unlock()
 			if waitErr != nil {
 				t.Fatalf("worker exit %v; the protocol fd was still open in the child, or the probe failed", waitErr)
 			}
@@ -1722,13 +1723,13 @@ func TestWait_DuringCloseIsErrClosed(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		p.mu.Lock()
-		closed := p.closed
+		p.Mu.Lock()
+		closed := p.Closed
 		abandoned := false
-		if tkt := p.tickets[ticket]; tkt != nil {
-			abandoned = tkt.abandoned
+		if tkt := p.Tickets[ticket]; tkt != nil {
+			abandoned = tkt.Abandoned
 		}
-		p.mu.Unlock()
+		p.Mu.Unlock()
 		if closed && abandoned {
 			break
 		}
@@ -1763,15 +1764,15 @@ func TestProc_CancelSendDoesNotPinTheWriteLock(t *testing.T) {
 	}
 	fillStdin(t, p)
 
-	p.mu.Lock()
+	p.Mu.Lock()
 	ids := make([]uint64, 0, 20)
 	ids = append(ids, ticket)
 	for n := 0; len(ids) < 20; n++ {
 		id := uint64(10_000 + n)
-		p.tickets[id] = &ticketState{}
+		p.Tickets[id] = &ticketState{}
 		ids = append(ids, id)
 	}
-	p.mu.Unlock()
+	p.Mu.Unlock()
 
 	before := runtime.NumGoroutine()
 	for _, id := range ids {
@@ -1802,11 +1803,11 @@ func TestProc_CancelSendDoesNotPinTheWriteLock(t *testing.T) {
 		t.Fatal("Submit blocked; a cancel send is holding writeMu with no deadline")
 	}
 	subCancel()
-	p.mu.Lock()
-	poisoned := p.poisoned
-	p.mu.Unlock()
+	p.Mu.Lock()
+	poisoned := p.Poisoned
+	p.Mu.Unlock()
 	if !poisoned {
-		writeMu := p.transport.(*pipeTransport).writeMu
+		writeMu := p.Transport.(*pipeTransport).WriteMu
 		select {
 		case writeMu <- struct{}{}:
 			<-writeMu
@@ -1853,12 +1854,12 @@ func waitStored(t *testing.T, p *Proc, ticket uint64) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		p.mu.Lock()
+		p.Mu.Lock()
 		stored := false
-		if tk := p.tickets[ticket]; tk != nil {
-			stored = tk.res != nil
+		if tk := p.Tickets[ticket]; tk != nil {
+			stored = tk.Res != nil
 		}
-		p.mu.Unlock()
+		p.Mu.Unlock()
 		if stored {
 			return
 		}
@@ -1886,11 +1887,11 @@ func TestProc_StoredResultSurvivesWorkerDeath(t *testing.T) {
 	}
 	waitStored(t, p, ticket)
 	waitStored(t, p, kept)
-	if err := syscall.Kill(p.cmd.Process.Pid, syscall.SIGKILL); err != nil {
+	if err := syscall.Kill(p.Cmd.Process.Pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case <-p.readerDone:
+	case <-p.ReaderDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("the reader did not latch the worker dead within 3s of SIGKILL")
 	}
@@ -1907,16 +1908,16 @@ func TestProc_StoredResultSurvivesWorkerDeath(t *testing.T) {
 	if _, err := p.Submit(ctx, []byte{0}); !errors.Is(err, gusset.ErrPoisoned) {
 		t.Fatalf("Submit after the worker died = %v; want ErrPoisoned", err)
 	}
-	if n := len(p.sem); n != 0 {
+	if n := len(p.Sem); n != 0 {
 		t.Fatalf("%d permits held after both results were stored", n)
 	}
 	// Close drops the result nobody collected.
 	if err := p.close(time.Second); err != nil {
 		t.Fatalf("close = %v", err)
 	}
-	p.mu.Lock()
-	left := len(p.tickets)
-	p.mu.Unlock()
+	p.Mu.Lock()
+	left := len(p.Tickets)
+	p.Mu.Unlock()
 	if left != 0 {
 		t.Fatalf("%d tickets still held after Close", left)
 	}
@@ -1928,17 +1929,17 @@ func TestProc_StoredResultSurvivesWorkerDeath(t *testing.T) {
 // to latch, which the drain window delays.
 func TestProc_SubmitAfterExitIsRefusedBeforeTheDrainEnds(t *testing.T) {
 	p := startWorkerMode(t, "grandchild") // the grandchild holds the protocol write end
-	if err := syscall.Kill(p.cmd.Process.Pid, syscall.SIGKILL); err != nil {
+	if err := syscall.Kill(p.Cmd.Process.Pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case <-p.procExited:
+	case <-p.ProcExited:
 	case <-time.After(3 * time.Second):
 		t.Fatal("the worker was not reaped within 3s of SIGKILL")
 	}
 	_, err := p.Submit(context.Background(), []byte{0})
 	select {
-	case <-p.readerDone:
+	case <-p.ReaderDone:
 		t.Fatalf("Submit = %v returned only after the reader latched; want an immediate refusal", err)
 	default:
 	}
@@ -1978,7 +1979,7 @@ func TestRead_StickyDeadlineKeepsAQueuedFrame(t *testing.T) {
 	if !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("first read = %v; want a deadline with the frame still queued", err)
 	}
-	src := &streamSrc{r: pr}
+	src := &streamSrc{R: pr}
 	br = detachBufio(br, src)
 	if err := pr.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
@@ -2010,28 +2011,28 @@ func TestRead_PastDeadlineWithNothingConsumedStillProbes(t *testing.T) {
 	if err := pr.SetReadDeadline(time.Unix(1, 0)); err != nil {
 		t.Fatal(err)
 	}
-	p := &Proc{
-		transport:  newPipeTransport(nil, pr, bufio.NewReader(pr), nil, nil),
-		sem:        make(chan struct{}, 1),
-		tickets:    make(map[uint64]*ticketState, 1),
-		readerDone: make(chan struct{}),
-		procExited: make(chan struct{}),
-	}
-	close(p.procExited)
+	p := &Proc{Proc: &ipccore.Proc{
+		Transport:  newPipeTransport(nil, pr, bufio.NewReader(pr), nil, nil),
+		Sem:        make(chan struct{}, 1),
+		Tickets:    make(map[uint64]*ticketState, 1),
+		ReaderDone: make(chan struct{}),
+		ProcExited: make(chan struct{}),
+	}}
+	close(p.ProcExited)
 	waiter := make(chan result, 1)
-	p.tickets[7] = &ticketState{waiter: waiter}
-	p.sem <- struct{}{}
-	go p.read()
+	p.Tickets[7] = &ticketState{Waiter: waiter}
+	p.Sem <- struct{}{}
+	go p.ReadLoop()
 
 	select {
-	case <-p.readerDone:
+	case <-p.ReaderDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("read did not finish")
 	}
 	select {
 	case got := <-waiter:
-		if got.err != nil || !bytes.Equal(got.out, payload) {
-			t.Fatalf("waiter = out %x err %v; want %x", got.out, got.err, payload)
+		if got.Err != nil || !bytes.Equal(got.Out, payload) {
+			t.Fatalf("waiter = out %x err %v; want %x", got.Out, got.Err, payload)
 		}
 	default:
 		t.Fatal("waiter received nothing")
@@ -2143,14 +2144,14 @@ func TestRead_SteadyFramesAfterTheProbeAreAllDelivered(t *testing.T) {
 // about 0.8 of a probe in the stream.
 func stalledNotLost(payloads [][]byte, got []result, begin time.Time, starts []time.Time, doneAt time.Time) (stall, note string) {
 	delivered := 0
-	for delivered < len(payloads) && got[delivered].err == nil && bytes.Equal(got[delivered].out, payloads[delivered]) {
+	for delivered < len(payloads) && got[delivered].Err == nil && bytes.Equal(got[delivered].Out, payloads[delivered]) {
 		delivered++
 	}
 	if delivered == len(payloads) {
 		return "", ""
 	}
 	for _, r := range got[delivered:] {
-		if r.err == nil {
+		if r.Err == nil {
 			return "", "a ticket was answered with the wrong bytes; that is not a timing outcome"
 		}
 	}
@@ -2201,37 +2202,37 @@ func TestDrain_SteadyFramesAfterTheWorkerExitsAreAllDelivered(t *testing.T) {
 		_ = pr.Close()
 		_ = pw.Close()
 	})
-	p := &Proc{
-		cmd:        cmd,
-		transport:  newPipeTransport(nil, pr, bufio.NewReader(pr), nil, nil),
-		sem:        make(chan struct{}, len(payloads)),
-		tickets:    make(map[uint64]*ticketState, len(payloads)),
-		readerDone: make(chan struct{}),
-		procExited: make(chan struct{}),
-	}
+	p := &Proc{Proc: &ipccore.Proc{
+		Cmd:        cmd,
+		Transport:  newPipeTransport(nil, pr, bufio.NewReader(pr), nil, nil),
+		Sem:        make(chan struct{}, len(payloads)),
+		Tickets:    make(map[uint64]*ticketState, len(payloads)),
+		ReaderDone: make(chan struct{}),
+		ProcExited: make(chan struct{}),
+	}}
 	waiters := make([]chan result, len(payloads))
 	for i := range payloads {
 		ch := make(chan result, 1)
 		waiters[i] = ch
-		p.tickets[uint64(i+1)] = &ticketState{waiter: ch}
-		p.sem <- struct{}{}
+		p.Tickets[uint64(i+1)] = &ticketState{Waiter: ch}
+		p.Sem <- struct{}{}
 	}
-	go p.waitProc()
-	go p.read()
+	go p.WaitProc()
+	go p.ReadLoop()
 	select {
-	case <-p.procExited:
+	case <-p.ProcExited:
 	case <-time.After(3 * time.Second):
 		t.Fatal("the worker was not reaped")
 	}
 	go writeFramesSteadily(pw, payloads, gap)
 	select {
-	case <-p.readerDone:
+	case <-p.ReaderDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("read did not finish")
 	}
-	p.mu.Lock()
-	dead := p.dead
-	p.mu.Unlock()
+	p.Mu.Lock()
+	dead := p.Dead
+	p.Mu.Unlock()
 	got := make([]result, len(payloads))
 	for i, ch := range waiters {
 		select {
@@ -2310,7 +2311,7 @@ func queueFramesPastDeadline(t *testing.T, payloads [][]byte, prefix int) (*os.F
 }
 
 // readQueuedFrames runs Proc.read with one buffered waiter per ticket.
-// deliver sends the payload and drops the ticket; cleanup sends p.dead only
+// deliver sends the payload and drops the ticket; cleanup sends p.Dead only
 // while the ticket is still in the map. One slot cannot take both.
 func readQueuedFrames(t *testing.T, pr *os.File, br *bufio.Reader, payloads [][]byte) ([]result, error) {
 	t.Helper()
@@ -2322,32 +2323,32 @@ func readQueuedFrames(t *testing.T, pr *os.File, br *bufio.Reader, payloads [][]
 // test saw the reader finish.
 func readQueuedFramesTimed(t *testing.T, pr *os.File, br *bufio.Reader, payloads [][]byte) ([]result, time.Time, error) {
 	t.Helper()
-	p := &Proc{
-		transport:  newPipeTransport(nil, pr, br, nil, nil),
-		sem:        make(chan struct{}, len(payloads)),
-		tickets:    make(map[uint64]*ticketState, len(payloads)),
-		readerDone: make(chan struct{}),
-		procExited: make(chan struct{}),
-	}
-	close(p.procExited)
+	p := &Proc{Proc: &ipccore.Proc{
+		Transport:  newPipeTransport(nil, pr, br, nil, nil),
+		Sem:        make(chan struct{}, len(payloads)),
+		Tickets:    make(map[uint64]*ticketState, len(payloads)),
+		ReaderDone: make(chan struct{}),
+		ProcExited: make(chan struct{}),
+	}}
+	close(p.ProcExited)
 	waiters := make([]chan result, len(payloads))
 	for i := range payloads {
 		ch := make(chan result, 1)
 		waiters[i] = ch
-		p.tickets[uint64(i+1)] = &ticketState{waiter: ch}
-		p.sem <- struct{}{}
+		p.Tickets[uint64(i+1)] = &ticketState{Waiter: ch}
+		p.Sem <- struct{}{}
 	}
-	go p.read()
+	go p.ReadLoop()
 
 	select {
-	case <-p.readerDone:
+	case <-p.ReaderDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("read did not finish")
 	}
 	doneAt := time.Now()
-	p.mu.Lock()
-	dead := p.dead
-	p.mu.Unlock()
+	p.Mu.Lock()
+	dead := p.Dead
+	p.Mu.Unlock()
 	got := make([]result, len(payloads))
 	for i, ch := range waiters {
 		select {
@@ -2364,9 +2365,9 @@ func assertQueuedPayloads(t *testing.T, payloads [][]byte, dead error, got []res
 	var mismatch []string
 	t.Logf("reader dead=%v", dead)
 	for i, payload := range payloads {
-		t.Logf("ticket %d out=%x err=%v", i+1, got[i].out, got[i].err)
-		if got[i].err != nil || !bytes.Equal(got[i].out, payload) {
-			mismatch = append(mismatch, fmt.Sprintf("ticket %d out=%x err=%v; want %x", i+1, got[i].out, got[i].err, payload))
+		t.Logf("ticket %d out=%x err=%v", i+1, got[i].Out, got[i].Err)
+		if got[i].Err != nil || !bytes.Equal(got[i].Out, payload) {
+			mismatch = append(mismatch, fmt.Sprintf("ticket %d out=%x err=%v; want %x", i+1, got[i].Out, got[i].Err, payload))
 		}
 	}
 	if len(mismatch) > 0 {
@@ -2488,11 +2489,11 @@ func TestRead_EmptyObjectIsDeliveredNotDropped(t *testing.T) {
 			pr, br := queueRawPastDeadline(t, raw.Bytes(), prefix)
 			got, dead := readQueuedIDs(t, pr, br, []uint64{0, 1})
 			t.Logf("reader dead=%v", dead)
-			if got[0].err != nil || len(got[0].out) != 0 {
-				t.Fatalf("empty object out=%x err=%v; want an empty delivery", got[0].out, got[0].err)
+			if got[0].Err != nil || len(got[0].Out) != 0 {
+				t.Fatalf("empty object out=%x err=%v; want an empty delivery", got[0].Out, got[0].Err)
 			}
-			if got[1].err != nil || !bytes.Equal(got[1].out, second) {
-				t.Fatalf("following frame out=%x err=%v; want %x", got[1].out, got[1].err, second)
+			if got[1].Err != nil || !bytes.Equal(got[1].Out, second) {
+				t.Fatalf("following frame out=%x err=%v; want %x", got[1].Out, got[1].Err, second)
 			}
 		})
 	}
@@ -2559,31 +2560,31 @@ func queueRawPastDeadline(t *testing.T, raw []byte, prefix int) (*os.File, *bufi
 // the only record of a payload.
 func readQueuedIDs(t *testing.T, pr *os.File, br *bufio.Reader, ids []uint64) ([]result, error) {
 	t.Helper()
-	p := &Proc{
-		transport:  newPipeTransport(nil, pr, br, nil, nil),
-		sem:        make(chan struct{}, len(ids)),
-		tickets:    make(map[uint64]*ticketState, len(ids)),
-		readerDone: make(chan struct{}),
-		procExited: make(chan struct{}),
-	}
-	close(p.procExited)
+	p := &Proc{Proc: &ipccore.Proc{
+		Transport:  newPipeTransport(nil, pr, br, nil, nil),
+		Sem:        make(chan struct{}, len(ids)),
+		Tickets:    make(map[uint64]*ticketState, len(ids)),
+		ReaderDone: make(chan struct{}),
+		ProcExited: make(chan struct{}),
+	}}
+	close(p.ProcExited)
 	waiters := make([]chan result, len(ids))
 	for i, id := range ids {
 		ch := make(chan result, 1)
 		waiters[i] = ch
-		p.tickets[id] = &ticketState{waiter: ch}
-		p.sem <- struct{}{}
+		p.Tickets[id] = &ticketState{Waiter: ch}
+		p.Sem <- struct{}{}
 	}
-	go p.read()
+	go p.ReadLoop()
 
 	select {
-	case <-p.readerDone:
+	case <-p.ReaderDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("read did not finish")
 	}
-	p.mu.Lock()
-	dead := p.dead
-	p.mu.Unlock()
+	p.Mu.Lock()
+	dead := p.Dead
+	p.Mu.Unlock()
 	got := make([]result, len(ids))
 	for i, ch := range waiters {
 		select {
@@ -2597,9 +2598,9 @@ func readQueuedIDs(t *testing.T, pr *os.File, br *bufio.Reader, ids []uint64) ([
 
 func assertFollowingFrameRefused(t *testing.T, payload []byte, dead error, got result, want string) {
 	t.Helper()
-	t.Logf("reader dead=%v waiter out=%x err=%v", dead, got.out, got.err)
-	if got.err == nil || bytes.Equal(got.out, payload) {
-		t.Fatalf("following frame delivered out=%x err=%v dead=%v", got.out, got.err, dead)
+	t.Logf("reader dead=%v waiter out=%x err=%v", dead, got.Out, got.Err)
+	if got.Err == nil || bytes.Equal(got.Out, payload) {
+		t.Fatalf("following frame delivered out=%x err=%v dead=%v", got.Out, got.Err, dead)
 	}
 	if dead == nil || !strings.Contains(dead.Error(), want) {
 		t.Fatalf("dead = %v; want it to mention %q", dead, want)
