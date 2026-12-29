@@ -128,7 +128,7 @@ func TestBufferWriteAfterRejectedSubmit(t *testing.T) {
 	if err == nil {
 		t.Fatal("Submit with an unknown buffer id succeeded, want a refusal")
 	}
-	if !buf.sealed.Load() {
+	if !buf.isSealed() {
 		t.Fatalf("Submit failed (%v) before reaching the engine", err)
 	}
 

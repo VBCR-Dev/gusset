@@ -106,6 +106,7 @@ type TraceFlagsCarrier interface {
 }
 var ErrBadArg
 var ErrBufferBudget
+var ErrBufferBusy
 var ErrBufferInFlight
 var ErrBufferSealed
 var ErrClosed

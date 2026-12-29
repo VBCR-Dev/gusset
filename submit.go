@@ -261,6 +261,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 		if v.state != s {
 			return 0, errors.New("gusset: buffer belongs to a different handle")
 		}
+		if v.hasActiveWriter() {
+			return 0, ErrBufferBusy
+		}
 		bufferID = v.id
 		if bufferID == 0 {
 			// A Go-heap result buffer (see waitBuffer): no Rust id to pass, so
@@ -413,15 +416,16 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 		return 0, errHandlePoisoned
 	}
 	if buf != nil {
-		buf.sealed.Store(true)
-		if bufferID != 0 {
-			buf.inFlight.Add(1)
+		if !buf.beginSubmit() {
+			s.cgoMu.RUnlock()
+			<-s.sem
+			return 0, ErrBufferBusy
 		}
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
-		if buf != nil && bufferID != 0 {
-			buf.inFlight.Add(-1)
+		if buf != nil {
+			buf.endSubmit()
 		}
 		s.cgoMu.RUnlock()
 		<-s.sem
@@ -442,17 +446,19 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 	if _, done := s.completed[ticket]; done {
 		delete(s.semTickets, ticket)
 		releaseNow = true
-	} else if buf != nil && bufferID != 0 {
-		if s.inFlightIDs == nil {
-			s.inFlightIDs = make(map[uint64]uint64)
-			s.inFlightIDCounts = make(map[uint64]int32)
+	} else if buf != nil {
+		if trackID := buf.trackingID(); trackID != 0 {
+			if s.inFlightIDs == nil {
+				s.inFlightIDs = make(map[uint64]uint64)
+				s.inFlightIDCounts = make(map[uint64]int32)
+			}
+			s.inFlightIDs[ticket] = trackID
+			s.inFlightIDCounts[trackID]++
+			s.hasInFlightIDs.Store(true)
 		}
-		s.inFlightIDs[ticket] = bufferID
-		s.inFlightIDCounts[bufferID]++
-		s.hasInFlightIDs.Store(true)
 	}
-	if buf != nil && bufferID != 0 {
-		buf.inFlight.Add(-1)
+	if buf != nil {
+		buf.endSubmit()
 	}
 	var hasDeferredObs bool
 	var deferredObs pendingObservation

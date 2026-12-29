@@ -122,12 +122,14 @@ type handleState struct {
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
-	// inFlightIDs and inFlightIDCounts track in-flight jobs for Rust-backed
-	// *Buffers by buffer ID (avoiding both *Buffer escape on Submit and any
-	// lock/allocation in NewBuffer or Free).
+	// inFlightIDs and inFlightIDCounts track in-flight jobs for both
+	// Rust-backed *Buffers (by Rust buffer ID, < 1<<62) and Go-backed id==0
+	// *Buffers (by handle-local synthetic key with bit 63 set), avoiding both
+	// *Buffer escape on Submit and any *Buffer retention in handleState maps.
 	inFlightIDs      map[uint64]uint64
 	inFlightIDCounts map[uint64]int32
 	hasInFlightIDs   atomic.Bool
+	nextSynthID      atomic.Uint64
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
@@ -500,6 +502,18 @@ func shutdownCause(ctx context.Context, err error) error {
 		return fmt.Errorf("%w (%v)", ErrShutdown, err)
 	}
 	return err
+}
+
+// syntheticBufIDBit marks handle-local tracking keys for Go-backed (id == 0)
+// buffers in inFlightIDs. Rust buffer IDs are strictly below ID_CEILING (1<<62),
+// so this bit never collides with any Rust buffer ID and is never passed to Rust.
+const syntheticBufIDBit uint64 = 1 << 63
+
+func (s *handleState) nextSyntheticBufID() uint64 {
+	if s == nil {
+		return 0
+	}
+	return syntheticBufIDBit | s.nextSynthID.Add(1)
 }
 
 func (s *handleState) isBufInFlight(id uint64) bool {
