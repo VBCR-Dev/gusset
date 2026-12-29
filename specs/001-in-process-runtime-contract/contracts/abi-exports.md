@@ -1,8 +1,8 @@
-# Contract: Gusset C ABI (ABI layout version 3)
+# Contract: Gusset C ABI (ABI layout version 4)
 
 Source of truth: `internal/ffi/exports.txt` (the export list), `internal/ffi/gusset.h` (the hand-maintained header), `crates/gusset/src/ffi/` (the implementation). `tests/rust/exports_match.rs` diffs the built archive's symbol table against the list; `tests/rust/header_match.rs` and `tests/rust/constants_match.rs` diff the header and constants.
 
-## Exports (exactly 17)
+## Exports (exactly 19)
 
 | Export | Role |
 | :--- | :--- |
@@ -11,10 +11,12 @@ Source of truth: `internal/ffi/exports.txt` (the export list), `internal/ffi/gus
 | `gusset_init` | One-time process initialisation; installs the panic hook. |
 | `gusset_shutdown` | Process-global, one-way drain. |
 | `gusset_handle_open` | Creates a handle: pool size, completion pipe write descriptor. Refuses a pool above `GUSSET_MAX_POOL_SIZE` with `FFI_BAD_ARG`. |
+| `gusset_handle_open_ex` | Creates a handle with explicit per-handle continuation capacity and TTL in milliseconds (0 uses defaults). |
 | `gusset_handle_close` | Destroys a handle. |
 | `gusset_submit` | Submits a job from a `CallHeader` and an input of at most `GUSSET_MAX_INLINE_INPUT` bytes (copied before return, R16). |
 | `gusset_take` | Takes a stored result; ownership rule is stated in the header. |
-| `gusset_cancel` | Sets one job's atomic cancel flag. |
+| `gusset_cancel` | Sets one job's atomic cancel flag and drops any continuation associated with that ticket. |
+| `gusset_continuation_cancel` | Cancels and drops a suspended yield-resume continuation directly in O(1) without touching the worker pool. |
 | `gusset_cancel_all` | Sets every cancel flag on a handle. |
 | `gusset_handle_ring` | Exposes the completion ring to the Go reader. |
 | `gusset_ring_release` | Releases the ring reference. |

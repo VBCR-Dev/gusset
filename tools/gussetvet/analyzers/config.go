@@ -11,7 +11,7 @@ import (
 	"sync"
 )
 
-// DefaultExports is Gusset's canonical 17-symbol C ABI export list
+// DefaultExports is Gusset's canonical 19-symbol C ABI export list
 // (internal/ffi/exports.txt). Used as a fallback when no -exports flag
 // and no local exports.txt file is present.
 var DefaultExports = []string{
@@ -22,9 +22,11 @@ var DefaultExports = []string{
 	"gusset_buf_free",
 	"gusset_cancel",
 	"gusset_cancel_all",
+	"gusset_continuation_cancel",
 	"gusset_drain_logs",
 	"gusset_handle_close",
 	"gusset_handle_open",
+	"gusset_handle_open_ex",
 	"gusset_handle_ring",
 	"gusset_init",
 	"gusset_ring_release",

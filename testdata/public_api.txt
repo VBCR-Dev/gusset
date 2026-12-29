@@ -1,4 +1,6 @@
 // Exported surface of package gusset. Generated: see public_api_test.go.
+const DefaultContinuationTTL
+const DefaultMaxContinuations
 const DefaultMaxUncollected
 const ExpectedAbiVersion
 const ExpectedHeaderAlign
@@ -10,6 +12,7 @@ const ExpectedStatsSize
 const ExpectedStatusAlign
 const ExpectedStatusSize
 const MaxBufferBytes
+const MaxContinuations
 const MaxDrain
 const MaxInlineBytes
 const MaxPoolSize
@@ -36,6 +39,7 @@ func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
 func (h *Handle) CallBytes(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) Cancel(ticket uint64) error
+func (h *Handle) CancelContinuation(token uint64) error
 func (h *Handle) Close() error
 func (h *Handle) CloseContext(ctx context.Context) error
 func (h *Handle) Discard(ticket uint64) error
@@ -55,7 +59,9 @@ func Threads() int64
 func WithAllowedOpcodes(opcodes ...uint32) Option
 func WithBufferBudget(bytes int64) Option
 func WithCallObserver(fn func(CallStats)) Option
+func WithContinuationTTL(d time.Duration) Option
 func WithDiagnosticEngine() Option
+func WithMaxContinuations(n int) Option
 func WithMaxUncollected(n int) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
@@ -67,6 +73,7 @@ type AllocStats struct {
 	AllocCount uint64
 	DeviceLiveBytes uint64
 	UnifiedDeviceBytes uint64
+	LiveContinuations uint64
 }
 type Buffer struct {
 	// contains filtered or unexported fields

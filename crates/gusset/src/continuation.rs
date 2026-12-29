@@ -28,8 +28,32 @@ use std::time::{Duration, Instant};
 /// Default maximum number of live continuations permitted per handle.
 pub const DEFAULT_MAX_CONTINUATIONS: usize = 256;
 
+/// Upper bound for per-handle continuation capacity accepted by `Handle::open_classified`.
+pub const MAX_CONTINUATIONS_LIMIT: usize = 1 << 20;
+
 /// Default time-to-live for a suspended continuation before automatic eviction.
 pub const DEFAULT_CONTINUATION_TTL: Duration = Duration::from_secs(30);
+
+/// Process-global count of currently live suspended continuations across all handles.
+static LIVE_CONTINUATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the current number of live suspended continuations across all handles.
+#[inline]
+pub fn live_continuations() -> u64 {
+    LIVE_CONTINUATIONS.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn inc_live_continuations() {
+    LIVE_CONTINUATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn dec_live_continuations(count: usize) {
+    if count > 0 {
+        LIVE_CONTINUATIONS.fetch_sub(count as u64, Ordering::Relaxed);
+    }
+}
 
 /// Request frame tag: start a framed UniFFI call (`[0xFE][fn_id: u8][args...]`).
 pub const FRAME_REQ_CALL: u8 = 0xFE;
@@ -104,6 +128,7 @@ pub trait Continuation: Send {
 struct Entry {
     state: Box<dyn Continuation>,
     expires_at: Instant,
+    ticket: u64,
 }
 
 /// Handle-scoped table of suspended continuations keyed by 64-bit tokens.
@@ -172,6 +197,36 @@ impl ContinuationStore {
         state: Box<dyn Continuation>,
         ttl: Option<Duration>,
     ) -> Result<u64, String> {
+        self.insert_inner(None, state, ttl)
+    }
+
+    /// Inserts a continuation only if `ctx` has not been cancelled or passed its
+    /// deadline, associating the entry with `ctx.ticket()` so `Handle::cancel`
+    /// can drop it immediately.
+    ///
+    /// `ctx.check()` is verified both before and under the entries lock so a
+    /// concurrent `Handle::cancel(ticket)` either observes the inserted entry
+    /// in `cancel_by_ticket` or causes this check to reject the insert.
+    pub fn insert_checked(
+        &self,
+        ctx: &JobContext,
+        state: Box<dyn Continuation>,
+        ttl: Option<Duration>,
+    ) -> Result<u64, String> {
+        self.insert_inner(Some(ctx), state, ttl)
+    }
+
+    fn insert_inner(
+        &self,
+        ctx: Option<&JobContext>,
+        state: Box<dyn Continuation>,
+        ttl: Option<Duration>,
+    ) -> Result<u64, String> {
+        if let Some(c) = ctx
+            && let Err(reason) = c.check()
+        {
+            return Err(reason.to_string());
+        }
         if self.closed.load(Ordering::Acquire) {
             return Err("gusset: continuation store is closed or poisoned".to_string());
         }
@@ -179,26 +234,55 @@ impl ContinuationStore {
         let ttl = ttl.unwrap_or(self.default_ttl);
         let expires_at = now.checked_add(ttl).unwrap_or(now);
 
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if self.closed.load(Ordering::Acquire) {
-            return Err("gusset: continuation store is closed or poisoned".to_string());
-        }
-        guard.retain(|_, e| e.expires_at > now);
-        if guard.len() >= self.max_live {
-            return Err(format!(
-                "gusset: continuation limit ({}) reached for handle",
-                self.max_live
-            ));
-        }
-
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let token = if token == 0 {
-            self.next_token.fetch_add(1, Ordering::Relaxed)
-        } else {
-            token
+        let mut expired = Vec::new();
+        let res = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                Err("gusset: continuation store is closed or poisoned".to_string())
+            } else if let Some(c) = ctx
+                && let Err(reason) = c.check()
+            {
+                Err(reason.to_string())
+            } else {
+                let expired_tokens: Vec<u64> = guard
+                    .iter()
+                    .filter(|(_, e)| e.expires_at <= now)
+                    .map(|(&tok, _)| tok)
+                    .collect();
+                for tok in expired_tokens {
+                    if let Some(entry) = guard.remove(&tok) {
+                        expired.push(entry);
+                    }
+                }
+                dec_live_continuations(expired.len());
+                if guard.len() >= self.max_live {
+                    Err(format!(
+                        "gusset: continuation limit ({}) reached for handle",
+                        self.max_live
+                    ))
+                } else {
+                    let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+                    let token = if token == 0 {
+                        self.next_token.fetch_add(1, Ordering::Relaxed)
+                    } else {
+                        token
+                    };
+                    let ticket = ctx.map_or(0, JobContext::ticket);
+                    guard.insert(
+                        token,
+                        Entry {
+                            state,
+                            expires_at,
+                            ticket,
+                        },
+                    );
+                    inc_live_continuations();
+                    Ok(token)
+                }
+            }
         };
-        guard.insert(token, Entry { state, expires_at });
-        Ok(token)
+        drop(expired);
+        res
     }
 
     /// Removes and returns the continuation for `token`, or `None` if missing or expired.
@@ -207,8 +291,12 @@ impl ContinuationStore {
             return None;
         }
         let now = Instant::now();
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.remove(&token)?;
+        let entry = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.remove(&token)?;
+            dec_live_continuations(1);
+            entry
+        };
         if entry.expires_at <= now {
             drop(entry);
             return None;
@@ -221,32 +309,110 @@ impl ContinuationStore {
         if token == 0 {
             return false;
         }
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = guard.remove(&token);
+        let removed = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = guard.remove(&token);
+            if removed.is_some() {
+                dec_live_continuations(1);
+            }
+            removed
+        };
         // The entry holds engine state; its destructor runs after the unlock.
-        drop(guard);
         removed.is_some()
+    }
+
+    /// Cancels and drops any continuations associated with `ticket`.
+    ///
+    /// Returns whether at least one continuation was removed.
+    pub fn cancel_by_ticket(&self, ticket: u64) -> bool {
+        if ticket == 0 {
+            return false;
+        }
+        let mut removed = Vec::new();
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let tokens: Vec<u64> = guard
+                .iter()
+                .filter(|(_, e)| e.ticket == ticket)
+                .map(|(&tok, _)| tok)
+                .collect();
+            for tok in tokens {
+                if let Some(entry) = guard.remove(&tok) {
+                    removed.push(entry);
+                }
+            }
+            dec_live_continuations(removed.len());
+        }
+        !removed.is_empty()
     }
 
     /// Prunes all expired continuations and returns the number dropped.
     pub fn prune_expired(&self) -> usize {
         let now = Instant::now();
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let before = guard.len();
-        guard.retain(|_, e| e.expires_at > now);
-        before - guard.len()
+        let mut removed = Vec::new();
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let tokens: Vec<u64> = guard
+                .iter()
+                .filter(|(_, e)| e.expires_at <= now)
+                .map(|(&tok, _)| tok)
+                .collect();
+            for tok in tokens {
+                if let Some(entry) = guard.remove(&tok) {
+                    removed.push(entry);
+                }
+            }
+            dec_live_continuations(removed.len());
+        }
+        removed.len()
     }
 
     /// Drops all live continuations for this handle.
     pub fn clear(&self) {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
+        let drained = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let map = std::mem::take(&mut *guard);
+            dec_live_continuations(map.len());
+            map
+        };
+        drop(drained);
     }
 
     /// Marks the store closed/poisoned and drops all live continuations.
     pub fn close_and_clear(&self) {
         self.closed.store(true, Ordering::Release);
         self.clear();
+    }
+}
+
+impl Drop for ContinuationStore {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Encodes a [`TurnOutput`] into the framed `RustBuffer` response envelope,
+/// verifying that `ctx` has not been cancelled or passed its deadline before
+/// storing any continuation.
+pub fn encode_turn_output_checked(ctx: &JobContext, turn: TurnOutput) -> Result<JobOutput, String> {
+    let store = ctx.continuations();
+    match turn {
+        TurnOutput::Final(JobOutput::Bytes(bytes)) => encode_final_bytes(&bytes),
+        TurnOutput::Final(JobOutput::Allocated(bytes)) => encode_final_bytes(&bytes),
+        TurnOutput::Final(other) => Ok(other),
+        TurnOutput::Chunk { bytes, next } => {
+            let token = store.insert_checked(ctx, next, None)?;
+            encode_chunk_frame(token, &bytes)
+        }
+        TurnOutput::HostCall {
+            iface_id,
+            method_id,
+            args,
+            next,
+        } => {
+            let token = store.insert_checked(ctx, next, None)?;
+            encode_host_call_frame(token, iface_id, method_id, &args)
+        }
     }
 }
 
@@ -367,7 +533,7 @@ where
             let fn_id = input[1];
             let args = &input[2..];
             let turn = start(ctx, fn_id, args)?;
-            encode_turn_output(store, turn)
+            encode_turn_output_checked(ctx, turn)
         }
         FRAME_REQ_RESUME => {
             if input.len() < 1 + 8 + 4 {
@@ -388,7 +554,7 @@ where
                 format!("gusset: continuation token {} not found or expired", token)
             })?;
             let turn = cont.resume(ctx, reply)?;
-            encode_turn_output(store, turn)
+            encode_turn_output_checked(ctx, turn)
         }
         FRAME_REQ_CANCEL => {
             if input.len() < 1 + 8 {
@@ -574,5 +740,105 @@ mod tests {
         assert_eq!(&final_out[5..], b"\x09ok");
         assert!(store.is_empty());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn insert_checked_rejects_cancelled_and_expired_context_without_leaking() {
+        let store = Arc::new(ContinuationStore::new(4, Duration::from_secs(60)));
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let ctx = JobContext::with_continuations(
+            CallHeader::default(),
+            Arc::clone(&cancel_flag),
+            Arc::clone(&store),
+        );
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        let err = store.insert_checked(
+            &ctx,
+            Box::new(CountingCont {
+                _drop: DropCounter(Arc::clone(&drops)),
+                step: 1,
+            }),
+            None,
+        );
+        assert!(err.is_err());
+        assert!(store.is_empty());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Expired deadline is also rejected before storing.
+        let header = CallHeader {
+            timeout_ns: 1,
+            ..Default::default()
+        };
+        let deadline_ctx = JobContext::with_continuations(
+            header,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&store),
+        );
+        std::thread::sleep(Duration::from_millis(2));
+        let err = encode_turn_output_checked(
+            &deadline_ctx,
+            TurnOutput::Chunk {
+                bytes: b"late".to_vec(),
+                next: Box::new(CountingCont {
+                    _drop: DropCounter(Arc::clone(&drops)),
+                    step: 2,
+                }),
+            },
+        );
+        assert!(err.is_err());
+        assert!(store.is_empty());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cancel_by_ticket_drops_matching_entry_only() {
+        let store = Arc::new(ContinuationStore::new(4, Duration::from_secs(60)));
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        let mut ctx1 = JobContext::with_continuations(
+            CallHeader::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&store),
+        );
+        ctx1.set_ids(1, 101);
+        let mut ctx2 = JobContext::with_continuations(
+            CallHeader::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&store),
+        );
+        ctx2.set_ids(1, 202);
+
+        let _t1 = match store.insert_checked(
+            &ctx1,
+            Box::new(CountingCont {
+                _drop: DropCounter(Arc::clone(&drops)),
+                step: 1,
+            }),
+            None,
+        ) {
+            Ok(t) => t,
+            Err(e) => panic!("insert_checked t1 failed: {e}"),
+        };
+        let t2 = match store.insert_checked(
+            &ctx2,
+            Box::new(CountingCont {
+                _drop: DropCounter(Arc::clone(&drops)),
+                step: 2,
+            }),
+            None,
+        ) {
+            Ok(t) => t,
+            Err(e) => panic!("insert_checked t2 failed: {e}"),
+        };
+
+        assert!(!store.cancel_by_ticket(0));
+        assert!(store.cancel_by_ticket(101));
+        assert!(!store.cancel_by_ticket(101));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(store.len(), 1);
+        assert!(store.cancel(t2));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(store.is_empty());
     }
 }

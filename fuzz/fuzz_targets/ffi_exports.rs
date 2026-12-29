@@ -24,9 +24,10 @@
 use gusset::ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
 use gusset::ffi::{
     AbiLayout, gusset_abi_fields, gusset_abi_layout, gusset_alloc_stats, gusset_buf_alloc,
-    gusset_buf_free, gusset_cancel, gusset_cancel_all, gusset_drain_logs, gusset_handle_close,
-    gusset_handle_open, gusset_handle_ring, gusset_init, gusset_ring_release, gusset_shutdown,
-    gusset_status_free, gusset_submit, gusset_take,
+    gusset_buf_free, gusset_cancel, gusset_cancel_all, gusset_continuation_cancel,
+    gusset_drain_logs, gusset_handle_close, gusset_handle_open, gusset_handle_open_ex,
+    gusset_handle_ring, gusset_init, gusset_ring_release, gusset_shutdown, gusset_status_free,
+    gusset_submit, gusset_take,
 };
 use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION};
 use gusset::pool::MAX_POOL_SIZE;
@@ -153,9 +154,15 @@ impl Rig {
             libc::fcntl(r, libc::F_SETFL, fl | libc::O_NONBLOCK);
         }
         let mut handle: *mut Handle = ptr::null_mut();
-        let code = with_status(false, |st| unsafe {
-            gusset_handle_open(pool_size, w as usize, &mut handle, st)
-        });
+        let code = if pool_size & 1 == 0 {
+            with_status(false, |st| unsafe {
+                gusset_handle_open_ex(pool_size, w as usize, 0, 0, &mut handle, st)
+            })
+        } else {
+            with_status(false, |st| unsafe {
+                gusset_handle_open(pool_size, w as usize, &mut handle, st)
+            })
+        };
         if code != FFI_OK {
             close_fd(r);
             close_fd(w);
@@ -175,6 +182,11 @@ impl Rig {
             // SAFETY: a ring from gusset_handle_ring, released once.
             unsafe { gusset_ring_release(self.ring) };
         }
+        // SAFETY: the handle is live and token 0 is an idempotent no-op.
+        let cancel_code = with_status(false, |st| unsafe {
+            gusset_continuation_cancel(self.handle, 0, st)
+        });
+        assert!(documented(cancel_code));
         // SAFETY: the handle is live and closed exactly once, here.
         let code = with_status(false, |st| unsafe { gusset_handle_close(self.handle, st) });
         assert!(documented(code));

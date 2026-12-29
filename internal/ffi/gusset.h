@@ -184,6 +184,7 @@ typedef struct {
     size_t alloc_count;
     size_t device_live_bytes;
     size_t unified_device_bytes;
+    size_t live_continuations;
 } AllocStats;
 
 typedef struct GussetHandle GussetHandle;
@@ -256,6 +257,9 @@ int32_t gusset_init(void);
 int32_t gusset_shutdown(uint32_t drain_ms);
 /* wake_handle is the write end of the completion pipe: on Unix, its descriptor. */
 int32_t gusset_handle_open(uint32_t pool_size, uintptr_t wake_handle, GussetHandle** out_handle, FfiStatus* status);
+/* Like gusset_handle_open, with explicit per-handle continuation capacity
+ * (0 = default 256) and TTL in milliseconds (0 = default 30000 ms). */
+int32_t gusset_handle_open_ex(uint32_t pool_size, uintptr_t wake_handle, uint32_t max_continuations, uint64_t ttl_ms, GussetHandle** out_handle, FfiStatus* status);
 int32_t gusset_handle_close(GussetHandle* handle, FfiStatus* status);
 int32_t gusset_submit(GussetHandle* handle, const CallHeader* header, const uint8_t* input_ptr, size_t input_len, uint64_t buffer_id, uint64_t* out_ticket, FfiStatus* status);
 /* Takes the result of a completed ticket. On FFI_OK, *out_buf_id is 0 or the id
@@ -271,6 +275,9 @@ int32_t gusset_take(GussetHandle* handle, uint64_t ticket, uint64_t* out_buf_id,
 /* FFI_OK whether or not the ticket still had a live job: whether it was
  * found is not reported. */
 int32_t gusset_cancel(GussetHandle* handle, uint64_t ticket, FfiStatus* status);
+/* Cancels and drops a suspended continuation directly in O(1) without touching
+ * the worker pool. FFI_OK whether or not token was still live. */
+int32_t gusset_continuation_cancel(GussetHandle* handle, uint64_t token, FfiStatus* status);
 /* Attaches the completion ring. *out_ring owns the ring memory, which stays
  * valid after gusset_handle_close until gusset_ring_release(*out_ring). */
 int32_t gusset_handle_ring(GussetHandle* handle, const GussetRing** out_ring, const uint8_t** out_shared, const uint8_t** out_slots, uint64_t* out_capacity, FfiStatus* status);

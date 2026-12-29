@@ -206,6 +206,12 @@ func Open(opts ...Option) (*Handle, error) {
 	if cfg.spinPolicyErr != nil {
 		return nil, cfg.spinPolicyErr
 	}
+	if cfg.maxContinuationsErr != nil {
+		return nil, cfg.maxContinuationsErr
+	}
+	if cfg.continuationTTLErr != nil {
+		return nil, cfg.continuationTTLErr
+	}
 	if cfg.bufferBudget < 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer budget must not be negative (got %d); 0 means unlimited", cfg.bufferBudget)}
 	}
@@ -258,7 +264,7 @@ func Open(opts ...Option) (*Handle, error) {
 	if cfg.spinPolicy == SpinLowCPU {
 		openPoolSize |= ffi.OpenFlagNoSpin
 	}
-	hPtr, err := ffi.HandleOpen(openPoolSize, writeFD)
+	hPtr, err := ffi.HandleOpenEx(openPoolSize, writeFD, cfg.maxContinuations, cfg.continuationTTLMS)
 	if err != nil {
 		_ = r.Close()
 		_ = syscall.Close(writeFD)

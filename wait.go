@@ -232,6 +232,38 @@ func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64,
 // tests to return ErrPanic or ErrPoisoned.
 var cancelFn = ffi.Cancel
 
+// cancelContinuationFn is ffi.ContinuationCancel as Handle.CancelContinuation
+// calls it, replaceable in internal tests.
+var cancelContinuationFn = ffi.ContinuationCancel
+
+// CancelContinuation cancels and drops a suspended yield-resume continuation
+// directly in O(1) without submitting a turn to the worker pool.
+//
+// Because it bypasses the worker queue, it completes immediately even when all
+// pool workers are saturated. Cancelling an unknown or already-dropped token is
+// an idempotent no-op returning nil. Once Close has begun it returns
+// [ErrClosed].
+func (h *Handle) CancelContinuation(token uint64) error {
+	if h == nil || h.state == nil {
+		return ErrNilHandle
+	}
+	err := h.state.cancelContinuation(token)
+	runtime.KeepAlive(h)
+	return err
+}
+
+func (s *handleState) cancelContinuation(token uint64) error {
+	if !s.enterCgo() {
+		return s.closedErr()
+	}
+	err := cancelContinuationFn(s.ptr, token)
+	s.cgoMu.RUnlock()
+	if err != nil && (errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned)) {
+		s.latchPoisoned()
+	}
+	return err
+}
+
 // Cancel signals cooperative cancellation for a submitted job ticket without
 // discarding its result.
 //

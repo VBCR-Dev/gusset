@@ -87,8 +87,9 @@ pub use alloc::{
     any(panic = "unwind", kani)
 ))]
 pub use continuation::{
-    Continuation, ContinuationStore, TurnOutput, component_opcode, dispatch_framed,
-    encode_turn_output,
+    Continuation, ContinuationStore, DEFAULT_CONTINUATION_TTL, DEFAULT_MAX_CONTINUATIONS,
+    MAX_CONTINUATIONS_LIMIT, TurnOutput, component_opcode, dispatch_framed, encode_turn_output,
+    encode_turn_output_checked, live_continuations,
 };
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),

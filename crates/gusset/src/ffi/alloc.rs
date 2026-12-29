@@ -55,11 +55,13 @@ pub struct AllocStats {
     /// The part of `device_live_bytes` that shares physical RAM with the host
     /// (Apple Silicon, integrated GPUs).
     pub unified_device_bytes: usize,
+    /// Number of currently live suspended yield-resume continuations across all handles.
+    pub live_continuations: usize,
 }
 
 #[cfg(target_pointer_width = "64")]
-assert_eq_size!(AllocStats, [u8; 40]);
-assert_eq_size!(AllocStats, [usize; 5]);
+assert_eq_size!(AllocStats, [u8; 48]);
+assert_eq_size!(AllocStats, [usize; 6]);
 assert_eq_align!(AllocStats, usize);
 const_assert_eq!(std::mem::offset_of!(AllocStats, live_bytes), 0);
 const_assert_eq!(
@@ -77,6 +79,10 @@ const_assert_eq!(
 const_assert_eq!(
     std::mem::offset_of!(AllocStats, unified_device_bytes),
     4 * std::mem::size_of::<usize>()
+);
+const_assert_eq!(
+    std::mem::offset_of!(AllocStats, live_continuations),
+    5 * std::mem::size_of::<usize>()
 );
 
 /// A value that owns its cache lines, so nothing else shares one with it.
@@ -288,6 +294,7 @@ impl Counters {
             alloc_count: reported(self.hot.count.load(Ordering::Relaxed)),
             device_live_bytes: 0,
             unified_device_bytes: 0,
+            live_continuations: 0,
         }
     }
 }
@@ -753,6 +760,7 @@ pub fn get_alloc_stats() -> AllocStats {
         stats.device_live_bytes = ext.device_live_bytes;
         stats.unified_device_bytes = ext.unified_device_bytes;
     }
+    stats.live_continuations = crate::continuation::live_continuations() as usize;
     stats
 }
 
@@ -933,7 +941,7 @@ mod tests {
              live total and the count are written on"
         );
         // The C ABI struct is untouched by any of this.
-        assert_eq!(size_of::<AllocStats>(), 5 * size_of::<usize>());
+        assert_eq!(size_of::<AllocStats>(), 6 * size_of::<usize>());
     }
 
     /// The hook is process-wide, so the tests that install one take turns.
