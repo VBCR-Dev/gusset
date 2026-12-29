@@ -230,6 +230,19 @@ func TestStageArchive_StagesASymlinkedInputFromElsewhere(t *testing.T) {
 	if _, err := os.Stat(in); err != nil {
 		t.Errorf("input gone: %v", err)
 	}
+
+	// Cleaning removes a link the input's name leads through, not the input.
+	hop := filepath.Join(stageDir, "hop.a")
+	if err := os.Symlink(in, hop); err != nil {
+		t.Fatal(err)
+	}
+	chained := filepath.Join(dir, "chained.a")
+	if err := os.Symlink(hop, chained); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageArchive(context.Background(), chained, filepath.Join(stageDir, "libgusset.a")); err != nil {
+		t.Errorf("stageArchive through a link in the staging directory: %v", err)
+	}
 }
 
 func TestStripLTOMain_DashPrefixedRelativeOutputDir(t *testing.T) {

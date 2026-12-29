@@ -99,7 +99,12 @@ func stageArchive(ctx context.Context, in, out string) (string, error) {
 	if dir == "." || absDir == string(filepath.Separator) || (absTmp != "" && absDir == absTmp) {
 		return "", fmt.Errorf("refusing to clean unsafe staging directory %q; place the staged archive in a dedicated subdirectory", dir)
 	}
-	inside, err := resolvesInside(absIn, absDir)
+	// Strip reads the resolved path: cleaning may remove a link in leads through.
+	resolvedIn, err := filepath.EvalSymlinks(absIn)
+	if err != nil {
+		return "", err
+	}
+	inside, err := storedUnder(resolvedIn, absDir)
 	if err != nil {
 		return "", err
 	}
@@ -114,7 +119,7 @@ func stageArchive(ctx context.Context, in, out string) (string, error) {
 		return "", fmt.Errorf("cannot clean staging directory %s: %w", dir, err)
 	}
 
-	if _, err := ltostrip.Strip(ctx, in, out); err != nil {
+	if _, err := ltostrip.Strip(ctx, resolvedIn, out); err != nil {
 		return "", fmt.Errorf("staging %s: %w", in, err)
 	}
 
@@ -139,10 +144,10 @@ func sameOrInside(path, dir string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-// resolvesInside reports whether path is stored under dir once symlinks are
-// followed on both sides. Directories are compared by identity, so an alias
-// that is not a symlink, such as a bind mount or another letter case, counts.
-func resolvesInside(path, dir string) (bool, error) {
+// storedUnder reports whether path, which holds no symlink, is stored under dir.
+// Directories are compared by identity, so an alias of dir counts, whether a
+// symlink, a bind mount or another letter case.
+func storedUnder(path, dir string) (bool, error) {
 	dirInfo, err := os.Stat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil // nothing to clean yet
@@ -150,11 +155,7 @@ func resolvesInside(path, dir string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return false, err
-	}
-	for p := filepath.Dir(resolved); ; p = filepath.Dir(p) {
+	for p := filepath.Dir(path); ; p = filepath.Dir(p) {
 		info, err := os.Stat(p)
 		if err != nil {
 			return false, err
