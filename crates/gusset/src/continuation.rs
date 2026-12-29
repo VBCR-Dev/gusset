@@ -101,6 +101,92 @@ pub trait Continuation: Send {
     fn resume(self: Box<Self>, ctx: &JobContext, input: &[u8]) -> Result<TurnOutput, String>;
 }
 
+/// Token counter ceiling matching `pool::ID_CEILING`.
+///
+/// Tokens start at 1 and stay strictly below `1 << 62` (~146,000 years at a
+/// million continuations per second). Refusing at the ceiling without advancing
+/// prevents u64 wraparound from overwriting a live continuation token.
+const TOKEN_CEILING: u64 = 1 << 62;
+
+/// Reserves the next continuation token, or refuses without advancing once the
+/// token space is exhausted.
+fn reserve_token(counter: &AtomicU64) -> Result<u64, String> {
+    loop {
+        let cur = counter.load(Ordering::Relaxed);
+        if cur == 0 || cur >= TOKEN_CEILING {
+            return Err(
+                "gusset: continuation token space exhausted; refusing to wrap onto a live token"
+                    .to_string(),
+            );
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(cur),
+            Err(_) => continue,
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn verify_reserve_token_ceiling() {
+        let initial: u64 = kani::any();
+        let counter = AtomicU64::new(initial);
+        let res = reserve_token(&counter);
+
+        if initial == 0 || initial >= TOKEN_CEILING {
+            assert!(res.is_err());
+            assert_eq!(counter.load(Ordering::Relaxed), initial);
+        } else {
+            let Ok(token) = res else {
+                panic!("valid token below ceiling must succeed");
+            };
+            assert_eq!(token, initial);
+            assert!(token >= 1 && token < TOKEN_CEILING);
+            assert_eq!(counter.load(Ordering::Relaxed), initial + 1);
+        }
+    }
+}
+
+/// Drops a boxed continuation behind an unwind firewall (I2, I4).
+///
+/// Engine-owned `Continuation::drop` implementations may panic. Running them
+/// outside `self.entries` and inside `catch_unwind` prevents mutex poisoning,
+/// worker death, stranded Go waiter permits, and double-panic process aborts.
+fn drop_continuation_guarded(state: Box<dyn Continuation>) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        drop(state);
+    })) {
+        crate::ffi::guard::drop_panic_payload(payload);
+        crate::ffi::guard::clear_panic_location();
+    }
+}
+
+/// Drops a single stored continuation entry behind an unwind firewall.
+fn drop_entry_guarded(entry: Entry) {
+    drop_continuation_guarded(entry.state);
+}
+
+/// Drops each entry inside its own unwind firewall so a panicking destructor
+/// never prevents remaining entries from running or triggers a double-panic abort.
+fn drop_entries_guarded(entries: Vec<Entry>) {
+    for entry in entries {
+        drop_entry_guarded(entry);
+    }
+}
+
+/// Extracts expired entries from `entries` without running their destructors
+/// while the mutex is held.
+fn take_expired(entries: &mut HashMap<u64, Entry>, now: Instant) -> Vec<Entry> {
+    entries
+        .extract_if(|_, e| e.expires_at <= now)
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
 struct Entry {
     state: Box<dyn Continuation>,
     expires_at: Instant,
@@ -116,6 +202,12 @@ pub struct ContinuationStore {
     next_token: AtomicU64,
     closed: AtomicBool,
     entries: Mutex<HashMap<u64, Entry>>,
+}
+
+impl Drop for ContinuationStore {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl std::fmt::Debug for ContinuationStore {
@@ -166,39 +258,64 @@ impl ContinuationStore {
     /// Inserts a continuation and returns its handle-scoped nonzero 64-bit token.
     ///
     /// Expired entries are pruned first. Refuses if the store has been closed or
-    /// poisoned, or if the live count has reached `max_live`.
+    /// poisoned, if the live count has reached `max_live`, if the token space is
+    /// exhausted, or if the reserved token collides with a live entry.
     pub fn insert(
         &self,
         state: Box<dyn Continuation>,
         ttl: Option<Duration>,
     ) -> Result<u64, String> {
         if self.closed.load(Ordering::Acquire) {
+            drop_continuation_guarded(state);
             return Err("gusset: continuation store is closed or poisoned".to_string());
         }
         let now = Instant::now();
         let ttl = ttl.unwrap_or(self.default_ttl);
         let expires_at = now.checked_add(ttl).unwrap_or(now);
 
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if self.closed.load(Ordering::Acquire) {
-            return Err("gusset: continuation store is closed or poisoned".to_string());
-        }
-        guard.retain(|_, e| e.expires_at > now);
-        if guard.len() >= self.max_live {
-            return Err(format!(
-                "gusset: continuation limit ({}) reached for handle",
-                self.max_live
-            ));
-        }
-
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let token = if token == 0 {
-            self.next_token.fetch_add(1, Ordering::Relaxed)
-        } else {
-            token
+        let (result, expired, rejected) = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                (
+                    Err("gusset: continuation store is closed or poisoned".to_string()),
+                    Vec::new(),
+                    Some(state),
+                )
+            } else {
+                let expired = take_expired(&mut guard, now);
+                if guard.len() >= self.max_live {
+                    (
+                        Err(format!(
+                            "gusset: continuation limit ({}) reached for handle",
+                            self.max_live
+                        )),
+                        expired,
+                        Some(state),
+                    )
+                } else {
+                    match reserve_token(&self.next_token) {
+                        Err(err) => (Err(err), expired, Some(state)),
+                        Ok(token) if guard.contains_key(&token) => (
+                            Err(format!(
+                                "gusset: continuation token collision ({token}); refusing to overwrite live entry"
+                            )),
+                            expired,
+                            Some(state),
+                        ),
+                        Ok(token) => {
+                            guard.insert(token, Entry { state, expires_at });
+                            (Ok(token), expired, None)
+                        }
+                    }
+                }
+            }
         };
-        guard.insert(token, Entry { state, expires_at });
-        Ok(token)
+
+        drop_entries_guarded(expired);
+        if let Some(state) = rejected {
+            drop_continuation_guarded(state);
+        }
+        result
     }
 
     /// Removes and returns the continuation for `token`, or `None` if missing or expired.
@@ -207,10 +324,12 @@ impl ContinuationStore {
             return None;
         }
         let now = Instant::now();
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.remove(&token)?;
+        let entry = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&token)
+        }?;
         if entry.expires_at <= now {
-            drop(entry);
+            drop_entry_guarded(entry);
             return None;
         }
         Some(entry.state)
@@ -221,26 +340,37 @@ impl ContinuationStore {
         if token == 0 {
             return false;
         }
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = guard.remove(&token);
-        // The entry holds engine state; its destructor runs after the unlock.
-        drop(guard);
-        removed.is_some()
+        let removed = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&token)
+        };
+        if let Some(entry) = removed {
+            drop_entry_guarded(entry);
+            true
+        } else {
+            false
+        }
     }
 
     /// Prunes all expired continuations and returns the number dropped.
     pub fn prune_expired(&self) -> usize {
         let now = Instant::now();
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let before = guard.len();
-        guard.retain(|_, e| e.expires_at > now);
-        before - guard.len()
+        let expired = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            take_expired(&mut guard, now)
+        };
+        let count = expired.len();
+        drop_entries_guarded(expired);
+        count
     }
 
     /// Drops all live continuations for this handle.
     pub fn clear(&self) {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
+        let drained: Vec<Entry> = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        drop_entries_guarded(drained);
     }
 
     /// Marks the store closed/poisoned and drops all live continuations.
@@ -574,5 +704,317 @@ mod tests {
         assert_eq!(&final_out[5..], b"\x09ok");
         assert!(store.is_empty());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    struct PanicOnDropCont {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for PanicOnDropCont {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            panic!("continuation destructor boom");
+        }
+    }
+
+    impl Continuation for PanicOnDropCont {
+        fn resume(self: Box<Self>, _ctx: &JobContext, _input: &[u8]) -> Result<TurnOutput, String> {
+            Ok(TurnOutput::Final(JobOutput::Bytes(Vec::new())))
+        }
+    }
+
+    struct BombPayload;
+    impl Drop for BombPayload {
+        fn drop(&mut self) {
+            panic!("panic payload destructor boom");
+        }
+    }
+
+    struct BombDropCont {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for BombDropCont {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            std::panic::panic_any(BombPayload);
+        }
+    }
+
+    impl Continuation for BombDropCont {
+        fn resume(self: Box<Self>, _ctx: &JobContext, _input: &[u8]) -> Result<TurnOutput, String> {
+            Ok(TurnOutput::Final(JobOutput::Bytes(Vec::new())))
+        }
+    }
+
+    #[test]
+    fn panicking_drop_is_isolated_across_clear_and_close_and_clear() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let store = ContinuationStore::new(8, Duration::from_secs(60));
+
+        for _ in 0..3 {
+            let res = store.insert(
+                Box::new(PanicOnDropCont {
+                    drops: Arc::clone(&drops),
+                }),
+                None,
+            );
+            assert!(res.is_ok(), "insert failed: {res:?}");
+        }
+
+        // Multiple panicking entries must each drop inside their own catch_unwind
+        // without aborting or poisoning self.entries.
+        store.clear();
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        assert!(store.is_empty());
+        assert!(!store.entries.is_poisoned());
+
+        // Store remains usable after clear; now verify close_and_clear with both
+        // normal string panics and a panicking-payload bomb.
+        for _ in 0..2 {
+            let res = store.insert(
+                Box::new(PanicOnDropCont {
+                    drops: Arc::clone(&drops),
+                }),
+                None,
+            );
+            assert!(res.is_ok(), "insert failed: {res:?}");
+        }
+        let bomb_res = store.insert(
+            Box::new(BombDropCont {
+                drops: Arc::clone(&drops),
+            }),
+            None,
+        );
+        assert!(bomb_res.is_ok(), "bomb insert failed: {bomb_res:?}");
+
+        store.close_and_clear();
+        assert_eq!(drops.load(Ordering::SeqCst), 6);
+        assert!(store.is_empty());
+        assert!(!store.entries.is_poisoned());
+    }
+
+    #[test]
+    fn panicking_drop_is_isolated_in_prune_expired_take_and_cancel() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let store = ContinuationStore::new(8, Duration::from_secs(60));
+
+        // prune_expired isolates multiple panicking expired entries and leaves live ones.
+        let live_tok = match store.insert(
+            Box::new(CountingCont {
+                _drop: DropCounter(Arc::clone(&drops)),
+                step: 1,
+            }),
+            Some(Duration::from_secs(60)),
+        ) {
+            Ok(t) => t,
+            Err(e) => panic!("insert live failed: {e}"),
+        };
+        for _ in 0..2 {
+            let res = store.insert(
+                Box::new(PanicOnDropCont {
+                    drops: Arc::clone(&drops),
+                }),
+                Some(Duration::from_millis(25)),
+            );
+            assert!(res.is_ok(), "insert expired failed: {res:?}");
+        }
+        assert_eq!(store.len(), 3);
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(store.prune_expired(), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(!store.entries.is_poisoned());
+        assert_eq!(store.len(), 1);
+        assert!(store.take(live_tok).is_some());
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+
+        // take isolates a panicking destructor on an expired entry.
+        let expired_tok = match store.insert(
+            Box::new(PanicOnDropCont {
+                drops: Arc::clone(&drops),
+            }),
+            Some(Duration::from_nanos(1)),
+        ) {
+            Ok(t) => t,
+            Err(e) => panic!("insert expired for take failed: {e}"),
+        };
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(store.take(expired_tok).is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+        assert!(!store.entries.is_poisoned());
+
+        // cancel isolates a panicking destructor.
+        let cancel_tok = match store.insert(
+            Box::new(PanicOnDropCont {
+                drops: Arc::clone(&drops),
+            }),
+            None,
+        ) {
+            Ok(t) => t,
+            Err(e) => panic!("insert for cancel failed: {e}"),
+        };
+        assert!(store.cancel(cancel_tok));
+        assert_eq!(drops.load(Ordering::SeqCst), 5);
+        assert!(!store.entries.is_poisoned());
+    }
+
+    #[test]
+    fn panicking_drop_is_isolated_in_insert_pruning_and_rejections() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let store = ContinuationStore::new(1, Duration::from_secs(60));
+
+        // Expired entry pruned during insert panics in drop; insert still succeeds.
+        let expired = store.insert(
+            Box::new(PanicOnDropCont {
+                drops: Arc::clone(&drops),
+            }),
+            Some(Duration::from_nanos(1)),
+        );
+        assert!(expired.is_ok(), "insert expired failed: {expired:?}");
+        std::thread::sleep(Duration::from_millis(2));
+
+        let live_tok = match store.insert(
+            Box::new(CountingCont {
+                _drop: DropCounter(Arc::clone(&drops)),
+                step: 1,
+            }),
+            None,
+        ) {
+            Ok(t) => t,
+            Err(e) => panic!("insert after expired failed: {e}"),
+        };
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!store.entries.is_poisoned());
+
+        // Capacity rejection drops the rejected panicking continuation outside the mutex.
+        let cap_err = store.insert(
+            Box::new(PanicOnDropCont {
+                drops: Arc::clone(&drops),
+            }),
+            None,
+        );
+        assert!(cap_err.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(!store.entries.is_poisoned());
+        assert!(store.cancel(live_tok));
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+
+        // Token exhaustion rejection drops the rejected panicking continuation outside the mutex.
+        store.next_token.store(TOKEN_CEILING, Ordering::Relaxed);
+        let ceiling_err = store.insert(
+            Box::new(PanicOnDropCont {
+                drops: Arc::clone(&drops),
+            }),
+            None,
+        );
+        assert!(ceiling_err.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+        assert_eq!(store.next_token.load(Ordering::Relaxed), TOKEN_CEILING);
+        assert!(!store.entries.is_poisoned());
+
+        // Closed rejection drops the rejected panicking continuation safely.
+        store.close_and_clear();
+        let closed_err = store.insert(
+            Box::new(PanicOnDropCont {
+                drops: Arc::clone(&drops),
+            }),
+            None,
+        );
+        assert!(closed_err.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 5);
+        assert!(!store.entries.is_poisoned());
+    }
+
+    #[test]
+    fn standalone_store_drop_isolates_panicking_continuations() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let store = ContinuationStore::new(4, Duration::from_secs(60));
+            for _ in 0..2 {
+                let res = store.insert(
+                    Box::new(PanicOnDropCont {
+                        drops: Arc::clone(&drops),
+                    }),
+                    None,
+                );
+                assert!(res.is_ok(), "insert failed: {res:?}");
+            }
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        // Dropping a store during an active unwind must not trigger a double-panic abort.
+        let drops_unwind = Arc::clone(&drops);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let store = ContinuationStore::new(4, Duration::from_secs(60));
+            let res = store.insert(
+                Box::new(PanicOnDropCont {
+                    drops: drops_unwind,
+                }),
+                None,
+            );
+            assert!(res.is_ok(), "insert failed: {res:?}");
+            panic!("outer unwind");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn reserve_token_enforces_ceiling_without_advancing_and_insert_rejects_collisions() {
+        for blocked in [0, TOKEN_CEILING, TOKEN_CEILING + 1, u64::MAX] {
+            let counter = AtomicU64::new(blocked);
+            assert!(
+                reserve_token(&counter).is_err(),
+                "expected refusal at {blocked}"
+            );
+            assert_eq!(
+                counter.load(Ordering::Relaxed),
+                blocked,
+                "counter must not advance when refusing at {blocked}"
+            );
+        }
+
+        let counter = AtomicU64::new(TOKEN_CEILING - 1);
+        assert_eq!(reserve_token(&counter), Ok(TOKEN_CEILING - 1));
+        assert_eq!(counter.load(Ordering::Relaxed), TOKEN_CEILING);
+        assert!(reserve_token(&counter).is_err());
+        assert_eq!(counter.load(Ordering::Relaxed), TOKEN_CEILING);
+
+        // Collision check: if next_token ever matches a live key, insert must refuse
+        // without overwriting the live entry and safely drop the rejected continuation.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let store = ContinuationStore::new(4, Duration::from_secs(60));
+        let t1 = match store.insert(
+            Box::new(CountingCont {
+                _drop: DropCounter(Arc::clone(&drops)),
+                step: 42,
+            }),
+            None,
+        ) {
+            Ok(t) => t,
+            Err(e) => panic!("insert t1 failed: {e}"),
+        };
+        assert_eq!(t1, 1);
+
+        store.next_token.store(t1, Ordering::Relaxed);
+        let err = match store.insert(
+            Box::new(PanicOnDropCont {
+                drops: Arc::clone(&drops),
+            }),
+            None,
+        ) {
+            Ok(t) => panic!("collision unexpectedly succeeded with token {t}"),
+            Err(e) => e,
+        };
+        assert!(err.contains("collision"), "unexpected error: {err}");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(store.len(), 1);
+        assert!(!store.entries.is_poisoned());
+
+        // Original live entry at t1 is preserved.
+        let live = store.take(t1);
+        assert!(live.is_some());
+        drop(live);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 }
