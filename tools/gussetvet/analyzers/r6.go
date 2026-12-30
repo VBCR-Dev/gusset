@@ -35,7 +35,7 @@ func runR6(pass *analysis.Pass) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	exportSet, _, err := resolveExports(r6ExportsFlag, info.PkgDir)
+	exportSet, _, _, err := resolveExports(r6ExportsFlag, info.PkgDir)
 	if err != nil {
 		return nil, err
 	}

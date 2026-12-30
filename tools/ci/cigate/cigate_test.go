@@ -688,3 +688,129 @@ import "C"
 		t.Fatalf("customTags = %v, want %v", tags, want)
 	}
 }
+
+// TestStepGoVetRunsR6AnalyzerViaVettool verifies that stepGoVet builds
+// gussetvet and executes R6Analyzer via `go vet -vettool=<gussetvet>` across
+// discovered modules and their custom build tags, without failing R1 on
+// non-shim packages that have no exports.txt.
+func TestStepGoVetRunsR6AnalyzerViaVettool(t *testing.T) {
+	toolRoot, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	initRepo := func(t *testing.T, files map[string]string) string {
+		t.Helper()
+		root := t.TempDir()
+		for name, body := range files {
+			p := filepath.Join(root, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}} {
+			if out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		return root
+	}
+
+	runGoVet := func(t *testing.T, root string) (string, error) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		cfg := &lintConfig{
+			root:     root,
+			toolRoot: toolRoot,
+			env:      prependGoBin(os.Environ()),
+			stdout:   &stdout,
+			stderr:   &stderr,
+		}
+		err := cfg.stepGoVet()
+		return stdout.String() + stderr.String(), err
+	}
+
+	t.Run("catches R16 buffer escape in caller package", func(t *testing.T) {
+		root := initRepo(t, map[string]string{
+			"go.mod": "module example.com/r6gate\n\ngo 1.27\n",
+			"caller/caller.go": `package caller
+
+type Buffer struct{}
+
+func (*Buffer) Bytes() []byte { return nil }
+func (*Buffer) Free() error   { return nil }
+
+func Escape(b *Buffer) []byte {
+	defer b.Free()
+	view := b.Bytes()
+	return view
+}
+`,
+		})
+		out, err := runGoVet(t, root)
+		if err == nil {
+			t.Fatalf("stepGoVet passed despite R16 slice escape:\n%s", out)
+		}
+		if !strings.Contains(out, "R16:") {
+			t.Errorf("expected R16 diagnostic from R6Analyzer in:\n%s", out)
+		}
+	})
+
+	t.Run("reuses custom build tags for vettool", func(t *testing.T) {
+		root := initRepo(t, map[string]string{
+			"go.mod": "module example.com/r6tagged\n\ngo 1.27\n",
+			"caller/base.go": `package caller
+
+type Buffer struct{}
+
+func (*Buffer) Bytes() []byte { return nil }
+func (*Buffer) Free() error   { return nil }
+`,
+			"caller/tagged.go": `//go:build custom_r6_tag
+
+package caller
+
+func TaggedEscape(b *Buffer) []byte {
+	defer b.Free()
+	view := b.Bytes()
+	return view
+}
+`,
+		})
+		out, err := runGoVet(t, root)
+		if err == nil {
+			t.Fatalf("stepGoVet passed despite R16 violation under -tags custom_r6_tag:\n%s", out)
+		}
+		if !strings.Contains(out, "R16:") {
+			t.Errorf("expected R16 diagnostic under custom build tag in:\n%s", out)
+		}
+	})
+
+	t.Run("clean non-shim module passes without exports.txt", func(t *testing.T) {
+		root := initRepo(t, map[string]string{
+			"go.mod": "module example.com/r6clean\n\ngo 1.27\n",
+			"caller/caller.go": `package caller
+
+type Buffer struct{}
+
+func (*Buffer) Bytes() []byte { return nil }
+func (*Buffer) Free() error   { return nil }
+
+func Safe(b *Buffer) byte {
+	defer b.Free()
+	view := b.Bytes()
+	if len(view) == 0 {
+		return 0
+	}
+	return view[0]
+}
+`,
+		})
+		if out, err := runGoVet(t, root); err != nil {
+			t.Fatalf("clean non-shim module failed stepGoVet: %v\n%s", err, out)
+		}
+	})
+}

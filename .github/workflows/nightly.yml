@@ -189,6 +189,43 @@ jobs:
             exit 1
           fi
 
+      # Run all five Go FFI test packages under go test -asan against the
+      # ASan-instrumented target/release/libgusset.a built above.
+      # ASAN_OPTIONS=detect_leaks=0 avoids LeakSanitizer false positives on Go
+      # runtime allocations while keeping all AddressSanitizer memory checks on.
+      #
+      # Exclusion in ./tests/pitfalls/:
+      # - FuzzDiagnosticEngineNeverAborts: includes seed {6, 0xFF, 0xFF, 0xFF, 0xFF}
+      #   which drives diagnostic mode 6 to MAX_RECURSION_DEPTH = 100_000 frames
+      #   (crates/gusset/src/pool/diagnostic.rs); ASan stack-frame instrumentation
+      #   inflates each frame past the 8 MiB worker thread stack budget
+      #   (AddressSanitizer: stack-overflow). All 252 Test* cases and the other
+      #   19 fuzz corpus cases in ./tests/pitfalls/ pass under -asan (271 total).
+      - name: Run the Go FFI suites under ASan
+        if: ${{ !cancelled() }}
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -min-passed 240 \
+            -require-pass '^TestR4_CrossFreeIsDetectedUnderASan$' \
+            -require-pass '^TestPitfall_HandlePoisoning$' \
+            -- go test -asan -count=1 -timeout 10m -skip '^FuzzDiagnosticEngineNeverAborts$' ./tests/pitfalls/
+          go run ./tools/ci/cigate test-filtered -min-passed 35 \
+            -require-pass '^TestTier1_HandleLifecycle_OpenClose$' \
+            -require-pass '^TestTier5_Adversarial_BufferSlice_UseAfterFreeDefenses$' \
+            -- go test -asan -count=1 -timeout 10m ./tests/e2e/
+          go run ./tools/ci/cigate test-filtered -min-passed 7 \
+            -require-pass '^TestPanicZoo_NulBytePayload$' \
+            -require-pass '^TestPanicZoo_PanickingPayloadDestructor$' \
+            -- go test -asan -count=1 -timeout 10m ./tests/panic_zoo/
+          go run ./tools/ci/cigate test-filtered -min-passed 2 \
+            -require-pass '^TestShutdown_DrainsInFlightWorkThenRefusesSubmissions$' \
+            -- go test -asan -count=1 -timeout 10m ./tests/shutdown/
+          go run ./tools/ci/cigate test-filtered -min-passed 1 \
+            -require-pass '^TestShutdown_ReportsWorkItCannotDrain$' \
+            -- go test -asan -count=1 -timeout 10m ./tests/shutdown_incomplete/
+
       # The rest of the Rust test binaries, in steps of their own so each failure
       # names its cause and none hides R4 above or another below. Prebuilt std
       # and --locked, like the allocator suite: -Zbuild-std buys nothing for tests
