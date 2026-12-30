@@ -45,20 +45,41 @@ func runR5(pass *analysis.Pass) (any, error) {
 		return nil, nil
 	}
 
-	exportSet, _, err := resolveExports(r5ExportsFlag, info.PkgDir)
+	exportSet, _, listed, err := resolveExports(r5ExportsFlag, info.PkgDir)
 	if err != nil {
 		return nil, err
 	}
 
-	// 2. Check #cgo noescape and #cgo nocallback for every Go reference to an export.
+	// 2. Check #cgo noescape and #cgo nocallback for every Go C call (and every
+	//    reference to an exported symbol), and flag unlisted C calls when an
+	//    export list is present, matching CLI mode.
 	type missingKey struct {
 		file string
 		sym  string
 		kind string
 	}
+	type unlistedKey struct {
+		file string
+		sym  string
+	}
 	reportedMissing := make(map[missingKey]bool)
+	reportedUnlisted := make(map[unlistedKey]bool)
 	for _, ref := range info.GoCRefs {
-		if !exportSet[ref.Name] {
+		if CrossFreeAllowed(ref.Filename) {
+			continue
+		}
+		if ref.IsCall {
+			if IsExemptCSymbol(ref.Name) {
+				continue
+			}
+			if listed && !exportSet[ref.Name] {
+				uk := unlistedKey{file: ref.Filename, sym: ref.Name}
+				if !reportedUnlisted[uk] {
+					reportedUnlisted[uk] = true
+					pass.Reportf(ref.Pos, "R5: unlisted C.%s call is not in exports.txt", ref.Name)
+				}
+			}
+		} else if !exportSet[ref.Name] {
 			continue
 		}
 		for _, kind := range []string{"noescape", "nocallback"} {

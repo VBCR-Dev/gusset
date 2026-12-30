@@ -48,7 +48,10 @@ read it.
 ![Serial and parallel cost against work size](img/crossover.svg)
 
 On Linux x86-64 the sweep also has a pure-Go arm, raw cgo behind a channel
-semaphore (SemCgo), and an out-of-process arm (IsolateIPC):
+semaphore (SemCgo), and an out-of-process arm (IsolateIPC). Every crossover arm
+verifies the exact `rs_spin` checksum inside the timed loop and reports
+`cpu-ns/op` (`IsolateIPC`'s `cpu-ns/op` measures parent-process CPU time via
+`RUSAGE_SELF`, excluding the live worker child process):
 
 ![Serial and parallel cost against work size on Linux x86-64](img/crossover-linux-amd64.svg)
 
@@ -60,7 +63,11 @@ certified via `bench/record.sh` and passing the 10% arm calibration tolerance):
 ## Threads and memory under concurrency
 
 The failure the library exists to prevent: blocking cgo's thread count tracks
-concurrency, Gusset's tracks the pool.
+concurrency, Gusset's tracks the pool. `make bench-scaling` runs `SCALING_COUNT`
+(default 6) isolated `-count=1` processes per transport via
+`RECORD_ISOLATE_REPS=1` so Go's non-shrinking OS thread pool starts clean on
+every repetition and records real `peakDthreads` deltas across all samples
+rather than inheriting threads from repetition 1.
 
 ![OS threads on darwin](img/threads.svg)
 

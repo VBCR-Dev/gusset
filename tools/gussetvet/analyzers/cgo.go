@@ -22,6 +22,90 @@ type GoCRef struct {
 	Filename string
 	Pos      token.Pos
 	Line     int
+	IsCall   bool
+}
+
+// exemptCSymbols lists cgo built-in helpers and standard C scalar/stdint type
+// names whose `C.<name>(x)` syntax is a Go/cgo conversion or helper rather than
+// a call to a C function requiring #cgo noescape / nocallback.
+var exemptCSymbols = map[string]bool{
+	// cgo built-in helpers
+	"GoBytes":   true,
+	"GoString":  true,
+	"GoStringN": true,
+	"CString":   true,
+	"CBytes":    true,
+
+	// C built-in scalar types
+	"char":          true,
+	"schar":         true,
+	"uchar":         true,
+	"short":         true,
+	"ushort":        true,
+	"int":           true,
+	"uint":          true,
+	"long":          true,
+	"ulong":         true,
+	"longlong":      true,
+	"ulonglong":     true,
+	"float":         true,
+	"double":        true,
+	"complexfloat":  true,
+	"complexdouble": true,
+	"bool":          true,
+	"_Bool":         true,
+	"void":          true,
+
+	// stdint / stddef / sys types
+	"int8_t":         true,
+	"int16_t":        true,
+	"int32_t":        true,
+	"int64_t":        true,
+	"uint8_t":        true,
+	"uint16_t":       true,
+	"uint32_t":       true,
+	"uint64_t":       true,
+	"int_least8_t":   true,
+	"int_least16_t":  true,
+	"int_least32_t":  true,
+	"int_least64_t":  true,
+	"uint_least8_t":  true,
+	"uint_least16_t": true,
+	"uint_least32_t": true,
+	"uint_least64_t": true,
+	"int_fast8_t":    true,
+	"int_fast16_t":   true,
+	"int_fast32_t":   true,
+	"int_fast64_t":   true,
+	"uint_fast8_t":   true,
+	"uint_fast16_t":  true,
+	"uint_fast32_t":  true,
+	"uint_fast64_t":  true,
+	"intptr_t":       true,
+	"uintptr_t":      true,
+	"intmax_t":       true,
+	"uintmax_t":      true,
+	"size_t":         true,
+	"ssize_t":        true,
+	"ptrdiff_t":      true,
+	"wchar_t":        true,
+	"off_t":          true,
+	"pid_t":          true,
+	"uid_t":          true,
+	"gid_t":          true,
+	"mode_t":         true,
+	"time_t":         true,
+}
+
+// IsExemptCSymbol reports whether name is a cgo helper or standard C scalar/type
+// name whose `C.<name>(x)` form is a conversion rather than a C function call.
+func IsExemptCSymbol(name string) bool {
+	if exemptCSymbols[name] {
+		return true
+	}
+	return strings.HasPrefix(name, "struct_") ||
+		strings.HasPrefix(name, "union_") ||
+		strings.HasPrefix(name, "enum_")
 }
 
 // ExportComment represents a `//export <name>` cgo callback directive.
@@ -175,7 +259,7 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 		preambles := extractPreambles(file, fset)
 		for _, pr := range preambles {
 			for _, line := range strings.Split(pr.text, "\n") {
-				trimmed := strings.TrimSpace(line)
+				trimmed := strings.Join(strings.Fields(line), " ")
 				if strings.HasPrefix(trimmed, "#cgo ") {
 					info.Directives[trimmed] = true
 					info.SawCgo = true
@@ -321,29 +405,94 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 		}
 	}
 
-	ast.Inspect(f, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.SelectorExpr:
-			ident, ok := node.X.(*ast.Ident)
-			if !ok || ident.Name != "C" {
+	isCPkgIdent := func(ident *ast.Ident) bool {
+		if ident == nil || ident.Name != "C" {
+			return false
+		}
+		// Use pass.TypesInfo to ensure `C` is NOT a local variable, parameter,
+		// type, or non-C package shadowing the "C" pseudo-package.
+		if pass.TypesInfo != nil {
+			if obj := pass.TypesInfo.Uses[ident]; obj != nil {
+				pkgName, isPkg := obj.(*types.PkgName)
+				if !isPkg {
+					return false
+				}
+				if pkgName.Imported() != nil && pkgName.Imported().Path() != "C" {
+					return false
+				}
 				return true
 			}
-			// Use pass.TypesInfo to ensure `C` is NOT a local variable, parameter,
-			// type, or non-C package shadowing the "C" pseudo-package.
-			if pass.TypesInfo != nil {
-				if obj := pass.TypesInfo.Uses[ident]; obj != nil {
-					pkgName, isPkg := obj.(*types.PkgName)
-					if !isPkg {
-						// Local variable / const / func / type named C — not import "C".
-						return true
-					}
-					if pkgName.Imported() != nil && pkgName.Imported().Path() != "C" {
-						return true
-					}
-				} else if !hasRawCImport {
+			return hasRawCImport
+		}
+		return hasRawCImport
+	}
+
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			funExpr := node.Fun
+			for {
+				p, ok := funExpr.(*ast.ParenExpr)
+				if !ok {
+					break
+				}
+				funExpr = p.X
+			}
+			switch fun := funExpr.(type) {
+			case *ast.SelectorExpr:
+				ident, ok := fun.X.(*ast.Ident)
+				if !ok || !isCPkgIdent(ident) {
 					return true
 				}
-			} else if !hasRawCImport {
+				if pass.TypesInfo != nil {
+					if tv, ok := pass.TypesInfo.Types[fun]; ok && tv.IsType() {
+						return true
+					}
+				}
+				if IsExemptCSymbol(fun.Sel.Name) {
+					return true
+				}
+				p := pass.Fset.Position(fun.Pos())
+				info.GoCRefs = append(info.GoCRefs, GoCRef{
+					Name:     fun.Sel.Name,
+					Filename: filepath.Clean(p.Filename),
+					Pos:      fun.Pos(),
+					Line:     p.Line,
+					IsCall:   true,
+				})
+			case *ast.Ident:
+				var cName string
+				if after, ok := strings.CutPrefix(fun.Name, "_Cfunc_"); ok {
+					cName = after
+				} else if after, ok := strings.CutPrefix(fun.Name, "_C2func_"); ok {
+					cName = after
+				} else {
+					return true
+				}
+				if cName == "" || IsExemptCSymbol(cName) {
+					return true
+				}
+				p := pass.Fset.Position(fun.Pos())
+				if isCgoGeneratedName(p.Filename) {
+					return true
+				}
+				if pass.TypesInfo != nil {
+					if _, isUse := pass.TypesInfo.Uses[fun]; !isUse {
+						return true
+					}
+				}
+				info.GoCRefs = append(info.GoCRefs, GoCRef{
+					Name:     cName,
+					Filename: filepath.Clean(p.Filename),
+					Pos:      fun.Pos(),
+					Line:     p.Line,
+					IsCall:   true,
+				})
+			}
+
+		case *ast.SelectorExpr:
+			ident, ok := node.X.(*ast.Ident)
+			if !ok || !isCPkgIdent(ident) {
 				return true
 			}
 			p := pass.Fset.Position(node.Pos())
@@ -429,14 +578,17 @@ func dedupGoCRefs(refs []GoCRef) []GoCRef {
 		line int
 		name string
 	}
-	seen := make(map[key]bool, len(refs))
+	indexByKey := make(map[key]int, len(refs))
 	out := make([]GoCRef, 0, len(refs))
 	for _, r := range refs {
 		k := key{file: r.Filename, line: r.Line, name: r.Name}
-		if seen[k] {
+		if idx, exists := indexByKey[k]; exists {
+			if r.IsCall {
+				out[idx].IsCall = true
+			}
 			continue
 		}
-		seen[k] = true
+		indexByKey[k] = len(out)
 		out = append(out, r)
 	}
 	return out

@@ -5,6 +5,8 @@ package r5clean
 #cgo nocallback gusset_submit
 #cgo noescape gusset_cancel
 #cgo nocallback gusset_cancel
+#cgo noescape pure_helper
+#cgo nocallback pure_helper
 
 extern void gusset_submit(void);
 extern void gusset_cancel(void);

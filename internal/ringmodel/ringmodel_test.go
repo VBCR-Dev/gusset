@@ -91,6 +91,17 @@ func TestRingFaultConviction(t *testing.T) {
 				ringmodel.FaultTornDelivery,
 			},
 		},
+		{
+			name: "skip_failed_wake_reconciliation",
+			cfg: ringmodel.RingConfig{
+				Capacity:                 2,
+				ProducerTickets:          [][]uint64{{1}},
+				PipeCap:                  2,
+				InjectFailedWake:         true,
+				SkipReconcileFailedWakes: true,
+			},
+			wantKinds: []ringmodel.FaultKind{ringmodel.FaultTokenLeak},
+		},
 	}
 
 	for _, tc := range cases {
@@ -173,6 +184,16 @@ func TestRingContractedProtocolZeroFaults(t *testing.T) {
 				StoreBuffer:     true,
 			},
 			maxStates: 300000,
+		},
+		{
+			name: "failed_wake_reconciliation_bitfield",
+			cfg: ringmodel.RingConfig{
+				Capacity:         2,
+				ProducerTickets:  [][]uint64{{1}, {2}},
+				PipeCap:          2,
+				InjectFailedWake: true,
+			},
+			maxStates: 200000,
 		},
 	}
 
@@ -258,6 +279,49 @@ func TestHandleFaultConviction(t *testing.T) {
 			},
 			wantKind: ringmodel.FaultOrphanedWaiter,
 		},
+		{
+			name: "submit_skip_poison_guard",
+			cfg: ringmodel.HandleConfig{
+				PoolSize:                 1,
+				Callers:                  []ringmodel.CallerAction{ringmodel.ActionAllocBuffer, ringmodel.ActionSubmitOnly},
+				AllocBufferTriggersPanic: true,
+				SubmitSkipPoisonGuard:    true,
+			},
+			wantKind: ringmodel.FaultWorkAfterPoison,
+		},
+		{
+			name: "alloc_buffer_skip_poison_latch",
+			cfg: ringmodel.HandleConfig{
+				PoolSize:                   1,
+				MaxUncollected:             1,
+				Callers:                    []ringmodel.CallerAction{ringmodel.ActionSubmitOnly, ringmodel.ActionSubmitOnly, ringmodel.ActionAllocBuffer},
+				AllocBufferTriggersPanic:   true,
+				AllocBufferSkipPoisonLatch: true,
+			},
+			wantKind: ringmodel.FaultDeadlock,
+		},
+		{
+			name: "poison_skip_stop_signal",
+			cfg: ringmodel.HandleConfig{
+				PoolSize:                 1,
+				MaxUncollected:           1,
+				Callers:                  []ringmodel.CallerAction{ringmodel.ActionSubmitOnly, ringmodel.ActionSubmitOnly, ringmodel.ActionAllocBuffer},
+				AllocBufferTriggersPanic: true,
+				PoisonSkipStopSignal:     true,
+			},
+			wantKind: ringmodel.FaultDeadlock,
+		},
+		{
+			name: "uncollected_keep_permit_on_block",
+			cfg: ringmodel.HandleConfig{
+				PoolSize:                     1,
+				MaxUncollected:               1,
+				Callers:                      []ringmodel.CallerAction{ringmodel.ActionSubmitOnly, ringmodel.ActionSubmitOnly},
+				RunClose:                     true,
+				UncollectedKeepPermitOnBlock: true,
+			},
+			wantKind: ringmodel.FaultPermitLeak,
+		},
 	}
 
 	for _, tc := range cases {
@@ -334,6 +398,58 @@ func TestHandleContractedLifecycleZeroFaults(t *testing.T) {
 					ringmodel.ActionSubmitAndWait,
 				},
 				RunClose: true,
+			},
+			maxStates: 300000,
+		},
+		{
+			name: "worker_panic_poisons_and_wakes_stop",
+			cfg: ringmodel.HandleConfig{
+				PoolSize: 1,
+				Callers: []ringmodel.CallerAction{
+					ringmodel.ActionSubmitAndWait,
+					ringmodel.ActionSubmitAndWait,
+				},
+				WorkerPanics: true,
+				RunClose:     true,
+			},
+			maxStates: 300000,
+		},
+		{
+			name: "alloc_buffer_poison_latch_wakes_uncollected",
+			cfg: ringmodel.HandleConfig{
+				PoolSize:       1,
+				MaxUncollected: 1,
+				Callers: []ringmodel.CallerAction{
+					ringmodel.ActionSubmitOnly,
+					ringmodel.ActionSubmitOnly,
+					ringmodel.ActionAllocBuffer,
+				},
+				AllocBufferTriggersPanic: true,
+			},
+			maxStates: 300000,
+		},
+		{
+			name: "max_uncollected_backpressure_and_close",
+			cfg: ringmodel.HandleConfig{
+				PoolSize:       1,
+				MaxUncollected: 1,
+				Callers: []ringmodel.CallerAction{
+					ringmodel.ActionSubmitOnly,
+					ringmodel.ActionSubmitAndWait,
+				},
+				RunClose: true,
+			},
+			maxStates: 300000,
+		},
+		{
+			name: "max_uncollected_backpressure_discard_wakes",
+			cfg: ringmodel.HandleConfig{
+				PoolSize:       1,
+				MaxUncollected: 1,
+				Callers: []ringmodel.CallerAction{
+					ringmodel.ActionSubmitAndDiscard,
+					ringmodel.ActionSubmitAndWait,
+				},
 			},
 			maxStates: 300000,
 		},

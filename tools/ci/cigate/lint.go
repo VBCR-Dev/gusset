@@ -171,6 +171,16 @@ func buildLintConfig(rootFlag, versionsFlag string, stdout, stderr io.Writer) (*
 	if _, err := os.Stat(filepath.Join(toolRoot, "tools", "gussetvet", "main.go")); err != nil {
 		if _, err2 := os.Stat(filepath.Join(root, "tools", "gussetvet", "main.go")); err2 == nil {
 			toolRoot = root
+		} else {
+			for d := cwd; ; d = filepath.Dir(d) {
+				if _, err3 := os.Stat(filepath.Join(d, "tools", "gussetvet", "main.go")); err3 == nil {
+					toolRoot = d
+					break
+				}
+				if filepath.Dir(d) == d {
+					break
+				}
+			}
 		}
 	}
 
@@ -675,6 +685,37 @@ var modernizeAnalyzers = []string{
 	"-forvar", "-slicesbackward", "-stringscutprefix", "-slicescontains", "-mapsloop",
 }
 
+// gussetvetVetFlags returns the go vet -vettool=gussetvet analyzer flags for
+// mod. It enables the GateAnalyzers set (R4, R5, R6/R16) and omits R1 so
+// non-shim caller packages without exports.txt do not fail. Phase-0 seed
+// benchmarks under bench/seed/ intentionally include unannotated cgo calls
+// (for example bench/seed/esc comparing plain vs #cgo noescape), so they run
+// R4 and R6 without R5.
+func gussetvetVetFlags(mod string) []string {
+	if mod == "bench/seed" || strings.HasPrefix(mod, "bench/seed/") {
+		return []string{"-gussetr4", "-gussetr6"}
+	}
+	return []string{"-gussetr4", "-gussetr5", "-gussetr6"}
+}
+
+func (c *lintConfig) buildGussetvet() (string, func(), error) {
+	gussetvetPkg := filepath.Join(c.toolRoot, "tools", "gussetvet")
+	tmpDir, err := os.MkdirTemp("", "cigate-gussetvet-*")
+	if err != nil {
+		return "", nil, err
+	}
+	binName := "gussetvet"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(tmpDir, binName)
+	if err := c.runCmd(c.root, c.env, "go", "-C", gussetvetPkg, "build", "-o", binPath, "."); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, err
+	}
+	return binPath, func() { _ = os.RemoveAll(tmpDir) }, nil
+}
+
 func (c *lintConfig) stepGoVet() error {
 	mods, err := discoverGoModules(c.root)
 	if err != nil {
@@ -689,6 +730,13 @@ func (c *lintConfig) stepGoVet() error {
 		fmt.Fprintln(c.stderr, "go tool -n fix failed; the modernize analyzers did not run")
 		failed = true
 	}
+	gussetvetBin, cleanupGussetvet, err := c.buildGussetvet()
+	if err != nil {
+		fmt.Fprintf(c.stderr, "building gussetvet failed; gussetvet vettool analyzers did not run: %v\n", err)
+		failed = true
+	} else {
+		defer cleanupGussetvet()
+	}
 	for _, mod := range mods {
 		modAbs := filepath.Join(c.root, filepath.FromSlash(mod))
 		fmt.Fprintf(c.stdout, "  go vet [%s] (default)\n", mod)
@@ -698,6 +746,14 @@ func (c *lintConfig) stepGoVet() error {
 		if fixTool != "" {
 			fmt.Fprintf(c.stdout, "  go vet [%s] (modernize analyzers)\n", mod)
 			args := append([]string{"vet", "-vettool=" + fixTool}, modernizeAnalyzers...)
+			if err := c.runCmd(modAbs, c.env, "go", append(args, "./...")...); err != nil {
+				failed = true
+			}
+		}
+		if gussetvetBin != "" {
+			flags := gussetvetVetFlags(mod)
+			fmt.Fprintf(c.stdout, "  go vet [%s] (gussetvet)\n", mod)
+			args := append([]string{"vet", "-vettool=" + gussetvetBin}, flags...)
 			if err := c.runCmd(modAbs, c.env, "go", append(args, "./...")...); err != nil {
 				failed = true
 			}
@@ -712,12 +768,28 @@ func (c *lintConfig) stepGoVet() error {
 			if err := c.runCmd(modAbs, c.env, "go", "vet", "-tags", tag, "./..."); err != nil {
 				failed = true
 			}
+			if gussetvetBin != "" {
+				flags := gussetvetVetFlags(mod)
+				fmt.Fprintf(c.stdout, "  go vet [%s] (gussetvet -tags %s)\n", mod, tag)
+				args := append([]string{"vet", "-vettool=" + gussetvetBin, "-tags", tag}, flags...)
+				if err := c.runCmd(modAbs, c.env, "go", append(args, "./...")...); err != nil {
+					failed = true
+				}
+			}
 		}
 		for _, exp := range tags.experimentTags {
 			fmt.Fprintf(c.stdout, "  go vet [%s] (GOEXPERIMENT=%s)\n", mod, exp)
 			expEnv := setEnv(c.env, "GOEXPERIMENT", exp)
 			if err := c.runCmd(modAbs, expEnv, "go", "vet", "./..."); err != nil {
 				failed = true
+			}
+			if gussetvetBin != "" {
+				flags := gussetvetVetFlags(mod)
+				fmt.Fprintf(c.stdout, "  go vet [%s] (gussetvet GOEXPERIMENT=%s)\n", mod, exp)
+				args := append([]string{"vet", "-vettool=" + gussetvetBin}, flags...)
+				if err := c.runCmd(modAbs, expEnv, "go", append(args, "./...")...); err != nil {
+					failed = true
+				}
 			}
 		}
 		for _, osTag := range tags.osTags {
