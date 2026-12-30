@@ -15,6 +15,11 @@ import (
 // pre-allocated round-trip, Rust-allocated (mode 16), and chunked streaming
 // transfers via NewBuffer, Submit, and WaitBuffer. Reports throughput (MB/s via
 // b.SetBytes), allocations, cpu-ns/op, and per-transfer latency percentiles.
+//
+// The echo arms (RoundTrip, RoundTripPrealloc, ChunkedStream) count the bytes of
+// both directions, Mode16Allocated only the output. Earlier versions counted one
+// direction everywhere, so their echo MB/s is half of what the same speed reports
+// here; compare ns/op across that change, not MB/s.
 func BenchmarkAdversarialLargePayload(b *testing.B) {
 	sizes := []struct {
 		name  string
