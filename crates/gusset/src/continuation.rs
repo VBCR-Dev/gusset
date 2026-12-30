@@ -18,9 +18,16 @@
 //!   live continuations for that handle.
 
 use crate::alloc::BufferAlloc;
+use crate::ffi::guard::{
+    clear_panic_location, drop_panic_payload, extract_panic_payload, restore_panic_location,
+    take_panic_location,
+};
+use crate::ffi::{LogContext, LogLevel, log_structured};
 use crate::header::JobContext;
 use crate::pool::{JobOutput, MAX_INLINE_INPUT};
+use std::any::Any;
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -151,39 +158,74 @@ mod kani_proofs {
     }
 }
 
-/// Drops a boxed continuation behind an unwind firewall (I2, I4).
+/// Drops engine-owned states, each behind its own unwind firewall, and returns
+/// the first destructor panic for the caller to raise or [`discard_panic`].
 ///
-/// Engine-owned `Continuation::drop` implementations may panic. Running them
-/// outside `self.entries` and inside `catch_unwind` prevents mutex poisoning,
-/// worker death, stranded Go waiter permits, and double-panic process aborts.
-fn drop_continuation_guarded(state: Box<dyn Continuation>) {
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        drop(state);
-    })) {
-        crate::ffi::guard::drop_panic_payload(payload);
-        crate::ffi::guard::clear_panic_location();
+/// The caller must not hold `entries`: a destructor may re-enter the store. The
+/// remaining states are dropped whatever an earlier one did, and the returned
+/// panic's own location is left recorded for this thread, not a later one's.
+///
+/// On a thread that is already unwinding the result is always `None`: a second
+/// unwind would abort the process, so every destructor panic is logged instead,
+/// and the location of the panic in flight is kept.
+fn drop_states(
+    states: impl IntoIterator<Item = Box<dyn Continuation>>,
+) -> Option<Box<dyn Any + Send>> {
+    let unwinding = std::thread::panicking();
+    let mut location = if unwinding {
+        take_panic_location()
+    } else {
+        None
+    };
+    let mut first = None;
+    for state in states {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(state))) {
+            if unwinding || first.is_some() {
+                discard_panic(payload);
+            } else {
+                location = take_panic_location();
+                first = Some(payload);
+            }
+        }
+    }
+    if let Some(location) = location {
+        restore_panic_location(location);
+    }
+    first
+}
+
+/// Drops `states` and lets the first destructor panic continue to the caller.
+///
+/// Inside a job that caller is the worker's firewall, which reports the panic
+/// and poisons the handle (I2).
+fn drop_states_and_raise(states: impl IntoIterator<Item = Box<dyn Continuation>>) {
+    if let Some(payload) = drop_states(states) {
+        resume_unwind(payload);
     }
 }
 
-/// Drops a single stored continuation entry behind an unwind firewall.
-fn drop_entry_guarded(entry: Entry) {
-    drop_continuation_guarded(entry.state);
-}
-
-/// Drops each entry inside its own unwind firewall so a panicking destructor
-/// never prevents remaining entries from running or triggers a double-panic abort.
-fn drop_entries_guarded(entries: Vec<Entry>) {
-    for entry in entries {
-        drop_entry_guarded(entry);
+/// Logs a destructor panic that has no caller to report to, and disposes of it.
+fn discard_panic(payload: Box<dyn Any + Send>) {
+    if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || {
+        let (file, line) = take_panic_location().map_or(("unknown_file", 0), |l| (l.file, l.line));
+        let msg = extract_panic_payload(payload);
+        log_structured(
+            LogLevel::Error,
+            &format!("gusset: continuation destructor panicked at {file}:{line}: {msg}"),
+            &LogContext::default(),
+        );
+    })) {
+        drop_panic_payload(secondary);
+        clear_panic_location();
     }
 }
 
 /// Extracts expired entries from `entries` without running their destructors
 /// while the mutex is held.
-fn take_expired(entries: &mut HashMap<u64, Entry>, now: Instant) -> Vec<Entry> {
+fn take_expired(entries: &mut HashMap<u64, Entry>, now: Instant) -> Vec<Box<dyn Continuation>> {
     entries
         .extract_if(|_, e| e.expires_at <= now)
-        .map(|(_, entry)| entry)
+        .map(|(_, entry)| entry.state)
         .collect()
 }
 
@@ -206,7 +248,7 @@ pub struct ContinuationStore {
 
 impl Drop for ContinuationStore {
     fn drop(&mut self) {
-        self.clear();
+        self.close_and_discard();
     }
 }
 
@@ -260,13 +302,20 @@ impl ContinuationStore {
     /// Expired entries are pruned first. Refuses if the store has been closed or
     /// poisoned, if the live count has reached `max_live`, if the token space is
     /// exhausted, or if the reserved token collides with a live entry.
+    ///
+    /// # Panics
+    ///
+    /// Re-raises a panic from the destructor of a pruned or refused
+    /// continuation, after the store is unlocked. If the insert itself had
+    /// succeeded, its token is lost and the entry stays until its TTL or
+    /// [`close_and_clear`](Self::close_and_clear).
     pub fn insert(
         &self,
         state: Box<dyn Continuation>,
         ttl: Option<Duration>,
     ) -> Result<u64, String> {
         if self.closed.load(Ordering::Acquire) {
-            drop_continuation_guarded(state);
+            drop_states_and_raise([state]);
             return Err("gusset: continuation store is closed or poisoned".to_string());
         }
         let now = Instant::now();
@@ -311,14 +360,15 @@ impl ContinuationStore {
             }
         };
 
-        drop_entries_guarded(expired);
-        if let Some(state) = rejected {
-            drop_continuation_guarded(state);
-        }
+        drop_states_and_raise(expired.into_iter().chain(rejected));
         result
     }
 
     /// Removes and returns the continuation for `token`, or `None` if missing or expired.
+    ///
+    /// # Panics
+    ///
+    /// Re-raises a panic from an expired continuation's destructor, after the store is unlocked.
     pub fn take(&self, token: u64) -> Option<Box<dyn Continuation>> {
         if token == 0 {
             return None;
@@ -329,13 +379,17 @@ impl ContinuationStore {
             guard.remove(&token)
         }?;
         if entry.expires_at <= now {
-            drop_entry_guarded(entry);
+            drop_states_and_raise([entry.state]);
             return None;
         }
         Some(entry.state)
     }
 
     /// Cancels and drops the continuation for `token`, returning whether one existed.
+    ///
+    /// # Panics
+    ///
+    /// Re-raises a panic from the continuation's destructor, after the store is unlocked.
     pub fn cancel(&self, token: u64) -> bool {
         if token == 0 {
             return false;
@@ -345,7 +399,7 @@ impl ContinuationStore {
             guard.remove(&token)
         };
         if let Some(entry) = removed {
-            drop_entry_guarded(entry);
+            drop_states_and_raise([entry.state]);
             true
         } else {
             false
@@ -353,6 +407,11 @@ impl ContinuationStore {
     }
 
     /// Prunes all expired continuations and returns the number dropped.
+    ///
+    /// # Panics
+    ///
+    /// Re-raises the first panic from a dropped continuation's destructor, after the store is unlocked
+    /// and the others are dropped.
     pub fn prune_expired(&self) -> usize {
         let now = Instant::now();
         let expired = {
@@ -360,23 +419,45 @@ impl ContinuationStore {
             take_expired(&mut guard, now)
         };
         let count = expired.len();
-        drop_entries_guarded(expired);
+        drop_states_and_raise(expired);
         count
     }
 
     /// Drops all live continuations for this handle.
+    ///
+    /// # Panics
+    ///
+    /// Re-raises the first panic from a dropped continuation's destructor, after the store is unlocked
+    /// and the others are dropped.
     pub fn clear(&self) {
-        let drained: Vec<Entry> = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard.drain().map(|(_, entry)| entry).collect()
-        };
-        drop_entries_guarded(drained);
+        drop_states_and_raise(self.drain());
     }
 
     /// Marks the store closed/poisoned and drops all live continuations.
+    ///
+    /// # Panics
+    ///
+    /// Re-raises the first panic from a dropped continuation's destructor, after the store is unlocked
+    /// and the others are dropped.
     pub fn close_and_clear(&self) {
         self.closed.store(true, Ordering::Release);
         self.clear();
+    }
+
+    /// [`close_and_clear`](Self::close_and_clear) for the paths with no job left
+    /// to report to (poisoning, closing the handle, dropping the store): a
+    /// destructor panic is logged, never raised.
+    pub(crate) fn close_and_discard(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(payload) = drop_states(self.drain()) {
+            discard_panic(payload);
+        }
+    }
+
+    /// Empties the store without running any destructor under the lock.
+    fn drain(&self) -> Vec<Box<dyn Continuation>> {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().map(|(_, entry)| entry.state).collect()
     }
 }
 
@@ -723,6 +804,26 @@ mod tests {
         }
     }
 
+    /// Runs `f`, which must re-raise a stored destructor's panic with the
+    /// location of the destructor and not a later one's (I2).
+    fn assert_raises<T>(what: &str, f: impl FnOnce() -> T) {
+        crate::ffi::guard::install_panic_hook();
+        clear_panic_location();
+        let Err(payload) = catch_unwind(AssertUnwindSafe(f)) else {
+            panic!("{what}: the destructor's panic was swallowed");
+        };
+        let file = take_panic_location().map(|l| l.file);
+        assert!(
+            file.is_some_and(|f| f.ends_with("continuation.rs")),
+            "{what}: location {file:?}"
+        );
+        assert_eq!(
+            extract_panic_payload(payload),
+            "continuation destructor boom",
+            "{what}"
+        );
+    }
+
     struct BombPayload;
     impl Drop for BombPayload {
         fn drop(&mut self) {
@@ -764,7 +865,7 @@ mod tests {
 
         // Multiple panicking entries must each drop inside their own catch_unwind
         // without aborting or poisoning self.entries.
-        store.clear();
+        assert_raises("clear", || store.clear());
         assert_eq!(drops.load(Ordering::SeqCst), 3);
         assert!(store.is_empty());
         assert!(!store.entries.is_poisoned());
@@ -788,7 +889,7 @@ mod tests {
         );
         assert!(bomb_res.is_ok(), "bomb insert failed: {bomb_res:?}");
 
-        store.close_and_clear();
+        store.close_and_discard();
         assert_eq!(drops.load(Ordering::SeqCst), 6);
         assert!(store.is_empty());
         assert!(!store.entries.is_poisoned());
@@ -821,7 +922,7 @@ mod tests {
         }
         assert_eq!(store.len(), 3);
         std::thread::sleep(Duration::from_millis(35));
-        assert_eq!(store.prune_expired(), 2);
+        assert_raises("prune_expired", || store.prune_expired());
         assert_eq!(drops.load(Ordering::SeqCst), 2);
         assert!(!store.entries.is_poisoned());
         assert_eq!(store.len(), 1);
@@ -839,6 +940,7 @@ mod tests {
             Err(e) => panic!("insert expired for take failed: {e}"),
         };
         std::thread::sleep(Duration::from_millis(2));
+        assert_raises("take", || store.take(expired_tok).is_none());
         assert!(store.take(expired_tok).is_none());
         assert_eq!(drops.load(Ordering::SeqCst), 4);
         assert!(!store.entries.is_poisoned());
@@ -853,7 +955,8 @@ mod tests {
             Ok(t) => t,
             Err(e) => panic!("insert for cancel failed: {e}"),
         };
-        assert!(store.cancel(cancel_tok));
+        assert_raises("cancel", || store.cancel(cancel_tok));
+        assert!(!store.cancel(cancel_tok));
         assert_eq!(drops.load(Ordering::SeqCst), 5);
         assert!(!store.entries.is_poisoned());
     }
@@ -863,7 +966,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let store = ContinuationStore::new(1, Duration::from_secs(60));
 
-        // Expired entry pruned during insert panics in drop; insert still succeeds.
+        // Expired entry pruned during insert panics in drop: the insert raises it.
         let expired = store.insert(
             Box::new(PanicOnDropCont {
                 drops: Arc::clone(&drops),
@@ -873,27 +976,29 @@ mod tests {
         assert!(expired.is_ok(), "insert expired failed: {expired:?}");
         std::thread::sleep(Duration::from_millis(2));
 
-        let live_tok = match store.insert(
-            Box::new(CountingCont {
-                _drop: DropCounter(Arc::clone(&drops)),
-                step: 1,
-            }),
-            None,
-        ) {
-            Ok(t) => t,
-            Err(e) => panic!("insert after expired failed: {e}"),
-        };
+        assert_raises("insert over an expired entry", || {
+            store.insert(
+                Box::new(CountingCont {
+                    _drop: DropCounter(Arc::clone(&drops)),
+                    step: 1,
+                }),
+                None,
+            )
+        });
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(store.len(), 1);
+        let live_tok = 2;
         assert!(!store.entries.is_poisoned());
 
         // Capacity rejection drops the rejected panicking continuation outside the mutex.
-        let cap_err = store.insert(
-            Box::new(PanicOnDropCont {
-                drops: Arc::clone(&drops),
-            }),
-            None,
-        );
-        assert!(cap_err.is_err());
+        assert_raises("insert at capacity", || {
+            store.insert(
+                Box::new(PanicOnDropCont {
+                    drops: Arc::clone(&drops),
+                }),
+                None,
+            )
+        });
         assert_eq!(drops.load(Ordering::SeqCst), 2);
         assert!(!store.entries.is_poisoned());
         assert!(store.cancel(live_tok));
@@ -901,26 +1006,28 @@ mod tests {
 
         // Token exhaustion rejection drops the rejected panicking continuation outside the mutex.
         store.next_token.store(TOKEN_CEILING, Ordering::Relaxed);
-        let ceiling_err = store.insert(
-            Box::new(PanicOnDropCont {
-                drops: Arc::clone(&drops),
-            }),
-            None,
-        );
-        assert!(ceiling_err.is_err());
+        assert_raises("insert at the token ceiling", || {
+            store.insert(
+                Box::new(PanicOnDropCont {
+                    drops: Arc::clone(&drops),
+                }),
+                None,
+            )
+        });
         assert_eq!(drops.load(Ordering::SeqCst), 4);
         assert_eq!(store.next_token.load(Ordering::Relaxed), TOKEN_CEILING);
         assert!(!store.entries.is_poisoned());
 
         // Closed rejection drops the rejected panicking continuation safely.
         store.close_and_clear();
-        let closed_err = store.insert(
-            Box::new(PanicOnDropCont {
-                drops: Arc::clone(&drops),
-            }),
-            None,
-        );
-        assert!(closed_err.is_err());
+        assert_raises("insert into a closed store", || {
+            store.insert(
+                Box::new(PanicOnDropCont {
+                    drops: Arc::clone(&drops),
+                }),
+                None,
+            )
+        });
         assert_eq!(drops.load(Ordering::SeqCst), 5);
         assert!(!store.entries.is_poisoned());
     }
@@ -998,8 +1105,9 @@ mod tests {
 
         store.next_token.store(t1, Ordering::Relaxed);
         let err = match store.insert(
-            Box::new(PanicOnDropCont {
-                drops: Arc::clone(&drops),
+            Box::new(CountingCont {
+                _drop: DropCounter(Arc::clone(&drops)),
+                step: 43,
             }),
             None,
         ) {
@@ -1008,6 +1116,18 @@ mod tests {
         };
         assert!(err.contains("collision"), "unexpected error: {err}");
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // The same refusal with a panicking destructor raises that panic.
+        store.next_token.store(t1, Ordering::Relaxed);
+        assert_raises("insert on a token collision", || {
+            store.insert(
+                Box::new(PanicOnDropCont {
+                    drops: Arc::clone(&drops),
+                }),
+                None,
+            )
+        });
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
         assert_eq!(store.len(), 1);
         assert!(!store.entries.is_poisoned());
 
@@ -1015,6 +1135,41 @@ mod tests {
         let live = store.take(t1);
         assert!(live.is_some());
         drop(live);
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+    }
+
+    /// A store call made while an engine panic is unwinding must neither abort
+    /// nor replace that panic's recorded location with the destructor's.
+    #[test]
+    fn destructor_panic_during_an_unwind_keeps_the_original_location() {
+        struct CancelOnDrop<'a>(&'a ContinuationStore, u64);
+        impl Drop for CancelOnDrop<'_> {
+            fn drop(&mut self) {
+                assert!(self.0.cancel(self.1));
+            }
+        }
+
+        crate::ffi::guard::install_panic_hook();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let store = ContinuationStore::new(4, Duration::from_secs(60));
+        let token = match store.insert(
+            Box::new(PanicOnDropCont {
+                drops: Arc::clone(&drops),
+            }),
+            None,
+        ) {
+            Ok(t) => t,
+            Err(e) => panic!("insert failed: {e}"),
+        };
+        let mut line = 0;
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _cancel = CancelOnDrop(&store, token);
+            line = line!() + 1;
+            panic!("engine boom");
+        }));
+        assert_eq!(take_panic_location().map(|l| l.line), Some(line));
+        let Err(payload) = caught;
+        assert_eq!(extract_panic_payload(payload), "engine boom");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }
