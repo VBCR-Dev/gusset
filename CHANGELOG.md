@@ -44,6 +44,7 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 - **`gussetseal` on Linux keeps common symbols global when it seals with `llvm-objcopy` (`tools/gussetseal/main.go`).** They became local before, and a program linked against the sealed archive could crash. A symbol that is both a COMDAT group name and a common no longer fails the seal with "multiple redefinition".
 - **`cigate lint` runs the tool binary whose version it checked, not another build earlier on `PATH` (`tools/ci/cigate/lint.go`).** `make lint` and CI were not affected.
 - **Rust buffers are freed when `Take` or `BufAlloc` refuses the pointer or length it was given (`internal/ffi/ffi.go`).**
+- **`go generate ./internal/ffi` stages the archive from `target/$CARGO_BUILD_TARGET` when that variable is set, and fails if none is there instead of staging the host's (`internal/ffi/gen.go`).**
 
 ### Changed
 

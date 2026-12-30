@@ -20,7 +20,7 @@ completion path works there.
 | Target | Status | Verified by |
 | :--- | :--- | :--- |
 | `aarch64-apple-darwin` | supported | `unit`, `soak`, `allocator-api`, `r14`, `adopter` (runtime); `cross` (compile) |
-| `x86_64-apple-darwin` | supported | `r14` under Rosetta on the arm64 runner and dedicated leading-edge Rosetta legs across Go RC, Go Tip, Rust beta, and Rust nightly (runtime); `cross` (compile) |
+| `x86_64-apple-darwin` | supported | `r14` under Rosetta on the arm64 runner (runtime); `cross` (compile). The daily `go-rc`, `go-tip` and `rust-leading-edge` Rosetta legs are new and have not run yet |
 | `x86_64-unknown-linux-gnu` | supported | `unit`, `race`, `soak`, `cgocheck2`, `memlimit`, `lint`, `bench`, `fuzz`, `r14`, `adopter`, the two floor jobs; nightly `sanitizer` (ASan), `miri`, `hammer`, `hammer-heap` (runtime) |
 | `aarch64-unknown-linux-gnu` | supported | `unit` and `r14` on a native arm64 runner (runtime); `cross` (compile) |
 | `x86_64-unknown-linux-musl` | supported | `musl` (`TestPitfall_DeepRecursionOnWorkerStack`, `TestPitfall_ThreadCapBoundedSoak`, `./tests/panic_zoo/...`, `TestPitfall_HandlePoisoning`, `worker_stack_is_explicitly_sized_not_inherited`, `rust_unwind_reclaim`), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`), `musl-beta` (Rust 1.102 `static-pie` default and `-C target-feature=-crt-static`) on `ubuntu-latest` (runtime); `cross` (compile) |
