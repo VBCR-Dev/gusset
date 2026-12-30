@@ -506,8 +506,8 @@ func TestGateWiring(t *testing.T) {
 
 	var allocBoundsLine string
 	for _, ll := range logicalLines(mkLines) {
-		if strings.HasPrefix(ll.text, "ALLOC_BOUNDS ?=") {
-			allocBoundsLine = strings.TrimPrefix(ll.text, "ALLOC_BOUNDS ?=")
+		if rest, ok := strings.CutPrefix(ll.text, "ALLOC_BOUNDS ?="); ok {
+			allocBoundsLine = rest
 			break
 		}
 	}
