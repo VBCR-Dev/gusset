@@ -178,6 +178,24 @@ jobs:
           set -euo pipefail
           go vet ./...
           go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+          GUSSETVET_DIR="$(mktemp -d)"
+          trap 'rm -rf "$GUSSETVET_DIR"' EXIT
+          GOWORK=off go -C tools/gussetvet build -o "$GUSSETVET_DIR/gussetvet" .
+          go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
+
+      # Probe the pinned staticcheck against Go 1.28 RC/tip type export data
+      # changes (tools/ci/versions.env). Runs last with if: success() || failure()
+      # so an export-data failure does not hide test, soak, or gussetvet results,
+      # and installs staticcheck directly instead of lint.sh install (whose
+      # shellcheck installer rejects macOS and arm64 runners).
+      - name: Staticcheck
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          . tools/ci/versions.env
+          echo "toolchain: $(go version) staticcheck: $STATICCHECK_VERSION"
+          go install "honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION"
+          tools/ci/lint.sh staticcheck
 
   go-musl:
     name: Go Leading-Edge (Linux musl, ${{ matrix.os }})
@@ -333,6 +351,10 @@ jobs:
           sh -euo pipefail <<'BINDINGS_VET' || rc=1
           go vet ./...
           go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+          GUSSETVET_DIR="$(mktemp -d)"
+          trap 'rm -rf "$GUSSETVET_DIR"' EXIT
+          GOWORK=off go -C tools/gussetvet build -o "$GUSSETVET_DIR/gussetvet" .
+          go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
           BINDINGS_VET
 
           exit "$rc"
