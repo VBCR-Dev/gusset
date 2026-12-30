@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-spin-policy bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs check-formal ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
+.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-spin-policy bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs check-formal ci-local docs docs-check cross fuzz fuzz-race clean install install-build uninstall bench-wasm
 
 GOBIN := $(shell go env GOBIN)
 ifeq ($(GOBIN),)
@@ -417,8 +417,12 @@ cross:
 	@echo "cross: all supported targets compile"
 
 # Native Go fuzzing over the FFI boundary. FUZZTIME is short by default so this is
-# usable locally; CI runs it longer.
+# usable locally; CI runs it longer. Pass FUZZ_RACE=1 or run `make fuzz-race` to
+# enable the Go race detector on the fuzz targets. That is a local tool: no
+# workflow runs it.
 FUZZTIME ?= 30s
+FUZZ_RACE ?=
+FUZZ_RACE_FLAG := $(if $(filter 1 true yes,$(FUZZ_RACE)),-race,)
 FUZZ_TARGETS ?= FuzzCallRefusesWithoutEngine FuzzDiagnosticEngineNeverAborts FuzzBufferLifecycle
 # The completion-record parsers (pipe bytes and ring slots) are internal to the
 # root package, so they fuzz there.
@@ -429,13 +433,16 @@ FUZZ_TARGETS_ROOT ?= FuzzTicketReaderPipeBytes FuzzRingSlotDecode \
 fuzz:
 	go generate ./internal/ffi
 	@for t in $(FUZZ_TARGETS); do \
-		echo "== fuzzing $$t for $(FUZZTIME)"; \
-		go test -run '^$$' -fuzz "^$$t\$$" -fuzztime $(FUZZTIME) ./tests/pitfalls/ || exit 1; \
+		echo "== fuzzing $$t for $(FUZZTIME)$(if $(FUZZ_RACE_FLAG), (race),)"; \
+		go test $(FUZZ_RACE_FLAG) -run '^$$' -fuzz "^$$t\$$" -fuzztime $(FUZZTIME) ./tests/pitfalls/ || exit 1; \
 	done
 	@for t in $(FUZZ_TARGETS_ROOT); do \
-		echo "== fuzzing $$t for $(FUZZTIME)"; \
-		go test -run '^$$' -fuzz "^$$t\$$" -fuzztime $(FUZZTIME) -fuzzminimizetime 10x . || exit 1; \
+		echo "== fuzzing $$t for $(FUZZTIME)$(if $(FUZZ_RACE_FLAG), (race),)"; \
+		go test $(FUZZ_RACE_FLAG) -run '^$$' -fuzz "^$$t\$$" -fuzztime $(FUZZTIME) -fuzzminimizetime 10x . || exit 1; \
 	done
+
+fuzz-race:
+	$(MAKE) fuzz FUZZ_RACE=1
 
 # One pipeline, shared with the CI "Lint & Boundary Audits" job: gofmt, go vet,
 # gussetvet, staticcheck, govulncheck, the forbidden-pattern audit, version parity, clippy

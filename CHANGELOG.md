@@ -53,6 +53,7 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 
 - **`gussetseal` on Linux looks for objcopy as `$OBJCOPY`, `llvm-objcopy`, the `llvm-tools` `rust-objcopy`, then the system `objcopy`.** It used `$OBJCOPY` or `objcopy` only. Set `OBJCOPY` to keep using GNU objcopy.
 - **Miri now runs the `Handle`, worker pool and FFI export tests: 138 of the 150 lib tests, with a floor of 130 in `matrix.yml` and `nightly.yml` (`pool/sys.rs`, `miri-reusable.yml`).** The nightly TSan job also plants a data race and fails if it is not reported.
+- **The nightly `hammer-tsan` job now runs a pure-Rust hammer under LLVM `libtsan`, on x86-64 and arm64 (`tests/rust/rust_hammer_tsan.rs`).** The old job linked a shim of empty functions, so it could not report a race in Rust. The ASan job gains an arm64 leg and the `--lib` tests, and the `race` job now covers both shutdown packages.
 - **A CI step whose `-run` filter names several tests fails unless each one passes (`-require-pass`, `tests/ci/filtered_tests_guard_test.go`), and `abi-exports.md` is checked against the ABI version and export list.**
 - **CI pins Rust 1.101.0; the 1.100 floor is unchanged (`DECISIONS.md` 2026-12-27).** The daily leading-edge workflow now covers arm64 musl, dynamic musl, the R2 refusals and the R14 harness.
 - **Most lines from `DrainLogs` are now JSON objects (`ts_ns`, `level`, `msg`, and the trace, handle, opcode and ticket when known).** A few are still plain text. A program that parses the old text must be updated.
