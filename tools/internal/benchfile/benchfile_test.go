@@ -76,6 +76,22 @@ func TestParseAcceptsCleanRecording(t *testing.T) {
 	}
 }
 
+func TestStripCalibrationHandlesSub10usNanosecondsAndLegacyUs(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"BenchmarkCrossoverSerial/Gusset/1000it-708ns", "BenchmarkCrossoverSerial/Gusset/1000it"},
+		{"BenchmarkCrossoverSerial/Gusset/1000it-1290ns", "BenchmarkCrossoverSerial/Gusset/1000it"},
+		{"BenchmarkCrossoverSerial/Gusset/1450it-1890ns", "BenchmarkCrossoverSerial/Gusset/1450it"},
+		{"BenchmarkCrossoverSerial/Gusset/10000it-7us", "BenchmarkCrossoverSerial/Gusset/10000it"},
+		{"BenchmarkThreadPressure/10000000it-12592us/Gusset/conc512", "BenchmarkThreadPressure/10000000it/Gusset/conc512"},
+	} {
+		if got := stripCalibration(tc.in); got != tc.want {
+			t.Errorf("stripCalibration(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 // The file that actually happened: two `make bench-crossover` runs teeing into
 // one results file while a third ran beside them. The previous parser read it
 // without complaint — it skipped every line it could not understand and charted
