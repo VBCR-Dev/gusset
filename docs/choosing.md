@@ -181,7 +181,7 @@ The arms recorded are noop, 718 ns, 7 µs, 72 µs and 720 µs, 10 repetitions ea
 
 *Provenance: `scaling-rawcgo-darwin-arm64-go1.27.1-rust1.98.0.txt` + `scaling-gusset-darwin-arm64-go1.27.1-rust1.98.0.txt` — host `Mac.lan` (Apple M5 Pro, darwin/arm64), Go 1.27.1, Rust 1.98.0, recorded 2026-09-21.*
 
-Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by **14.2 GiB** for blocking cgo and **643 MiB** for Gusset, over 226 and 10 extra OS threads — **64 MiB and 64 MiB per thread** respectively.
+Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by **14.2 GiB** for blocking cgo and **643 MiB** for Gusset, over 226.5 and 10 extra OS threads — **64 MiB and 64 MiB per thread** respectively.
 
 **Cost per call, by how much work the call does (linux/amd64).** Medians with 95% confidence intervals (`± %`) and `(min–max)` spread. Every transport runs the identical `rs_spin` integer loop, so the difference is transport alone.
 
@@ -220,7 +220,7 @@ The arms recorded are noop, 1.3 µs, 1.9 µs, 12 µs, 18 µs, 124 µs and 1.2 ms
 
 *Provenance: `scaling-rawcgo-linux-amd64-go1.27.5-rust1.100.1.txt` + `scaling-semcgo-linux-amd64-go1.27.5-rust1.100.1.txt` + `scaling-gusset-linux-amd64-go1.27.5-rust1.100.1.txt` — host `devbox` (Intel(R) Xeon(R) CPU @ 2.30GHz, linux/amd64), Go 1.27.5, Rust 1.100.1, recorded 2026-12-30.*
 
-Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by **344 MiB** for blocking cgo, **104 MiB** for SemCgo, and **68 MiB** for Gusset, over 32, 1, and 0 extra OS threads — **11 MiB, 104 MiB, and 137 MiB per thread** respectively.
+Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by **344 MiB** for blocking cgo, **104 MiB** for SemCgo, and **68 MiB** for Gusset, over 32.5, 1, and 0.5 extra OS threads respectively — **11 MiB per thread** for blocking cgo. SemCgo and Gusset added too few threads to divide by.
 
 **Spin policy comparison (`SpinBalanced` vs `SpinLowCPU`).** Medians with 95% confidence intervals (`± %`) and `(min–max)` spread from the committed spin-policy recording (`make bench-spin-policy`), showing wall-clock `ns/op` and process CPU time `cpu-ns/op` (`CPU / wall` in parentheses is the average active core count per call).
 

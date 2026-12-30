@@ -189,3 +189,42 @@ func TestTransportOrderingAcceptsRealMeasurement(t *testing.T) {
 		t.Fatalf("real measurement rejected: %v", err)
 	}
 }
+
+// A half-thread median growth used to print as "0 extra OS threads" beside a
+// per-thread figure divided by the unrounded half.
+func TestAddressSpaceSentence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		arms []threadGrowth
+		want string
+	}{
+		{
+			"every arm divides",
+			[]threadGrowth{{"blocking cgo", 226, 14464}, {"Gusset", 10, 643}},
+			"Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by " +
+				"**14.1 GiB** for blocking cgo and **643 MiB** for Gusset, over 226 and 10 extra OS threads — " +
+				"**64 MiB and 64 MiB per thread** respectively.\n",
+		},
+		{
+			"some arms add too few threads",
+			[]threadGrowth{{"blocking cgo", 32, 344}, {"SemCgo", 1, 104}, {"Gusset", 0.5, 68}},
+			"Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by " +
+				"**344 MiB** for blocking cgo, **104 MiB** for SemCgo, and **68 MiB** for Gusset, over 32, 1, and 0.5 " +
+				"extra OS threads respectively — **11 MiB per thread** for blocking cgo. " +
+				"SemCgo and Gusset added too few threads to divide by.\n",
+		},
+		{
+			"no arm divides",
+			[]threadGrowth{{"blocking cgo", 0, 4}, {"Gusset", -1, 2}},
+			"Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by " +
+				"**4 MiB** for blocking cgo and **2 MiB** for Gusset, over 0 and -1 extra OS threads respectively. " +
+				"blocking cgo and Gusset added too few threads to divide by.\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := addressSpaceSentence(32, 2048, tc.arms); got != tc.want {
+				t.Errorf("got  %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+}
