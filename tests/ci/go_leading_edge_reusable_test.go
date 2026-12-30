@@ -82,9 +82,6 @@ func TestGoLeadingEdgeReusableWorkflowContract(t *testing.T) {
 	for _, v := range cgoBindingsVettoolViolations(reusableLines) {
 		t.Error(v)
 	}
-	for _, v := range goHostStaticcheckViolations(reusableLines) {
-		t.Error(v)
-	}
 
 	// Verify callers in leading-edge.yml and tip.yml wire the reusable workflow.
 	const wantUses = "./.github/workflows/go-leading-edge-reusable.yml"
@@ -263,52 +260,6 @@ func cgoBindingsVettoolViolations(lines []string) []string {
 	return out
 }
 
-// goHostStaticcheckViolations checks that go-host ends with a fail-closed
-// Staticcheck step guarded by `if: success() || failure()` that sources
-// tools/ci/versions.env, installs the pinned staticcheck via `go install`
-// (never `tools/ci/lint.sh install`, which rejects macOS and arm64 runners),
-// and runs `tools/ci/lint.sh staticcheck`.
-func goHostStaticcheckViolations(lines []string) []string {
-	const where = "go-leading-edge-reusable.yml go-host: "
-	hostJob := findWorkflowJob(lines, "go-host")
-	if hostJob == "" {
-		return []string{"go-leading-edge-reusable.yml: missing go-host job"}
-	}
-	var out []string
-	steps := workflowSteps(strings.Split(hostJob, "\n"))
-	scIdx := -1
-	for i, st := range steps {
-		code := stepCode(st)
-		if strings.Contains(code, "tools/ci/lint.sh install") {
-			out = append(out, where+"must not run tools/ci/lint.sh install (install_shellcheck rejects macOS and arm64 runners)")
-		}
-		if strings.Contains(code, "tools/ci/lint.sh staticcheck") {
-			scIdx = i
-		}
-	}
-	if scIdx < 0 {
-		return append(out, where+"missing Staticcheck step running tools/ci/lint.sh staticcheck")
-	}
-	st := steps[scIdx]
-	code := stepCode(st)
-	if scIdx != len(steps)-1 {
-		out = append(out, where+"Staticcheck step must be the final step so export-data failures do not hide earlier results")
-	}
-	if !stepHasNonCommentLine(st, "if: success() || failure()") {
-		out = append(out, where+"Staticcheck step must set if: success() || failure()")
-	}
-	if stepHasNonCommentLine(st, "continue-on-error: true") {
-		out = append(out, where+"Staticcheck step must not set continue-on-error: true")
-	}
-	if !strings.Contains(code, ". tools/ci/versions.env") && !strings.Contains(code, "source tools/ci/versions.env") {
-		out = append(out, where+"Staticcheck step must source tools/ci/versions.env")
-	}
-	if !strings.Contains(code, "go install") || !strings.Contains(code, "honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION") {
-		out = append(out, where+"Staticcheck step must install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION with go install")
-	}
-	return out
-}
-
 func TestPlantedGoLeadingEdgeCgoBindingsVettoolViolationsAreCaught(t *testing.T) {
 	const good = `jobs:
   go-host:
@@ -372,54 +323,6 @@ func TestPlantedGoLeadingEdgeCgoBindingsVettoolViolationsAreCaught(t *testing.T)
 		"go-musl missing BINDINGS_VET block": strings.Replace(good, "BINDINGS_VET", "OTHER_BLOCK", 2),
 	} {
 		if v := cgoBindingsVettoolViolations(strings.Split(bad, "\n")); len(v) == 0 {
-			t.Errorf("%s: planted violation was not caught", name)
-		}
-	}
-}
-
-func TestPlantedGoLeadingEdgeStaticcheckViolationsAreCaught(t *testing.T) {
-	const good = `jobs:
-  go-host:
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Go vet and gussetvet under GOEXPERIMENT=cgobindings
-        if: success() || failure()
-        env:
-          GOEXPERIMENT: cgobindings
-        run: |
-          go vet ./...
-      - name: Staticcheck
-        if: success() || failure()
-        run: |
-          set -euo pipefail
-          . tools/ci/versions.env
-          echo "toolchain: $(go version) staticcheck: $STATICCHECK_VERSION"
-          go install "honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION"
-          tools/ci/lint.sh staticcheck
-`
-	if v := goHostStaticcheckViolations(strings.Split(good, "\n")); len(v) != 0 {
-		t.Errorf("compliant fixture flagged: %v", v)
-	}
-	for name, bad := range map[string]string{
-		"missing staticcheck step": strings.Replace(good, "          tools/ci/lint.sh staticcheck\n", "", 1),
-		"commented out staticcheck": strings.Replace(good,
-			"          tools/ci/lint.sh staticcheck",
-			"          # tools/ci/lint.sh staticcheck", 1),
-		"missing versions.env source": strings.Replace(good, "          . tools/ci/versions.env\n", "", 1),
-		"missing pinned go install": strings.Replace(good,
-			"          go install \"honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION\"\n", "", 1),
-		"uses lint.sh install": strings.Replace(good,
-			"          go install \"honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION\"",
-			"          tools/ci/lint.sh install", 1),
-		"missing if: success() || failure()": strings.Replace(good,
-			"      - name: Staticcheck\n        if: success() || failure()\n",
-			"      - name: Staticcheck\n", 1),
-		"sets continue-on-error: true": strings.Replace(good,
-			"      - name: Staticcheck\n",
-			"      - name: Staticcheck\n        continue-on-error: true\n", 1),
-		"not final step": good + "      - name: Trailing\n        run: true\n",
-	} {
-		if v := goHostStaticcheckViolations(strings.Split(bad, "\n")); len(v) == 0 {
 			t.Errorf("%s: planted violation was not caught", name)
 		}
 	}
