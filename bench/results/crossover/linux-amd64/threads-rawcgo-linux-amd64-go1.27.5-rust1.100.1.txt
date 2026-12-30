@@ -1,58 +1,58 @@
 # gusset-bench: v1
-# gusset-bench-recorded: 2026-12-30T03:22:19Z
-# gusset-bench-host: devbox
-# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-recorded: 2026-12-30T20:45:35Z
+# gusset-bench-host: vm
+# gusset-bench-uname: Linux 6.18.44-fc-v5796 x86_64
 # gusset-bench-package: bench/seed/go .
-# gusset-bench-commit: e8ced7062225ed34cbc1a3b05a58e7588a3a982e
+# gusset-bench-commit: 88a5ad3a1d7437dfa414d64dbab2182dc7a74ad5
 # gusset-bench-commit-modified: 0
 # gusset-bench-arms: ThreadPressure/10000000it/RawCgo
 # gusset-bench-benchtime: 5x
 # gusset-bench-count: 6
 # gusset-bench-isolated-reps: yes
 # gusset-bench-cpu: default
-# gusset-bench-cpu-idle-before: 98.51
-# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-cpu-idle-before: 99.75
+# gusset-bench-cpu-idle-after: 99.26
 # gusset-bench-min-idle: 60
 # gusset-bench-exclusive: yes
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
-BenchmarkThreadPressure/10000000it-12538us/RawCgo/conc512-4         	       5	1666078992 ns/op	         0 peakDthreads	        66.00 peakThreads	   49705 B/op	     652 allocs/op
+cpu: Intel(R) Xeon(R) Processor @ 2.60GHz
+BenchmarkThreadPressure/10000000it-10522us/RawCgo/conc512-4         	       5	1461081200 ns/op	         1.000 peakDthreads	        43.00 peakThreads	   52331 B/op	     668 allocs/op
 PASS
-ok  	ffibench	10.747s
+ok  	ffibench	9.471s
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
-BenchmarkThreadPressure/10000000it-12525us/RawCgo/conc512-4         	       5	1666294408 ns/op	        11.00 peakDthreads	        63.00 peakThreads	   63412 B/op	     669 allocs/op
+cpu: Intel(R) Xeon(R) Processor @ 2.60GHz
+BenchmarkThreadPressure/10000000it-10516us/RawCgo/conc512-4         	       5	1415845058 ns/op	         0 peakDthreads	        48.00 peakThreads	   49977 B/op	     640 allocs/op
 PASS
-ok  	ffibench	10.732s
+ok  	ffibench	9.338s
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
-BenchmarkThreadPressure/10000000it-12526us/RawCgo/conc512-4         	       5	1659765917 ns/op	         0 peakDthreads	        60.00 peakThreads	   45574 B/op	     617 allocs/op
+cpu: Intel(R) Xeon(R) Processor @ 2.60GHz
+BenchmarkThreadPressure/10000000it-10486us/RawCgo/conc512-4         	       5	1471305510 ns/op	        13.00 peakDthreads	        57.00 peakThreads	   62824 B/op	     668 allocs/op
 PASS
-ok  	ffibench	10.683s
+ok  	ffibench	9.622s
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
-BenchmarkThreadPressure/10000000it-12499us/RawCgo/conc512-4         	       5	1665110064 ns/op	         0 peakDthreads	        56.00 peakThreads	   47772 B/op	     631 allocs/op
+cpu: Intel(R) Xeon(R) Processor @ 2.60GHz
+BenchmarkThreadPressure/10000000it-10511us/RawCgo/conc512-4         	       5	1470926966 ns/op	         0 peakDthreads	        46.00 peakThreads	   47344 B/op	     651 allocs/op
 PASS
-ok  	ffibench	10.664s
+ok  	ffibench	9.644s
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
-BenchmarkThreadPressure/10000000it-12556us/RawCgo/conc512-4         	       5	1659199132 ns/op	         5.000 peakDthreads	        56.00 peakThreads	   54136 B/op	     627 allocs/op
+cpu: Intel(R) Xeon(R) Processor @ 2.60GHz
+BenchmarkThreadPressure/10000000it-10541us/RawCgo/conc512-4         	       5	1376721893 ns/op	         0 peakDthreads	        55.00 peakThreads	   48742 B/op	     631 allocs/op
 PASS
-ok  	ffibench	10.743s
+ok  	ffibench	9.980s
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
-BenchmarkThreadPressure/10000000it-12564us/RawCgo/conc512-4         	       5	1656227579 ns/op	         2.000 peakDthreads	        59.00 peakThreads	   47670 B/op	     624 allocs/op
+cpu: Intel(R) Xeon(R) Processor @ 2.60GHz
+BenchmarkThreadPressure/10000000it-10517us/RawCgo/conc512-4         	       5	1571819188 ns/op	         8.000 peakDthreads	        52.00 peakThreads	   59065 B/op	     660 allocs/op
 PASS
-ok  	ffibench	10.722s
+ok  	ffibench	10.016s

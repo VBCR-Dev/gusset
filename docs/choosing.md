@@ -14,7 +14,8 @@ provenance caption drifts from its data. Each generated table below states its
 own host, platform, Go version, Rust version, and recording date: the
 darwin/arm64 transport crossover was recorded on Go 1.27.2 / Rust 1.99.0, the
 darwin/arm64 concurrency sweep on Go 1.27.1 / Rust 1.98.0, and the
-Linux x86-64 crossover, concurrency and SIMD copy-in datasets on Go 1.27.0 / Rust 1.100.1.
+Linux x86-64 crossover, concurrency and spin-policy datasets on Go 1.27.5 / Rust 1.100.1.
+The Linux SIMD copy-in dataset is older, on Go 1.27.0 / Rust 1.100.1.
 [Benchmarks, plotted](benchmarks.md) charts the rest of the committed results.
 Re-run `make bench-crossover && make bench-scaling` on yours; the shapes should
 hold, the constants will not.
@@ -98,7 +99,7 @@ behind a buffered-channel semaphore sized to `poolSize()`), and **IsolateIPC**
 (the same spin loop sent over `internal/isolate`'s pipe-backed helper process).
 PureGo measures the boundary directly rather than inferring it from the noop row:
 below ~1 µs, plain Go beats every FFI transport because it crosses no boundary at
-all; once the spin loop dominates (~12 µs and up), PureGo, raw cgo, and SemCgo
+all; once the spin loop dominates (~10 µs and up), PureGo, raw cgo, and SemCgo
 converge on the work itself. SemCgo shows what a five-line Go channel semaphore
 buys: it bounds OS threads nearly as tightly as Gusset at a fraction of the
 per-call overhead. If a thread cap is all you need, SemCgo is enough. Reach for
@@ -187,70 +188,67 @@ Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space
 
 | work per call | PureGo, serial | RawCgo, serial | SemCgo, serial | Gusset, serial | IsolateIPC, serial | Gusset/RawCgo | PureGo, 4 goroutines | RawCgo, 4 goroutines | SemCgo, 4 goroutines | Gusset, 4 goroutines | IsolateIPC, 4 goroutines | Gusset/RawCgo |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| noop | 1.62 ns ± 5% (1.57 ns–1.70 ns) | 59.53 ns ± 5% (58.88 ns–62.22 ns) | 123.45 ns ± 5% (120.30 ns–129.50 ns) | 4.13 µs ± 38% (3.78 µs–5.69 µs) | 286.60 µs ± 10% (271.60 µs–315.14 µs) | 69.3× | 0.52 ns ± 2% (0.51 ns–0.53 ns) | 16.95 ns ± 16% (16.47 ns–19.59 ns) | 187.20 ns ± 5% (177.80 ns–193.30 ns) | 3.23 µs ± 2% (3.16 µs–3.31 µs) | 107.65 µs ± 26% (90.79 µs–135.81 µs) | 191× |
-| 1.3 µs | 1.30 µs ± 1% (1.29 µs–1.31 µs) | 1.32 µs ± 1% (1.31 µs–1.34 µs) | 1.39 µs ± 2% (1.37 µs–1.43 µs) | 5.34 µs ± 11% (4.87 µs–5.96 µs) | 307.19 µs ± 12% (269.89 µs–335.48 µs) | 4.04× | 325.60 ns ± 2% (325.40 ns–330.50 ns) | 436.35 ns ± 4% (421.90 ns–455.30 ns) | 567.60 ns ± 10% (539.10 ns–622.40 ns) | 3.23 µs ± 8% (3.05 µs–3.49 µs) | 90.62 µs ± 5% (86.09 µs–94.75 µs) | 7.41× |
-| 1.9 µs | 1.91 µs ± 1% (1.89 µs–1.93 µs) | 1.91 µs ± 2% (1.88 µs–1.95 µs) | 1.97 µs ± 1% (1.95 µs–1.99 µs) | 6.12 µs ± 15% (5.82 µs–7.07 µs) | 283.83 µs ± 7% (263.33 µs–288.57 µs) | 3.21× | 476.75 ns ± 3% (474.30 ns–492.70 ns) | 826.05 ns ± 23% (632.10 ns–891.70 ns) | 705.60 ns ± 8% (684.60 ns–764.10 ns) | 3.42 µs ± 11% (3.24 µs–3.80 µs) | 94.44 µs ± 65% (83.74 µs–155.41 µs) ⚠ 75.9% | 4.14× |
-| 12 µs | 13.09 µs ± 1% (12.97 µs–13.23 µs) | 13.03 µs ± 3% (12.78 µs–13.40 µs) | 13.14 µs ± 4% (12.93 µs–13.63 µs) | 22.08 µs ± 9% (20.17 µs–23.03 µs) | 308.66 µs ± 13% (290.51 µs–347.58 µs) | 1.69× | 3.26 µs ± 2% (3.21 µs–3.30 µs) | 5.49 µs ± 16% (5.36 µs–6.36 µs) | 4.25 µs ± 4% (4.10 µs–4.41 µs) | 5.85 µs ± 5% (5.65 µs–6.17 µs) | 112.64 µs ± 19% (91.19 µs–125.07 µs) | 1.07× |
-| 18 µs | 19.21 µs ± 2% (18.94 µs–19.56 µs) | 18.69 µs ± 2% (18.46 µs–18.97 µs) | 19.07 µs ± 2% (18.68 µs–19.44 µs) | 29.17 µs ± 9% (27.21 µs–31.84 µs) | 321.57 µs ± 7% (309.44 µs–344.92 µs) | 1.56× | 4.75 µs ± 2% (4.71 µs–4.82 µs) | 6.42 µs ± 31% (6.11 µs–8.41 µs) | 6.34 µs ± 4% (6.22 µs–6.58 µs) | 8.19 µs ± 7% (7.59 µs–8.35 µs) | 99.92 µs ± 11% (93.21 µs–110.78 µs) | 1.28× |
-| 124 µs | 130.60 µs ± 5% (128.25 µs–136.96 µs) | 134.76 µs ± 4% (129.60 µs–139.78 µs) | 134.70 µs ± 7% (133.04 µs–144.79 µs) | 164.57 µs ± 12% (159.58 µs–184.47 µs) | 506.62 µs ± 16% (472.46 µs–586.19 µs) | 1.22× | 33.02 µs ± 3% (32.38 µs–34.03 µs) | 36.99 µs ± 4% (35.85 µs–38.49 µs) | 38.94 µs ± 11% (36.49 µs–43.04 µs) | 57.89 µs ± 5% (57.20 µs–60.63 µs) | 147.11 µs ± 16% (144.38 µs–170.93 µs) | 1.56× |
-| 1.2 ms | 1.3 ms ± 3% (1.3 ms–1.3 ms) | 1.3 ms ± 3% (1.3 ms–1.3 ms) | 1.3 ms ± 3% (1.3 ms–1.3 ms) | 1.6 ms ± 1% (1.5 ms–1.6 ms) | 2.0 ms ± 14% (1.8 ms–2.2 ms) | 1.20× | 324.34 µs ± 4% (322.91 µs–338.65 µs) | 336.94 µs ± 4% (334.00 µs–351.96 µs) | 344.23 µs ± 3% (335.81 µs–354.99 µs) | 373.92 µs ± 4% (370.16 µs–388.37 µs) | 504.38 µs ± 2% (493.67 µs–508.68 µs) | 1.11× |
+| noop | 1.21 ns ± 0% (1.21 ns–1.22 ns) | 37.91 ns ± 1% (37.77 ns–38.28 ns) | 85.97 ns ± 0% (85.67 ns–86.28 ns) | 2.62 µs ± 2% (2.56 µs–2.67 µs) | 148.63 µs ± 5% (139.85 µs–154.65 µs) | 69.2× | 0.61 ns ± 1% (0.60 ns–0.61 ns) | 10.59 ns ± 3% (10.38 ns–11.29 ns) | 130.55 ns ± 3% (125.40 ns–133.80 ns) | 2.03 µs ± 1% (2.00 µs–2.06 µs) | 46.83 µs ± 15% (45.56 µs–53.94 µs) | 192× |
+| 1.1 µs | 1.00 µs ± 0% (1.00 µs–1.01 µs) | 1.08 µs ± 0% (1.08 µs–1.09 µs) | 1.12 µs ± 0% (1.12 µs–1.12 µs) | 3.67 µs ± 3% (3.54 µs–3.79 µs) | 137.95 µs ± 27% (134.04 µs–175.75 µs) | 3.40× | 250.75 ns ± 0% (250.40 ns–251.30 ns) | 322.10 ns ± 1% (318.40 ns–326.10 ns) | 368.20 ns ± 2% (361.70 ns–374.90 ns) | 1.93 µs ± 2% (1.87 µs–1.96 µs) | 53.42 µs ± 9% (49.61 µs–59.69 µs) | 5.98× |
+| 1.5 µs | 1.46 µs ± 0% (1.46 µs–1.48 µs) | 1.56 µs ± 1% (1.55 µs–1.59 µs) | 1.59 µs ± 0% (1.59 µs–1.59 µs) | 4.20 µs ± 2% (4.09 µs–4.28 µs) | 175.92 µs ± 8% (156.91 µs–183.63 µs) | 2.70× | 364.75 ns ± 0% (364.10 ns–365.90 ns) | 473.65 ns ± 2% (468.10 ns–493.30 ns) | 505.70 ns ± 1% (497.60 ns–513.30 ns) | 2.03 µs ± 2% (2.01 µs–2.08 µs) | 51.74 µs ± 7% (50.24 µs–57.29 µs) | 4.29× |
+| 10 µs | 10.29 µs ± 3% (10.10 µs–10.58 µs) | 11.59 µs ± 9% (10.57 µs–13.17 µs) | 10.61 µs ± 0% (10.60 µs–10.62 µs) | 13.51 µs ± 1% (13.37 µs–13.81 µs) | 173.59 µs ± 4% (166.27 µs–186.25 µs) | 1.17× | 2.53 µs ± 0% (2.53 µs–2.54 µs) | 3.25 µs ± 1% (3.19 µs–3.42 µs) | 3.29 µs ± 2% (3.25 µs–3.35 µs) | 4.35 µs ± 2% (4.22 µs–4.55 µs) | 54.37 µs ± 4% (53.10 µs–57.47 µs) | 1.34× |
+| 15 µs | 14.66 µs ± 0% (14.63 µs–14.68 µs) | 15.87 µs ± 8% (15.34 µs–17.81 µs) | 15.50 µs ± 1% (15.38 µs–15.99 µs) | 18.52 µs ± 3% (18.29 µs–20.07 µs) | 159.57 µs ± 6% (154.54 µs–170.04 µs) | 1.17× | 3.67 µs ± 0% (3.66 µs–3.67 µs) | 4.77 µs ± 3% (4.72 µs–4.98 µs) | 4.75 µs ± 3% (4.65 µs–4.92 µs) | 6.08 µs ± 4% (5.96 µs–6.50 µs) | 55.32 µs ± 3% (53.27 µs–57.84 µs) | 1.27× |
+| 104 µs | 101.03 µs ± 0% (100.88 µs–101.88 µs) | 113.22 µs ± 1% (112.51 µs–118.15 µs) | 112.15 µs ± 1% (111.41 µs–113.27 µs) | 124.26 µs ± 0% (123.60 µs–126.01 µs) | 300.25 µs ± 10% (264.20 µs–324.04 µs) | 1.097× | 25.31 µs ± 2% (25.26 µs–26.64 µs) | 29.42 µs ± 2% (28.96 µs–30.04 µs) | 30.10 µs ± 2% (29.53 µs–30.91 µs) | 43.32 µs ± 0% (43.02 µs–44.74 µs) | 98.99 µs ± 7% (92.17 µs–106.83 µs) | 1.47× |
+| 1.0 ms | 1.0 ms ± 1% (1.0 ms–1.1 ms) | 1.1 ms ± 1% (1.1 ms–1.1 ms) | 1.1 ms ± 0% (1.1 ms–1.1 ms) | 1.1 ms ± 1% (1.1 ms–1.2 ms) | 1.5 ms ± 4% (1.4 ms–1.5 ms) | 1.08× | 252.99 µs ± 0% (252.53 µs–289.60 µs) | 269.86 µs ± 1% (268.49 µs–273.44 µs) | 273.21 µs ± 1% (270.37 µs–276.90 µs) | 297.62 µs ± 0% (295.68 µs–299.35 µs) | 423.63 µs ± 6% (398.13 µs–484.32 µs) | 1.103× |
 
-> **High-variance rows** (`⚠` marks `(max − min) / median ≥ 50%`):
-> - `BenchmarkCrossoverParallel/IsolateIPC/1450it`: median 94.44 µs, range 83.74 µs–155.41 µs (**75.9%** spread across 6 samples)
-
-*Provenance: `transport-linux-amd64-go1.27.5-rust1.100.1.txt` + `isolate-linux-amd64-go1.27.5-rust1.100.1.txt` — host `devbox` (Intel(R) Xeon(R) CPU @ 2.30GHz, linux/amd64), Go 1.27.5, Rust 1.100.1, recorded 2026-12-30.*
+*Provenance: `transport-linux-amd64-go1.27.5-rust1.100.1.txt` + `isolate-linux-amd64-go1.27.5-rust1.100.1.txt` — host `vm` (Intel(R) Xeon(R) Processor @ 2.60GHz, linux/amd64), Go 1.27.5, Rust 1.100.1, recorded 2026-12-30.*
 
 **Where the crossover is.** The ratio is Gusset's median over raw cgo's median on the same work, the ratio column above. A limit holds *from* an arm when that arm and every larger one is within it, so one lucky size does not count as a crossover; when an arm's 95% confidence interval upper bound (Gusset high ÷ raw cgo low) still crosses the limit, the cell says so.
 
 | | within 2× of raw cgo | within 1.1× of raw cgo | Gusset ahead of raw cgo |
 | --- | --- | --- | --- |
-| serial | from 12 µs (1.69×); not at 1.9 µs (3.21×) | no arm; the largest, 1.2 ms, is 1.20× | none of the 7 arms |
-| 4 goroutines | from 12 µs (1.07×); not at 1.9 µs (4.14×) | no arm; the largest, 1.2 ms, is 1.11× | none of the 7 arms |
+| serial | from 10 µs (1.17×); not at 1.5 µs (2.70×) | from 104 µs (1.097×; 95% CI up to 1.11× crosses 1.1×); not at 15 µs (1.17×) | none of the 7 arms |
+| 4 goroutines | from 10 µs (1.34×); not at 1.5 µs (4.29×) | no arm; the largest, 1.0 ms, is 1.103× | none of the 7 arms |
 
-The arms recorded are noop, 1.3 µs, 1.9 µs, 12 µs, 18 µs, 124 µs and 1.2 ms, 6 repetitions each. A crossover is bracketed by those arms, not interpolated between them.
+The arms recorded are noop, 1.1 µs, 1.5 µs, 10 µs, 15 µs, 104 µs and 1.0 ms, 10 repetitions each. A crossover is bracketed by those arms, not interpolated between them.
 
 **Cost of concurrency (linux/amd64).** Medians with 95% confidence intervals (`± %`) and `(min–max)` spread over the committed sweep, each transport in its own process.
 
 | in-flight calls | peak threads, cgo | peak threads, SemCgo | peak threads, Gusset | peak RSS, cgo | peak RSS, SemCgo | peak RSS, Gusset | wall clock, cgo | wall clock, SemCgo | wall clock, Gusset |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 32 | 31 ± 6% (30–33) | 11 ± 0% (11–11) | 8 ± 7% (7–8) | 8.6 MiB ± 2% (8.5–8.8) | 8.4 MiB ± 2% (8.4–8.6) | 9.0 MiB ± 2% (8.8–9.1) | 115.5 ms ± 3% (112.5 ms–117.9 ms) | 124.6 ms ± 2% (123.6 ms–127.4 ms) | 122.7 ms ± 2% (120.4 ms–124.0 ms) |
-| 128 | 52 ± 13% (50–59) | 11 ± 0% (11–11) | 8 ± 12% (7–9) | 10.0 MiB ± 3% (9.7–10.2) | 9.8 MiB ± 2% (9.7–10.0) | 10.6 MiB ± 1% (10.5–10.7) | 432.8 ms ± 3% (429.5 ms–446.2 ms) | 484.8 ms ± 4% (481.0 ms–504.2 ms) | 467.0 ms ± 2% (463.4 ms–474.9 ms) |
-| 512 | 59 ± 27% (53–75) | 12 ± 4% (11–12) | 8 ± 12% (8–9) | 11.5 MiB ± 3% (11.1–11.6) | 13.0 MiB ± 2% (12.7–13.2) | 14.5 MiB ± 2% (14.2–14.8) | 1.70 s ± 24% (1.68 s–2.11 s) | 1.91 s ± 1% (1.90 s–1.94 s) | 1.84 s ± 1% (1.83 s–1.87 s) |
-| 2048 | 64 ± 18% (59–75) | 12 ± 8% (12–13) | 8 ± 12% (8–9) | 15.4 MiB ± 4% (15.2–16.0) | 16.1 MiB ± 2% (15.9–16.4) | 21.5 MiB ± 2% (21.3–21.9) | 6.73 s ± 2% (6.63 s–6.88 s) | 7.66 s ± 1% (7.64 s–7.71 s) | 7.39 s ± 7% (7.38 s–7.88 s) |
+| 32 | 30 ± 10% (29–33) | 11 ± 0% (11–11) | 7 ± 14% (7–8) | 10.0 MiB ± 2% (10.0–10.3) | 9.8 MiB ± 2% (9.7–9.9) | 10.4 MiB ± 2% (10.3–10.6) | 98.7 ms ± 8% (93.0 ms–106.9 ms) | 97.8 ms ± 3% (96.4 ms–101.2 ms) | 96.1 ms ± 2% (94.2 ms–98.0 ms) |
+| 128 | 44 ± 16% (37–51) | 11 ± 0% (11–11) | 8 ± 7% (7–8) | 11.3 MiB ± 4% (11.0–11.8) | 11.7 MiB ± 1% (11.6–11.8) | 12.6 MiB ± 1% (12.4–12.7) | 356.9 ms ± 8% (351.9 ms–384.8 ms) | 377.1 ms ± 3% (375.4 ms–387.4 ms) | 366.6 ms ± 1% (363.5 ms–370.0 ms) |
+| 512 | 44 ± 15% (40–51) | 12 ± 8% (12–13) | 8 ± 12% (8–9) | 12.8 MiB ± 2% (12.6–13.0) | 14.2 MiB ± 2% (14.1–14.4) | 15.6 MiB ± 1% (15.6–15.8) | 1.39 s ± 7% (1.38 s–1.48 s) | 1.50 s ± 1% (1.48 s–1.51 s) | 1.45 s ± 4% (1.45 s–1.50 s) |
+| 2048 | 48 ± 13% (42–51) | 12 ± 4% (12–13) | 8 ± 12% (8–9) | 16.7 MiB ± 1% (16.5–16.8) | 17.4 MiB ± 1% (17.3–17.5) | 23.1 MiB ± 2% (22.7–23.3) | 5.66 s ± 12% (5.49 s–6.36 s) | 5.97 s ± 1% (5.94 s–6.02 s) | 5.81 s ± 1% (5.77 s–5.84 s) |
 
-*Provenance: `scaling-rawcgo-linux-amd64-go1.27.5-rust1.100.1.txt` + `scaling-semcgo-linux-amd64-go1.27.5-rust1.100.1.txt` + `scaling-gusset-linux-amd64-go1.27.5-rust1.100.1.txt` — host `devbox` (Intel(R) Xeon(R) CPU @ 2.30GHz, linux/amd64), Go 1.27.5, Rust 1.100.1, recorded 2026-12-30.*
+*Provenance: `scaling-rawcgo-linux-amd64-go1.27.5-rust1.100.1.txt` + `scaling-semcgo-linux-amd64-go1.27.5-rust1.100.1.txt` + `scaling-gusset-linux-amd64-go1.27.5-rust1.100.1.txt` — host `vm` (Intel(R) Xeon(R) Processor @ 2.60GHz, linux/amd64), Go 1.27.5, Rust 1.100.1, recorded 2026-12-30.*
 
-Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by **344 MiB** for blocking cgo, **104 MiB** for SemCgo, and **68 MiB** for Gusset, over 32.5, 1, and 0.5 extra OS threads respectively — **11 MiB per thread** for blocking cgo. SemCgo and Gusset added too few threads to divide by.
+Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by **288 MiB** for blocking cgo, **108 MiB** for SemCgo, and **72 MiB** for Gusset, over 18.5, 1.5, and 1 extra OS threads respectively — **16 MiB per thread** for blocking cgo. SemCgo and Gusset added too few threads to divide by.
 
 **Spin policy comparison (`SpinBalanced` vs `SpinLowCPU`).** Medians with 95% confidence intervals (`± %`) and `(min–max)` spread from the committed spin-policy recording (`make bench-spin-policy`), showing wall-clock `ns/op` and process CPU time `cpu-ns/op` (`CPU / wall` in parentheses is the average active core count per call).
 
 | work per call | SpinBalanced wall | SpinBalanced CPU (cores) | SpinLowCPU wall | SpinLowCPU CPU (cores) |
 | --- | ---: | ---: | ---: | ---: |
-| noop | 4.24 µs ± 12% (3.72 µs–4.63 µs) | 11.51 µs ± 8% (10.56 µs–12.39 µs) (2.71×) | 94.32 µs ± 16% (90.40 µs–109.53 µs) | 117.78 µs ± 10% (111.43 µs–130.06 µs) (1.25×) |
-| 1.3 µs | 6.19 µs ± 24% (5.77 µs–7.68 µs) | 16.79 µs ± 17% (15.85 µs–19.59 µs) (2.71×) | 94.25 µs ± 5% (92.92 µs–99.36 µs) | 116.50 µs ± 5% (115.58 µs–121.89 µs) (1.24×) |
-| 1.9 µs | 6.49 µs ± 15% (6.06 µs–7.45 µs) | 17.61 µs ± 12% (16.81 µs–19.70 µs) (2.71×) | 97.29 µs ± 20% (90.13 µs–116.41 µs) | 118.74 µs ± 15% (112.68 µs–136.95 µs) (1.22×) |
-| 12 µs | 21.91 µs ± 13% (21.37 µs–24.80 µs) | 58.36 µs ± 7% (57.43 µs–62.17 µs) (2.66×) | 120.23 µs ± 12% (114.05 µs–134.39 µs) | 146.53 µs ± 7% (139.56 µs–156.53 µs) (1.22×) |
-| 18 µs | 30.58 µs ± 19% (27.06 µs–36.29 µs) | 80.94 µs ± 13% (75.34 µs–91.64 µs) (2.65×) | 123.09 µs ± 11% (116.90 µs–136.41 µs) | 154.53 µs ± 6% (145.78 µs–162.88 µs) (1.26×) |
-| 125 µs | 171.04 µs ± 10% (164.14 µs–188.28 µs) | 372.01 µs ± 5% (353.58 µs–390.85 µs) (2.18×) | 314.60 µs ± 5% (298.20 µs–325.03 µs) | 331.07 µs ± 4% (318.59 µs–335.40 µs) (1.05×) |
-| 1.3 ms | 1.6 ms ± 3% (1.5 ms–1.6 ms) | 1.7 ms ± 2% (1.7 ms–1.7 ms) (1.09×) | 1.6 ms ± 5% (1.5 ms–1.7 ms) | 1.5 ms ± 3% (1.5 ms–1.6 ms) (0.98×) |
+| noop | 2.70 µs ± 5% (2.57 µs–2.79 µs) | 7.96 µs ± 4% (7.63 µs–8.29 µs) (2.95×) | 57.63 µs ± 6% (56.59 µs–61.06 µs) | 72.00 µs ± 3% (71.21 µs–74.07 µs) (1.25×) |
+| 1.1 µs | 3.78 µs ± 4% (3.63 µs–3.86 µs) | 11.19 µs ± 3% (10.82 µs–11.39 µs) (2.96×) | 59.40 µs ± 3% (58.43 µs–60.91 µs) | 73.55 µs ± 1% (72.88 µs–74.41 µs) (1.24×) |
+| 1.5 µs | 4.33 µs ± 4% (4.15 µs–4.41 µs) | 12.81 µs ± 3% (12.39 µs–13.13 µs) (2.96×) | 59.81 µs ± 2% (58.65 µs–61.31 µs) | 73.72 µs ± 2% (73.14 µs–75.11 µs) (1.23×) |
+| 10 µs | 13.69 µs ± 3% (13.43 µs–14.05 µs) | 40.57 µs ± 2% (40.10 µs–41.39 µs) (2.96×) | 66.49 µs ± 2% (65.44 µs–67.05 µs) | 82.32 µs ± 1% (81.55 µs–82.58 µs) (1.24×) |
+| 15 µs | 18.41 µs ± 1% (18.28 µs–18.68 µs) | 54.73 µs ± 1% (54.33 µs–55.25 µs) (2.97×) | 70.61 µs ± 1% (69.93 µs–70.94 µs) | 86.44 µs ± 1% (85.96 µs–87.17 µs) (1.22×) |
+| 104 µs | 126.10 µs ± 1% (125.31 µs–126.28 µs) | 308.48 µs ± 2% (301.48 µs–310.56 µs) (2.45×) | 171.94 µs ± 0% (171.20 µs–172.34 µs) | 195.93 µs ± 0% (195.27 µs–196.46 µs) (1.14×) |
+| 1.1 ms | 1.2 ms ± 3% (1.2 ms–1.2 ms) | 1.3 ms ± 2% (1.3 ms–1.3 ms) (1.12×) | 1.2 ms ± 0% (1.1 ms–1.2 ms) | 1.2 ms ± 0% (1.2 ms–1.2 ms) (1.01×) |
 
-**Concurrency sweep (`12 µs` work per call).** Medians with 95% confidence intervals (`± %`) and `(min–max)` spread for wall-clock and CPU time per call across `1/2/4/8` concurrent callers.
+**Concurrency sweep (`10 µs` work per call).** Medians with 95% confidence intervals (`± %`) and `(min–max)` spread for wall-clock and CPU time per call across `1/2/4/8` concurrent callers.
 
 | callers | SpinBalanced wall | SpinBalanced CPU | SpinLowCPU wall | SpinLowCPU CPU |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 21.23 µs ± 21% (19.05 µs–25.59 µs) | 57.99 µs ± 13% (53.55 µs–65.70 µs) | 108.58 µs ± 13% (105.93 µs–122.23 µs) | 133.68 µs ± 12% (131.86 µs–149.46 µs) |
-| 2 | 10.41 µs ± 15% (9.77 µs–11.95 µs) | 28.62 µs ± 9% (27.68 µs–31.30 µs) | 46.87 µs ± 7% (45.34 µs–50.27 µs) | 84.71 µs ± 6% (83.46 µs–89.78 µs) |
-| 4 | 6.02 µs ± 4% (5.79 µs–6.28 µs) | 22.15 µs ± 4% (21.62 µs–23.01 µs) | 23.50 µs ± 8% (21.61 µs–24.71 µs) | 56.46 µs ± 9% (51.18 µs–60.33 µs) |
-| 8 | 5.02 µs ± 9% (4.87 µs–5.47 µs) | 19.48 µs ± 6% (19.16 µs–20.56 µs) | 12.07 µs ± 9% (11.31 µs–13.12 µs) | 37.21 µs ± 7% (34.55 µs–39.12 µs) |
+| 1 | 13.66 µs ± 2% (13.42 µs–13.84 µs) | 40.66 µs ± 1% (40.14 µs–41.22 µs) | 65.98 µs ± 2% (65.32 µs–67.27 µs) | 81.59 µs ± 1% (81.27 µs–82.42 µs) |
+| 2 | 7.28 µs ± 6% (7.17 µs–7.75 µs) | 21.04 µs ± 4% (20.62 µs–21.90 µs) | 32.85 µs ± 2% (32.52 µs–33.65 µs) | 60.94 µs ± 2% (59.97 µs–62.17 µs) |
+| 4 | 4.40 µs ± 8% (4.31 µs–4.76 µs) | 16.59 µs ± 3% (16.52 µs–17.09 µs) | 16.08 µs ± 1% (16.02 µs–16.29 µs) | 39.85 µs ± 1% (39.49 µs–40.29 µs) |
+| 8 | 3.92 µs ± 13% (3.90 µs–4.44 µs) | 15.40 µs ± 3% (15.16 µs–15.88 µs) | 10.99 µs ± 3% (10.72 µs–11.30 µs) | 32.59 µs ± 6% (30.62 µs–33.19 µs) |
 
 **Co-located goroutine wakeup latency.** Medians with 95% confidence intervals (`± %`) and `(min–max)` spread for wakeup overshoot of a goroutine sleeping 200 µs alongside continuous serial Gusset calls.
 
 | policy | wakeup overshoot | CPU time / cycle |
 | --- | ---: | ---: |
-| `SpinBalanced` | 434.32 µs ± 24% (329.86 µs–504.74 µs) | 1.6 ms ± 20% (1.3 ms–1.9 ms) |
-| `SpinLowCPU` | 69.64 µs ± 32% (59.65 µs–91.72 µs) | 379.52 µs ± 6% (373.88 µs–403.92 µs) |
+| `SpinBalanced` | 893.57 µs ± 10% (800.07 µs–961.55 µs) | 3.2 ms ± 11% (2.9 ms–3.4 ms) |
+| `SpinLowCPU` | 32.84 µs ± 3% (32.23 µs–33.75 µs) | 306.86 µs ± 1% (302.75 µs–307.39 µs) |
 
-*Provenance: `spin-policy-linux-amd64-go1.27.5-rust1.100.1.txt` — host `devbox` (Intel(R) Xeon(R) CPU @ 2.30GHz, linux/amd64), Go 1.27.5, Rust 1.100.1, recorded 2026-12-30.*
+*Provenance: `spin-policy-linux-amd64-go1.27.5-rust1.100.1.txt` — host `vm` (Intel(R) Xeon(R) Processor @ 2.60GHz, linux/amd64), Go 1.27.5, Rust 1.100.1, recorded 2026-12-30.*
 <!-- BENCHPLOT:END -->
 
 Two things to read off the darwin/arm64 concurrency table. Blocking cgo's thread count tracks
@@ -284,8 +282,8 @@ thread count invites you to assume.
 
 Reserved *virtual* address space is a different quantity and it does move. The
 generated line under each concurrency table gives the growth for each transport
-and the per-thread figure it works out to. On darwin/arm64 **both transports land
-on the same per-thread number**, which is what makes that recording worth
+and the per-thread figure for each one that added enough threads to divide by.
+On darwin/arm64 **both transports land on the same per-thread number**, which is what makes that recording worth
 quoting where earlier ones were not. An isolated VSZ delta can be anything;
 two independent arms agreeing on the division is a measurement. The Linux arms do
 not agree with each other: SemCgo and Gusset add only one or two threads across

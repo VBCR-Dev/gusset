@@ -18,8 +18,8 @@ Three hosts are recorded, and charts from different hosts are not comparable:
 - **darwin/arm64** — Apple M5 Pro, 18 cores. The suite and the crossover and
   thread-pressure files are Go 1.27.2, Rust 1.99.0; the concurrency sweep is
   Go 1.27.1, Rust 1.98.0.
-- **Linux x86-64** — 4 vCPU Xeon @ 2.30 GHz, Go 1.27.0, Rust 1.100.1. The
-  crossover, concurrency and thread-pressure files under
+- **Linux x86-64** — 4 vCPU Xeon @ 2.60 GHz, Go 1.27.5, Rust 1.100.1. The
+  crossover, concurrency, thread-pressure and spin-policy files under
   `bench/results/crossover/linux-amd64/`, with three extra baselines.
 - **linux/amd64 VM** — 4 vCPU Xeon, Go 1.27.1, Rust 1.98.1. Its "before" files
   are the original `main`; its "after" files are the spin-then-park completion
@@ -155,8 +155,9 @@ in [`docs/choosing.md`](choosing.md) and
 [`bench/results/linux-amd64-vm/README.md`](../bench/results/linux-amd64-vm/README.md).
 
 `transport-pair-go1.27.0-rust1.100.1.txt` there is a certified raw-cgo-and-Gusset
-run, recorded 22 minutes before the five-transport one that is charted. It is kept
-as a second sample and not drawn.
+run from 2026-12-18, on an older toolchain and another host than the
+five-transport recording that is charted. It is kept as a second sample and not
+drawn.
 
 **Never recorded.** `CallNoopBare`/`CallNoopTraced`, the `esc` pair and the r14
 host have no committed output at all.
