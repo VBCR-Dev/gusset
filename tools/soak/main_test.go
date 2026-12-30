@@ -131,7 +131,7 @@ func TestRunSoakInjectedFDLeakFails(t *testing.T) {
 }
 
 func TestLatencyWindow_CapturesLateSamplesAfter50k(t *testing.T) {
-	var win latencyWindow
+	win := newLatencyWindow()
 	// Record 60,000 fast samples (exceeding the legacy 50,000-sample cap).
 	for range 60_000 {
 		win.record(int64(1 * time.Millisecond))

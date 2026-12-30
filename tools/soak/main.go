@@ -11,8 +11,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math"
-	"math/bits"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -26,6 +24,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/loadharness"
 )
 
 type config struct {
@@ -74,128 +73,29 @@ type sample struct {
 	SinceLastComp time.Duration
 }
 
-// Fixed-memory log-linear histogram geometry matching tools/loadgen/histogram.go:
-//   - Buckets [0, 256): exact 1 ns resolution for latencies 0..255 ns.
-//   - Buckets [256, 256 + 35*128): 35 power-of-2 decades covering [2^8, 2^43) ns,
-//     each subdivided into 128 linear sub-buckets (< 0.8% relative error).
-//   - Bucket [4736]: overflow bucket for latencies >= 2^43 ns.
-const (
-	histSubBucketBits = 7
-	histSubBuckets    = 1 << histSubBucketBits // 128
-	histExactLimit    = 2 * histSubBuckets     // 256
-	histMaxDecades    = 35                     // covers 2^8 .. 2^43 - 1 ns (~2.4 hours)
-	histOverflowIdx   = histExactLimit + histMaxDecades*histSubBuckets
-	histTotalBuckets  = histOverflowIdx + 1
-)
-
+// latencyWindow collects one sampling interval's latencies in fixed memory, so
+// late samples in a long or busy interval count as much as early ones.
 type latencyWindow struct {
-	mu      sync.Mutex
-	buckets [histTotalBuckets]uint64
-	count   uint64
-	minVal  int64
-	maxVal  int64
+	mu   sync.Mutex
+	hist *loadharness.Histogram
+}
+
+func newLatencyWindow() *latencyWindow {
+	return &latencyWindow{hist: loadharness.NewHistogram()}
 }
 
 func (w *latencyWindow) record(ns int64) {
-	if ns < 0 {
-		ns = 0
-	}
-	idx := histBucketIndex(uint64(ns))
 	w.mu.Lock()
-	w.buckets[idx]++
-	if w.count == 0 {
-		w.minVal = ns
-		w.maxVal = ns
-	} else {
-		if ns < w.minVal {
-			w.minVal = ns
-		}
-		if ns > w.maxVal {
-			w.maxVal = ns
-		}
-	}
-	w.count++
+	w.hist.Record(ns)
 	w.mu.Unlock()
 }
 
 func (w *latencyWindow) snapshotAndReset() (p50, p95, p99 int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	if w.count == 0 {
-		return 0, 0, 0
-	}
-	p50 = w.percentileLocked(0.50)
-	p95 = w.percentileLocked(0.95)
-	p99 = w.percentileLocked(0.99)
-
-	clear(w.buckets[:])
-	w.count = 0
-	w.minVal = 0
-	w.maxVal = 0
-	return p50, p95, p99
-}
-
-func (w *latencyWindow) percentileLocked(q float64) int64 {
-	if w.count == 0 {
-		return 0
-	}
-	if q <= 0 {
-		return w.minVal
-	}
-	if q >= 1 {
-		return w.maxVal
-	}
-	target := uint64(math.Ceil(q * float64(w.count)))
-	if target == 0 {
-		target = 1
-	}
-	var cumulative uint64
-	for idx, c := range w.buckets {
-		if c == 0 {
-			continue
-		}
-		cumulative += c
-		if cumulative >= target {
-			val := histBucketValue(idx)
-			if val < w.minVal {
-				return w.minVal
-			}
-			if val > w.maxVal {
-				return w.maxVal
-			}
-			return val
-		}
-	}
-	return w.maxVal
-}
-
-func histBucketIndex(v uint64) int {
-	if v < histExactLimit {
-		return int(v)
-	}
-	msb := bits.Len64(v) - 1 // msb >= 8
-	decade := msb - histSubBucketBits
-	if decade > histMaxDecades {
-		return histOverflowIdx
-	}
-	sub := int((v >> decade) & (histSubBuckets - 1))
-	return histExactLimit + (decade-1)*histSubBuckets + sub
-}
-
-func histBucketValue(idx int) int64 {
-	if idx < histExactLimit {
-		return int64(idx)
-	}
-	if idx >= histOverflowIdx {
-		return int64(1) << (histSubBucketBits + histMaxDecades + 1)
-	}
-	rel := idx - histExactLimit
-	decade := rel/histSubBuckets + 1
-	sub := rel % histSubBuckets
-	lo := (uint64(histSubBuckets) + uint64(sub)) << decade
-	half := uint64(1) << (decade - 1)
-	return int64(lo + half)
+	snap := w.hist.Snapshot()
+	w.hist.Reset()
+	return snap.P50, snap.P95, snap.P99
 }
 
 func readRSSMiB() float64 {
@@ -370,7 +270,7 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 		totalErrs      atomic.Int64
 		panicCycles    atomic.Int64
 		lastCompUnixNS atomic.Int64
-		win            latencyWindow
+		win            = newLatencyWindow()
 	)
 	lastCompUnixNS.Store(time.Now().UnixNano())
 
