@@ -200,6 +200,45 @@ func TestOpenLoopPacer_CapturesQueueingFromScheduledAt(t *testing.T) {
 	}
 }
 
+// TestOpenLoopRun_CountsDropsAndChargesCompletedCalls schedules 10 arrivals
+// against a cap of 2 and holds both admitted calls until the other 8 have been
+// dropped, so the split does not depend on timing.
+func TestOpenLoopRun_CountsDropsAndChargesCompletedCalls(t *testing.T) {
+	const arrivals, maxInflight = 10, 2
+	r := newOpenLoopRun()
+	err := r.run(context.Background(), loadharness.PacerConfig{
+		Mode:        "open",
+		Schedule:    loadharness.ScheduleConstant,
+		RateRPS:     100_000,
+		MaxInflight: maxInflight,
+		MaxRequests: arrivals,
+	}, true, func(ctx context.Context, _ int, _ uint64, _ time.Time) loadharness.RequestOutcome {
+		for r.dropped.Load() < arrivals-maxInflight {
+			if ctx.Err() != nil { // the pacer gave up draining: drops went uncounted
+				return loadharness.RequestOutcome{UnexpectedError: true}
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+		return loadharness.RequestOutcome{Succeeded: true}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, d := r.completed.Load(), r.dropped.Load(); c != maxInflight || d != arrivals-maxInflight {
+		t.Fatalf("completed=%d dropped=%d, want %d and %d", c, d, maxInflight, arrivals-maxInflight)
+	}
+
+	r.wallNS, r.cpuNS, r.mallocs, r.allocBytes = 1000, 600, 40, 800
+	m := r.metrics()
+	for unit, want := range map[string]float64{
+		"ns/op": 500, "cpu-ns/op": 300, "allocs/op": 20, "B/op": 400, "drop-ratio": 0.8,
+	} {
+		if got := m[unit]; got != want {
+			t.Errorf("%s = %v, want %v (per completed call)", unit, got, want)
+		}
+	}
+}
+
 func TestTailLatency_SubprocessIsolationAndMetrics(t *testing.T) {
 	if loadharness.IsIsolatedSubprocess(tailLatencyChildEnvKey) {
 		return
@@ -236,7 +275,7 @@ func TestTailLatency_SubprocessIsolationAndMetrics(t *testing.T) {
 		t.Errorf("conc64 and conc256 shared PID %d; peak-threads requires distinct subprocesses", res64.PID)
 	}
 	for name, res := range map[string]loadharness.SubprocessResult{"conc64": res64, "conc256": res256} {
-		for _, unit := range []string{"p50-ns", "p95-ns", "p99-ns", "p99.9-ns", "cpu-ns/op", "peak-threads", "concurrency"} {
+		for _, unit := range []string{"p50-ns", "p95-ns", "p99-ns", "p99.9-ns", "ns/op", "cpu-ns/op", "allocs/op", "B/op", "drop-ratio", "peak-threads", "concurrency"} {
 			if _, ok := res.Metrics[unit]; !ok {
 				t.Errorf("%s missing metric %q", name, unit)
 			}
@@ -288,8 +327,10 @@ func TestDeadlineStormAndPanicFirewall_ReportCPUNsPerOp(t *testing.T) {
 		"BenchmarkAdversarialDeadlineStorm/NonCooperativeMode9",
 	} {
 		m := parseBenchMetrics(t, stormOut, arm)
-		if _, ok := m["cpu-ns/op"]; !ok {
-			t.Errorf("%s missing cpu-ns/op in:\n%s", arm, stormOut)
+		for _, unit := range []string{"cpu-ns/op", "drop-ratio"} {
+			if _, ok := m[unit]; !ok {
+				t.Errorf("%s missing %s in:\n%s", arm, unit, stormOut)
+			}
 		}
 	}
 

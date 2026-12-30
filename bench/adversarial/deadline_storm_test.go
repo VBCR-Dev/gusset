@@ -3,7 +3,6 @@ package adversarial_test
 import (
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,8 +14,9 @@ import (
 // BenchmarkAdversarialDeadlineStorm drives open-loop arrivals with staggered
 // deadlines against cooperative mode 5 (checks ctx.check() every 10 ms) and
 // non-cooperative mode 9 (sleeps without checking ctx.check()).
-// Reports engine-cancel/op, caller-timeout/op, cpu-ns/op, and per-request tail
-// latency measured from scheduledAt.
+// Reports engine-cancel/op, caller-timeout/op, cpu-ns/op, drop-ratio, and
+// per-request tail latency measured from scheduledAt. One op is one completed
+// call; an arrival that finds conc calls in flight is dropped and counted.
 func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 	ps := min(poolSize(), 8)
 	conc := max(ps*4, 16)
@@ -36,11 +36,7 @@ func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 		payload := []byte{5, 20}
 		var engineCancels atomic.Int64
 		var callerTimeouts atomic.Int64
-		var completedCalls atomic.Int64
-		var inflight atomic.Int64
-		var peakDepth atomic.Int64
-		hist := loadharness.NewHistogram()
-		var histMu sync.Mutex
+		run := newOpenLoopRun()
 
 		pacerCfg := loadharness.PacerConfig{
 			Mode:        "open",
@@ -52,9 +48,7 @@ func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 
 		b.ReportAllocs()
 		b.ResetTimer()
-		cpuStart := loadharness.CPUTimeNS()
-		loadharness.RunPacer(context.Background(), pacerCfg, func(workCtx context.Context, _ int, seq uint64, _ time.Time) loadharness.RequestOutcome {
-			completedCalls.Add(1)
+		err = run.run(context.Background(), pacerCfg, false, func(workCtx context.Context, _ int, seq uint64, _ time.Time) loadharness.RequestOutcome {
 			timeout := time.Duration(15+(seq%7)*5) * time.Millisecond
 			ctx, cancel := context.WithTimeout(workCtx, timeout)
 			ticket, err := h.Submit(ctx, payload)
@@ -81,18 +75,14 @@ func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 			}
 			b.Errorf("Wait unexpected error: %v", err)
 			return loadharness.RequestOutcome{UnexpectedError: true}
-		}, loadharness.PacerHooks{
-			OnOutcome: func(out loadharness.RequestOutcome) {
-				recordOutcomeLatency(&histMu, hist, out, false)
-			},
-			Inflight:  &inflight,
-			PeakDepth: &peakDepth,
 		})
 		b.StopTimer()
+		if err != nil {
+			b.Fatal(err)
+		}
 
-		totalCalls := float64(max(completedCalls.Load(), 1))
-		reportHistogramPercentiles(b, hist)
-		reportCPUTime(b, cpuStart)
+		reportMetrics(b, run.metrics())
+		totalCalls := float64(run.completed.Load())
 		b.ReportMetric(float64(engineCancels.Load())/totalCalls, "engine-cancel/op")
 		b.ReportMetric(float64(callerTimeouts.Load())/totalCalls, "caller-timeout/op")
 	})
@@ -110,11 +100,7 @@ func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 		payload := []byte{9, 4}
 		var engineCancels atomic.Int64
 		var callerTimeouts atomic.Int64
-		var completedCalls atomic.Int64
-		var inflight atomic.Int64
-		var peakDepth atomic.Int64
-		hist := loadharness.NewHistogram()
-		var histMu sync.Mutex
+		run := newOpenLoopRun()
 
 		pacerCfg := loadharness.PacerConfig{
 			Mode:        "open",
@@ -126,9 +112,7 @@ func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 
 		b.ReportAllocs()
 		b.ResetTimer()
-		cpuStart := loadharness.CPUTimeNS()
-		loadharness.RunPacer(context.Background(), pacerCfg, func(workCtx context.Context, _ int, seq uint64, _ time.Time) loadharness.RequestOutcome {
-			completedCalls.Add(1)
+		err = run.run(context.Background(), pacerCfg, false, func(workCtx context.Context, _ int, seq uint64, _ time.Time) loadharness.RequestOutcome {
 			timeout := time.Duration(10+(seq%4)*5) * time.Millisecond
 			ctx, cancel := context.WithTimeout(workCtx, timeout)
 			defer cancel()
@@ -146,18 +130,14 @@ func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 			}
 			b.Errorf("Call unexpected error: %v", err)
 			return loadharness.RequestOutcome{UnexpectedError: true}
-		}, loadharness.PacerHooks{
-			OnOutcome: func(out loadharness.RequestOutcome) {
-				recordOutcomeLatency(&histMu, hist, out, false)
-			},
-			Inflight:  &inflight,
-			PeakDepth: &peakDepth,
 		})
 		b.StopTimer()
+		if err != nil {
+			b.Fatal(err)
+		}
 
-		totalCalls := float64(max(completedCalls.Load(), 1))
-		reportHistogramPercentiles(b, hist)
-		reportCPUTime(b, cpuStart)
+		reportMetrics(b, run.metrics())
+		totalCalls := float64(run.completed.Load())
 		b.ReportMetric(float64(engineCancels.Load())/totalCalls, "engine-cancel/op")
 		b.ReportMetric(float64(callerTimeouts.Load())/totalCalls, "caller-timeout/op")
 	})

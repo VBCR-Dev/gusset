@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +22,12 @@ const (
 // in-flight callers (64 to 2048) sharing a pool sized to GOMAXPROCS running
 // fixed CPU work via diagnostic mode 11. Each concurrency level executes in a
 // fresh subprocess to isolate OS thread high-water marks (peak-threads).
+//
+// Each of the b.N iterations schedules C arrivals, and arrivals aim past the
+// pool's calibrated capacity, so some find C callers already in flight and are
+// dropped. drop-ratio reports their share of the schedule. The percentiles cover
+// the admitted arrivals only and the per-op costs are per completed call, so
+// compare two runs only when their drop-ratios are close.
 func BenchmarkAdversarialTailLatency(b *testing.B) {
 	const spinIters = 100_000
 	concurrencies := []int{64, 256, 512, 2048}
@@ -43,12 +48,10 @@ func BenchmarkAdversarialTailLatency(b *testing.B) {
 				if err != nil {
 					b.Fatalf("isolated subprocess for conc%d failed: %v", conc, err)
 				}
-				if res.NsPerOp > 0 {
-					b.ReportMetric(res.NsPerOp, "ns/op")
-				}
-				for unit, val := range res.Metrics {
-					b.ReportMetric(val, unit)
-				}
+				// The child's allocs/op and B/op replace this process's own, which
+				// would describe launching the child.
+				b.ReportAllocs()
+				reportMetrics(b, res.Metrics)
 				return
 			}
 
@@ -81,11 +84,7 @@ func BenchmarkAdversarialTailLatency(b *testing.B) {
 			stop := make(chan struct{})
 			sampler := sampleThreads(stop, &peakThreads)
 
-			hist := loadharness.NewHistogram()
-			var histMu sync.Mutex
-			var inflight atomic.Int64
-			var peakDepth atomic.Int64
-
+			run := newOpenLoopRun()
 			pacerCfg := loadharness.PacerConfig{
 				Mode:        "open",
 				Schedule:    loadharness.ScheduleConstant,
@@ -96,51 +95,30 @@ func BenchmarkAdversarialTailLatency(b *testing.B) {
 
 			b.ReportAllocs()
 			b.ResetTimer()
-			wallStart := time.Now()
-			cpuStart := loadharness.CPUTimeNS()
-			loadharness.RunPacer(ctx, pacerCfg, func(workCtx context.Context, _ int, _ uint64, _ time.Time) loadharness.RequestOutcome {
+			err = run.run(ctx, pacerCfg, true, func(workCtx context.Context, _ int, _ uint64, _ time.Time) loadharness.RequestOutcome {
 				if _, err := h.Call(workCtx, payload); err != nil {
 					b.Errorf("Call failed: %v", err)
 					return loadharness.RequestOutcome{UnexpectedError: true}
 				}
 				return loadharness.RequestOutcome{Succeeded: true}
-			}, loadharness.PacerHooks{
-				OnOutcome: func(out loadharness.RequestOutcome) {
-					recordOutcomeLatency(&histMu, hist, out, true)
-				},
-				Inflight:  &inflight,
-				PeakDepth: &peakDepth,
 			})
 			b.StopTimer()
-			wallElapsed := time.Since(wallStart)
-			cpuNS := max(loadharness.CPUTimeNS()-cpuStart, 0)
 
 			close(stop)
 			sampler.Wait()
+			if err != nil {
+				b.Fatal(err)
+			}
 
-			snap := hist.Snapshot()
-			denom := float64(max(b.N, 1))
-			nsPerOp := float64(wallElapsed.Nanoseconds()) / denom
-			cpuPerOp := float64(cpuNS) / denom
-			peak := float64(peakThreads.Load())
-
-			reportHistogramPercentiles(b, hist)
-			b.ReportMetric(cpuPerOp, "cpu-ns/op")
-			b.ReportMetric(float64(conc), "concurrency")
-			b.ReportMetric(peak, "peak-threads")
+			metrics := run.metrics()
+			metrics["concurrency"] = float64(conc)
+			metrics["peak-threads"] = float64(peakThreads.Load())
+			reportMetrics(b, metrics)
 
 			if err := loadharness.WriteSubprocessResult(tailLatencyResultEnvKey, loadharness.SubprocessResult{
 				PID:     os.Getpid(),
-				NsPerOp: nsPerOp,
-				Metrics: map[string]float64{
-					"p50-ns":       float64(snap.P50),
-					"p95-ns":       float64(snap.P95),
-					"p99-ns":       float64(snap.P99),
-					"p99.9-ns":     float64(snap.P999),
-					"cpu-ns/op":    cpuPerOp,
-					"concurrency":  float64(conc),
-					"peak-threads": peak,
-				},
+				NsPerOp: metrics["ns/op"],
+				Metrics: metrics,
 			}); err != nil {
 				b.Fatalf("WriteSubprocessResult failed: %v", err)
 			}
