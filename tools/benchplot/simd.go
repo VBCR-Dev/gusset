@@ -233,7 +233,9 @@ func renderSIMDBlock(multi, native, sse2 *benchfile.File) string {
 // renderSIMDCgoBlock renders serial and parallel SIMD comparison tables that
 // include zero-copy RawCgo and SemCgo baselines alongside GoScalar, GoSIMD,
 // and Gusset, including wall time (with 95% CIs), CPU time (cpu-ns/op),
-// allocation counts (B/op, allocs/op), and parallel thread growth (Δthreads).
+// allocation counts (B/op, allocs/op), and which arm was fastest. It prints no
+// thread growth: under RunParallel there are only GOMAXPROCS callers, so a zero
+// there would say nothing about the transport.
 func renderSIMDCgoBlock(f *benchfile.File) string {
 	m := f.ByName
 	base := filepath.Base(f.Path)
@@ -269,7 +271,7 @@ func renderSIMDCgoBlock(f *benchfile.File) string {
 	// Serial table
 	b.WriteString(fmt.Sprintf("\n**Serial SIMD with zero-copy cgo baselines (`RawCgo`, `SemCgo`).** "+
 		"Medians and 95%% confidence intervals from `bench/results/linux-amd64-vm/%s`. "+
-		"All transports run the identical 4096-byte-chunked `sum_squares` kernel; `RawCgo` and `SemCgo` pass the Go slice pointer directly without copying.\n\n", base))
+		"The Rust arms all run the same 4096-byte-chunked `sum_squares` kernel; `RawCgo` and `SemCgo` pass the Go slice pointer directly without copying.\n\n", base))
 	renderWallTable("BenchmarkSumSquares")
 
 	const oneMiB = float64(1 << 20)
@@ -322,23 +324,73 @@ func renderSIMDCgoBlock(f *benchfile.File) string {
 		"Medians and 95%% confidence intervals from `bench/results/linux-amd64-vm/%s` (`BenchmarkSumSquaresParallel`).\n\n", base))
 	renderWallTable("BenchmarkSumSquaresParallel")
 
-	b.WriteString("\n**Parallel 1 MiB CPU time, allocations, and thread growth (`Δthreads`).**\n\n")
-	b.WriteString("| Transport | Wall time (ns/op) | CPU time (cpu-ns/op) | B/op | allocs/op | Δthreads |\n")
-	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: |\n")
+	b.WriteString("\n**Parallel 1 MiB CPU time and allocations.**\n\n")
+	b.WriteString("| Transport | Wall time (ns/op) | CPU time (cpu-ns/op) | B/op | allocs/op |\n")
+	b.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
 	for _, tr := range transports {
 		name := "BenchmarkSumSquaresParallel/1048576B/" + tr.arm
-		b.WriteString(fmt.Sprintf("| %s | %s | %s | %.0f | %.0f | %.0f |\n",
+		b.WriteString(fmt.Sprintf("| %s | %s | %s | %.0f | %.0f |\n",
 			tr.label,
 			mustDurCI(m, name, "ns/op"),
 			mustDurCI(m, name, "cpu-ns/op"),
 			mustMedian(m, name, "B/op"),
 			mustMedian(m, name, "allocs/op"),
-			mustMedian(m, name, "Δthreads"),
 		))
+	}
+
+	b.WriteString("\n**Fastest arm when the input is a Go slice.** " +
+		"The arm with the lowest median, then every arm whose 95% confidence interval overlaps its. " +
+		"`Gusset (zero-copy)` is left out because its input is already in a Rust `Buffer`.\n\n")
+	b.WriteString("| Input | Serial | Parallel |\n| --- | --- | --- |\n")
+	for _, sz := range simdSizes {
+		b.WriteString(fmt.Sprintf("| %s | %s | %s |\n", sz.label,
+			fastestGoSliceArms(m, "BenchmarkSumSquares", sz),
+			fastestGoSliceArms(m, "BenchmarkSumSquaresParallel", sz)))
 	}
 
 	if f.Path != "" {
 		b.WriteString("\n" + formatCaption(extractProvenance(f)))
 	}
 	return b.String()
+}
+
+// fastestGoSliceArms names the arm with the lowest median ns/op among those
+// that start from a Go slice, then every arm whose 95% interval overlaps its.
+// Fewer than six samples give no interval, so nothing is separated and every
+// arm is named.
+func fastestGoSliceArms(m map[string][]benchfile.Sample, bench string, sz simdSize) string {
+	type arm struct {
+		label, name string
+		med, lo, hi float64
+	}
+	arms := []arm{
+		{label: "Go scalar", name: "GoScalar"},
+		{label: "Go SIMD", name: "GoSIMD"},
+		{label: "RawCgo", name: "RawCgo"},
+		{label: "SemCgo", name: "SemCgo"},
+	}
+	if sz.inline {
+		arms = append(arms, arm{label: "Gusset", name: "Gusset"})
+	} else {
+		arms = append(arms,
+			arm{label: "Gusset (copy)", name: "GussetCopy"},
+			arm{label: "Gusset (copy-in)", name: "GussetCopyIn"})
+	}
+	for i := range arms {
+		a := &arms[i]
+		name := fmt.Sprintf("%s/%dB/%s", bench, sz.bytes, a.name)
+		var ok bool
+		if a.med, a.lo, a.hi, ok = medianCI(m[name], "ns/op"); !ok {
+			fatal(fmt.Errorf("benchmark %q has no ns/op in the committed results", name))
+		}
+	}
+	slices.SortStableFunc(arms, func(a, b arm) int { return cmp.Compare(a.med, b.med) })
+	names := []string{arms[0].label}
+	for _, a := range arms[1:] {
+		if a.lo > arms[0].hi {
+			continue
+		}
+		names = append(names, a.label) // overlaps, or a bound is NaN
+	}
+	return strings.Join(names, ", ")
 }

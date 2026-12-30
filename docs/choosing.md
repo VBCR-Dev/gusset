@@ -596,7 +596,7 @@ At 1 MiB on this host, median throughput is **1.74 GB/s** for Go scalar, **3.15 
 
 *Provenance: `simd-copyin-linux-amd64-go1.27.0-rust1.100.1.txt` — host `devbox` (Intel(R) Xeon(R) CPU @ 2.30GHz, linux/amd64), Go 1.27.0, Rust 1.100.1, recorded 2026-12-18.*
 
-**Serial SIMD with zero-copy cgo baselines (`RawCgo`, `SemCgo`).** Medians and 95% confidence intervals from `bench/results/linux-amd64-vm/simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt`. All transports run the identical 4096-byte-chunked `sum_squares` kernel; `RawCgo` and `SemCgo` pass the Go slice pointer directly without copying.
+**Serial SIMD with zero-copy cgo baselines (`RawCgo`, `SemCgo`).** Medians and 95% confidence intervals from `bench/results/linux-amd64-vm/simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt`. The Rust arms all run the same 4096-byte-chunked `sum_squares` kernel; `RawCgo` and `SemCgo` pass the Go slice pointer directly without copying.
 
 | Input | Go scalar | Go SIMD | RawCgo | SemCgo | Gusset (copy) | Gusset (zero-copy) | Gusset (copy-in) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -628,17 +628,26 @@ At 1 MiB (serial), median throughput is **1.75 GB/s** (Go scalar), **2.93 GB/s**
 | 64 KiB | 9.39 µs ± 2% | 5.55 µs ± 5% | 13.83 µs ± 7% | 13.35 µs ± 4% | 21.33 µs ± 14% | 20.54 µs ± 14% | 32.11 µs ± 27% |
 | 1 MiB | 150.05 µs ± 2% | 87.63 µs ± 4% | 180.15 µs ± 3% | 183.04 µs ± 5% | 343.61 µs ± 1% | 266.59 µs ± 4% | 726.65 µs ± 33% |
 
-**Parallel 1 MiB CPU time, allocations, and thread growth (`Δthreads`).**
+**Parallel 1 MiB CPU time and allocations.**
 
-| Transport | Wall time (ns/op) | CPU time (cpu-ns/op) | B/op | allocs/op | Δthreads |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Go scalar | 150.05 µs ± 2% | 596.27 µs ± 1% | 0 | 0 | 0 |
-| Go SIMD | 87.63 µs ± 4% | 349.07 µs ± 3% | 0 | 0 | 0 |
-| RawCgo | 180.15 µs ± 3% | 698.82 µs ± 3% | 0 | 0 | 0 |
-| SemCgo | 183.04 µs ± 5% | 709.00 µs ± 5% | 0 | 0 | 0 |
-| Gusset (copy) | 343.61 µs ± 1% | 1.2 ms ± 1% | 10 | 1 | 0 |
-| Gusset (zero-copy) | 266.59 µs ± 4% | 1.0 ms ± 3% | 10 | 1 | 0 |
-| Gusset (copy-in) | 726.65 µs ± 33% | 2.3 ms ± 35% | 148 | 4 | 0 |
+| Transport | Wall time (ns/op) | CPU time (cpu-ns/op) | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| Go scalar | 150.05 µs ± 2% | 596.27 µs ± 1% | 0 | 0 |
+| Go SIMD | 87.63 µs ± 4% | 349.07 µs ± 3% | 0 | 0 |
+| RawCgo | 180.15 µs ± 3% | 698.82 µs ± 3% | 0 | 0 |
+| SemCgo | 183.04 µs ± 5% | 709.00 µs ± 5% | 0 | 0 |
+| Gusset (copy) | 343.61 µs ± 1% | 1.2 ms ± 1% | 10 | 1 |
+| Gusset (zero-copy) | 266.59 µs ± 4% | 1.0 ms ± 3% | 10 | 1 |
+| Gusset (copy-in) | 726.65 µs ± 33% | 2.3 ms ± 35% | 148 | 4 |
+
+**Fastest arm when the input is a Go slice.** The arm with the lowest median, then every arm whose 95% confidence interval overlaps its. `Gusset (zero-copy)` is left out because its input is already in a Rust `Buffer`.
+
+| Input | Serial | Parallel |
+| --- | --- | --- |
+| 256 B | Go SIMD | Go SIMD |
+| 4000 B | Go SIMD | Go SIMD |
+| 64 KiB | Go SIMD | Go SIMD |
+| 1 MiB | Go SIMD | Go SIMD |
 
 *Provenance: `simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt` — host `devbox` (Intel(R) Xeon(R) CPU @ 2.30GHz, linux/amd64), Go 1.27.5, Rust 1.100.1, recorded 2026-12-30.*
 <!-- BENCHPLOT-SIMD:END -->

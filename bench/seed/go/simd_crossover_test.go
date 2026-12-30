@@ -9,16 +9,12 @@ package ffibench
 // (RawCgo), semaphore-bounded cgo (SemCgo), and Gusset (inline, copy, zero-copy,
 // and per-call copy-in).
 //
-// Run (verify parity first, then record via bench/record.sh):
+// Parity is checked by `make test-simd-parity`, which CI runs. The recording
+// command is in docs/choosing.md; its patterns are anchored, because an
+// unanchored BenchmarkSumSquares also matches BenchmarkSumSquaresParallel.
 //
-//	GOEXPERIMENT=simd go -C bench/seed/go test -run '^TestSIMDSumSquaresCgoParity$' -count=1 .
-//	GOEXPERIMENT=simd bench/record.sh OUT.txt 1s 6 \
-//		'BenchmarkSumSquares/.*/GoScalar' 'BenchmarkSumSquares/.*/GoSIMD' \
-//		'BenchmarkSumSquares/.*/RawCgo' 'BenchmarkSumSquares/.*/SemCgo' \
-//		'BenchmarkSumSquares/.*/Gusset' \
-//		'BenchmarkSumSquaresParallel/.*/GoScalar' 'BenchmarkSumSquaresParallel/.*/GoSIMD' \
-//		'BenchmarkSumSquaresParallel/.*/RawCgo' 'BenchmarkSumSquaresParallel/.*/SemCgo' \
-//		'BenchmarkSumSquaresParallel/.*/Gusset'
+// The parallel arms do not report thread growth: RunParallel runs GOMAXPROCS
+// goroutines, so there is nothing to grow. BenchmarkThreadScaling measures it.
 
 import (
 	"context"
@@ -468,7 +464,6 @@ func BenchmarkSumSquaresParallel(b *testing.B) {
 		payload := append([]byte{10}, in...)
 
 		b.Run(fmt.Sprintf("%dB/GoScalar", n), func(b *testing.B) {
-			before := gusset.Threads()
 			b.SetBytes(int64(n))
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -487,11 +482,9 @@ func BenchmarkSumSquaresParallel(b *testing.B) {
 			})
 			b.StopTimer()
 			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
-			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
 
 		b.Run(fmt.Sprintf("%dB/GoSIMD", n), func(b *testing.B) {
-			before := gusset.Threads()
 			b.SetBytes(int64(n))
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -510,11 +503,9 @@ func BenchmarkSumSquaresParallel(b *testing.B) {
 			})
 			b.StopTimer()
 			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
-			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
 
 		b.Run(fmt.Sprintf("%dB/RawCgo", n), func(b *testing.B) {
-			before := gusset.Threads()
 			b.SetBytes(int64(n))
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -533,12 +524,10 @@ func BenchmarkSumSquaresParallel(b *testing.B) {
 			})
 			b.StopTimer()
 			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
-			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
 
 		b.Run(fmt.Sprintf("%dB/SemCgo", n), func(b *testing.B) {
 			sem := make(chan struct{}, poolSize())
-			before := gusset.Threads()
 			b.SetBytes(int64(n))
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -559,14 +548,12 @@ func BenchmarkSumSquaresParallel(b *testing.B) {
 			})
 			b.StopTimer()
 			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
-			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
 
 		if n+1 <= 4096 {
 			b.Run(fmt.Sprintf("%dB/Gusset", n), func(b *testing.B) {
 				h := openSIMDGusset(b, payload, want)
 				defer h.Close()
-				before := gusset.Threads()
 				b.SetBytes(int64(n))
 				b.ReportAllocs()
 				b.ResetTimer()
@@ -590,7 +577,6 @@ func BenchmarkSumSquaresParallel(b *testing.B) {
 				})
 				b.StopTimer()
 				b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
-				b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 			})
 			continue
 		}
@@ -598,7 +584,6 @@ func BenchmarkSumSquaresParallel(b *testing.B) {
 		b.Run(fmt.Sprintf("%dB/GussetCopy", n), func(b *testing.B) {
 			h := openSIMDGusset(b, payload, want)
 			defer h.Close()
-			before := gusset.Threads()
 			b.SetBytes(int64(n))
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -636,13 +621,11 @@ func BenchmarkSumSquaresParallel(b *testing.B) {
 			})
 			b.StopTimer()
 			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
-			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
 
 		b.Run(fmt.Sprintf("%dB/GussetZeroCopy", n), func(b *testing.B) {
 			h := openSIMDGusset(b, payload, want)
 			defer h.Close()
-			before := gusset.Threads()
 			b.SetBytes(int64(n))
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -680,13 +663,11 @@ func BenchmarkSumSquaresParallel(b *testing.B) {
 			})
 			b.StopTimer()
 			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
-			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
 
 		b.Run(fmt.Sprintf("%dB/GussetCopyIn", n), func(b *testing.B) {
 			h := openSIMDGusset(b, payload, want)
 			defer h.Close()
-			before := gusset.Threads()
 			b.SetBytes(int64(n))
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -725,7 +706,6 @@ func BenchmarkSumSquaresParallel(b *testing.B) {
 			})
 			b.StopTimer()
 			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
-			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
 	}
 }

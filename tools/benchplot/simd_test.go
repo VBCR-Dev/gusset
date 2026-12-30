@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
 )
 
 func TestRenderSIMDTableWithAndWithoutCopyIn(t *testing.T) {
@@ -99,10 +101,10 @@ goos: linux
 goarch: amd64
 cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
 `)
-	addRep := func(name string, ns, cpuNS, bOp, allocs float64, extra string) {
+	addRep := func(name string, ns, cpuNS, bOp, allocs float64) {
 		for range 6 {
-			fmt.Fprintf(&sb, "%s\t1000\t%.2f ns/op\t%.2f cpu-ns/op\t%.0f B/op\t%.0f allocs/op%s\n",
-				name, ns, cpuNS, bOp, allocs, extra)
+			fmt.Fprintf(&sb, "%s\t1000\t%.2f ns/op\t%.2f cpu-ns/op\t%.0f B/op\t%.0f allocs/op\n",
+				name, ns, cpuNS, bOp, allocs)
 		}
 	}
 	for _, sz := range []struct {
@@ -117,28 +119,28 @@ cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
 		scale := float64(sz.bytes) / 256.0
 		szStr := strconv.Itoa(sz.bytes)
 		// Serial
-		addRep("BenchmarkSumSquares/"+szStr+"B/GoScalar-4", 150*scale, 150*scale, 0, 0, "")
-		addRep("BenchmarkSumSquares/"+szStr+"B/GoSIMD-4", 90*scale, 90*scale, 0, 0, "")
-		addRep("BenchmarkSumSquares/"+szStr+"B/RawCgo-4", 60+24*scale, 60+24*scale, 0, 0, "")
-		addRep("BenchmarkSumSquares/"+szStr+"B/SemCgo-4", 90+24*scale, 90+24*scale, 0, 0, "")
+		addRep("BenchmarkSumSquares/"+szStr+"B/GoScalar-4", 150*scale, 150*scale, 0, 0)
+		addRep("BenchmarkSumSquares/"+szStr+"B/GoSIMD-4", 90*scale, 90*scale, 0, 0)
+		addRep("BenchmarkSumSquares/"+szStr+"B/RawCgo-4", 60+24*scale, 60+24*scale, 0, 0)
+		addRep("BenchmarkSumSquares/"+szStr+"B/SemCgo-4", 90+24*scale, 90+24*scale, 0, 0)
 		if sz.inline {
-			addRep("BenchmarkSumSquares/"+szStr+"B/Gusset-4", 3500+24*scale, 5000+24*scale, 8, 1, "")
+			addRep("BenchmarkSumSquares/"+szStr+"B/Gusset-4", 3500+24*scale, 5000+24*scale, 8, 1)
 		} else {
-			addRep("BenchmarkSumSquares/"+szStr+"B/GussetCopy-4", 4000+90*scale, 6000+90*scale, 8, 1, "")
-			addRep("BenchmarkSumSquares/"+szStr+"B/GussetZeroCopy-4", 3500+24*scale, 5000+24*scale, 8, 1, "")
-			addRep("BenchmarkSumSquares/"+szStr+"B/GussetCopyIn-4", 5000+110*scale, 7000+110*scale, 48, 3, "")
+			addRep("BenchmarkSumSquares/"+szStr+"B/GussetCopy-4", 4000+90*scale, 6000+90*scale, 8, 1)
+			addRep("BenchmarkSumSquares/"+szStr+"B/GussetZeroCopy-4", 3500+24*scale, 5000+24*scale, 8, 1)
+			addRep("BenchmarkSumSquares/"+szStr+"B/GussetCopyIn-4", 5000+110*scale, 7000+110*scale, 48, 3)
 		}
 		// Parallel
-		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GoScalar-4", 40*scale, 160*scale, 0, 0, "\t0 Δthreads")
-		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GoSIMD-4", 25*scale, 100*scale, 0, 0, "\t0 Δthreads")
-		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/RawCgo-4", 20+8*scale, 80+32*scale, 0, 0, "\t3 Δthreads")
-		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/SemCgo-4", 30+8*scale, 120+32*scale, 0, 0, "\t1 Δthreads")
+		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GoScalar-4", 40*scale, 160*scale, 0, 0)
+		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GoSIMD-4", 25*scale, 100*scale, 0, 0)
+		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/RawCgo-4", 20+8*scale, 80+32*scale, 0, 0)
+		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/SemCgo-4", 30+8*scale, 120+32*scale, 0, 0)
 		if sz.inline {
-			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/Gusset-4", 2000+8*scale, 4000+32*scale, 8, 1, "\t0 Δthreads")
+			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/Gusset-4", 2000+8*scale, 4000+32*scale, 8, 1)
 		} else {
-			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GussetCopy-4", 2500+30*scale, 5000+100*scale, 8, 1, "\t0 Δthreads")
-			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GussetZeroCopy-4", 2000+8*scale, 4000+32*scale, 8, 1, "\t0 Δthreads")
-			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GussetCopyIn-4", 3000+40*scale, 6000+120*scale, 48, 3, "\t0 Δthreads")
+			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GussetCopy-4", 2500+30*scale, 5000+100*scale, 8, 1)
+			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GussetZeroCopy-4", 2000+8*scale, 4000+32*scale, 8, 1)
+			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GussetCopyIn-4", 3000+40*scale, 6000+120*scale, 48, 3)
 		}
 	}
 
@@ -150,13 +152,43 @@ cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
 		"GB/s",
 		"cpu-ns/op",
 		"allocs/op",
-		"Δthreads",
 		"Parallel",
+		// By the fixture's formulas at 256 B: serial RawCgo 84 ns against Go
+		// SIMD 90 ns, parallel 28 ns against 25 ns.
+		"| 256 B | RawCgo | Go SIMD |",
 		"`simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt`",
 		"Go 1.27.5, Rust 1.100.1",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("SIMD cgo block missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestFastestGoSliceArmsNamesOverlapsAndIgnoresZeroCopy(t *testing.T) {
+	const p = "BenchmarkSumSquares/65536B/"
+	arm := func(name string, vs ...float64) func() (string, []benchfile.Sample) {
+		return func() (string, []benchfile.Sample) { return ns(p+name, vs...) }
+	}
+	m := dataset(
+		arm("GoScalar", 900, 900, 900, 900, 900, 900),
+		arm("GoSIMD", 200, 201, 202, 203, 204, 205),
+		arm("RawCgo", 100, 101, 102, 103, 104, 110),
+		arm("SemCgo", 109, 111, 112, 113, 114, 115),
+		arm("GussetCopy", 300, 300, 300, 300, 300, 300),
+		arm("GussetZeroCopy", 10, 10, 10, 10, 10, 10),
+		arm("GussetCopyIn", 400, 400, 400, 400, 400, 400),
+	)
+	sz := simdSize{65536, "64 KiB", false}
+	if got, want := fastestGoSliceArms(m, "BenchmarkSumSquares", sz), "RawCgo, SemCgo"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	// With five samples there is no interval, so nothing can be called faster.
+	for name, s := range m {
+		m[name] = s[:5]
+	}
+	got := fastestGoSliceArms(m, "BenchmarkSumSquares", sz)
+	if n := len(strings.Split(got, ", ")); n != 6 {
+		t.Errorf("without intervals got %q, want all 6 Go-slice arms", got)
 	}
 }
