@@ -42,8 +42,9 @@ jobs:
       fail-fast: false
       matrix:
         # The matrix context does not exist in a job-level if, so the target picks
-        # its runners and architecture legs here.
-        include: ${{ fromJSON(inputs.target == 'all' && '[{"os":"ubuntu-latest","label":"ubuntu-latest","rust_target":"","goarch":""},{"os":"ubuntu-24.04-arm","label":"ubuntu-24.04-arm","rust_target":"","goarch":""},{"os":"macos-latest","label":"macos-latest, aarch64-apple-darwin","rust_target":"","goarch":""},{"os":"macos-latest","label":"macos-latest, x86_64-apple-darwin Rosetta","rust_target":"x86_64-apple-darwin","goarch":"amd64"}]' || inputs.target == 'linux' && '[{"os":"ubuntu-latest","label":"ubuntu-latest","rust_target":"","goarch":""},{"os":"ubuntu-24.04-arm","label":"ubuntu-24.04-arm","rust_target":"","goarch":""}]' || format('[{"os":"{0}","label":"{0}","rust_target":"","goarch":""}]', inputs.target)) }}
+        # its runners and architecture legs here. format() reads {{ and }} as literal
+        # braces and refuses a single one.
+        include: ${{ fromJSON(inputs.target == 'all' && '[{"os":"ubuntu-latest","label":"ubuntu-latest","rust_target":"","goarch":""},{"os":"ubuntu-24.04-arm","label":"ubuntu-24.04-arm","rust_target":"","goarch":""},{"os":"macos-latest","label":"macos-latest, aarch64-apple-darwin","rust_target":"","goarch":""},{"os":"macos-latest","label":"macos-latest, x86_64-apple-darwin Rosetta","rust_target":"x86_64-apple-darwin","goarch":"amd64"}]' || inputs.target == 'linux' && '[{"os":"ubuntu-latest","label":"ubuntu-latest","rust_target":"","goarch":""},{"os":"ubuntu-24.04-arm","label":"ubuntu-24.04-arm","rust_target":"","goarch":""}]' || format('[{{"os":"{0}","label":"{0}","rust_target":"","goarch":""}}]', inputs.target)) }}
     env:
       GO_RC_VERSION: ${{ inputs.go-rc-version }}
     steps:
