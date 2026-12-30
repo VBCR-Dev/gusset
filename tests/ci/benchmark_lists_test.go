@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -410,8 +409,7 @@ func TestGatedBenchmarksAreWhatTheJobRuns(t *testing.T) {
 // files that `go list` selects for pkgDir under the given GOEXPERIMENT value.
 func compiledBenchmarks(t *testing.T, root, pkgDir, goExperiment string) map[string]bool {
 	t.Helper()
-	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
-	cmd := exec.Command(goBin, "list", "-f", `{{range .TestGoFiles}}{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{.}}{{"\n"}}{{end}}`, "./"+pkgDir)
+	cmd := exec.Command("go", "list", "-f", `{{range .TestGoFiles}}{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{.}}{{"\n"}}{{end}}`, "./"+pkgDir)
 	cmd.Dir = root
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, kv := range os.Environ() {
