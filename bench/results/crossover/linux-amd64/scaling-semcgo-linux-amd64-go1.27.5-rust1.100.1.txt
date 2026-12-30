@@ -1,0 +1,76 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-30T03:35:30Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/seed/go .
+# gusset-bench-commit: e8ced7062225ed34cbc1a3b05a58e7588a3a982e
+# gusset-bench-commit-modified: 0
+# gusset-bench-arms: ThreadScaling/SemCgo
+# gusset-bench-benchtime: 3x
+# gusset-bench-count: 6
+# gusset-bench-isolated-reps: yes
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.26
+# gusset-bench-cpu-idle-after: 99.75
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkThreadScaling/SemCgo/conc32-4         	       3	 127374158 ns/op	        32.00 concurrency	         0 peakDthreads	         8.402 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc128-4        	       3	 484853755 ns/op	       128.0 concurrency	         0 peakDthreads	         9.824 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc512-4        	       3	1910737038 ns/op	       512.0 concurrency	         0 peakDthreads	        13.12 peakRSSmib	        12.00 peakThreads	      2030 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc2048-4       	       3	7666775002 ns/op	      2048 concurrency	         0 peakDthreads	        16.07 peakRSSmib	        12.00 peakThreads	      2030 peakVSZmib
+PASS
+ok  	ffibench	40.959s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkThreadScaling/SemCgo/conc32-4         	       3	 123561346 ns/op	        32.00 concurrency	         1.000 peakDthreads	         8.492 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc128-4        	       3	 491431896 ns/op	       128.0 concurrency	         0 peakDthreads	        10.04 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc512-4        	       3	1904832202 ns/op	       512.0 concurrency	         0 peakDthreads	        13.20 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc2048-4       	       3	7710544133 ns/op	      2048 concurrency	         0 peakDthreads	        16.05 peakRSSmib	        12.00 peakThreads	      2030 peakVSZmib
+PASS
+ok  	ffibench	42.261s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkThreadScaling/SemCgo/conc32-4         	       3	 124850113 ns/op	        32.00 concurrency	         0 peakDthreads	         8.391 peakRSSmib	        11.00 peakThreads	      2022 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc128-4        	       3	 484706578 ns/op	       128.0 concurrency	         0 peakDthreads	         9.668 peakRSSmib	        11.00 peakThreads	      2022 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc512-4        	       3	1935722667 ns/op	       512.0 concurrency	         0 peakDthreads	        12.74 peakRSSmib	        11.00 peakThreads	      2022 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc2048-4       	       3	7689603371 ns/op	      2048 concurrency	         0 peakDthreads	        16.08 peakRSSmib	        12.00 peakThreads	      2094 peakVSZmib
+PASS
+ok  	ffibench	41.176s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkThreadScaling/SemCgo/conc32-4         	       3	 124610911 ns/op	        32.00 concurrency	         0 peakDthreads	         8.422 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc128-4        	       3	 481044964 ns/op	       128.0 concurrency	         0 peakDthreads	         9.652 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc512-4        	       3	1897510783 ns/op	       512.0 concurrency	         1.000 peakDthreads	        12.91 peakRSSmib	        12.00 peakThreads	      2030 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc2048-4       	       3	7639896486 ns/op	      2048 concurrency	         1.000 peakDthreads	        16.43 peakRSSmib	        13.00 peakThreads	      2166 peakVSZmib
+PASS
+ok  	ffibench	40.779s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkThreadScaling/SemCgo/conc32-4         	       3	 124522092 ns/op	        32.00 concurrency	         0 peakDthreads	         8.551 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc128-4        	       3	 482757365 ns/op	       128.0 concurrency	         0 peakDthreads	         9.816 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc512-4        	       3	1914679823 ns/op	       512.0 concurrency	         1.000 peakDthreads	        13.02 peakRSSmib	        12.00 peakThreads	      2030 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc2048-4       	       3	7641619614 ns/op	      2048 concurrency	         0 peakDthreads	        15.91 peakRSSmib	        12.00 peakThreads	      2030 peakVSZmib
+PASS
+ok  	ffibench	42.184s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkThreadScaling/SemCgo/conc32-4         	       3	 124094694 ns/op	        32.00 concurrency	         0 peakDthreads	         8.359 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc128-4        	       3	 504188628 ns/op	       128.0 concurrency	         0 peakDthreads	         9.898 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc512-4        	       3	1912060667 ns/op	       512.0 concurrency	         0 peakDthreads	        12.88 peakRSSmib	        11.00 peakThreads	      1958 peakVSZmib
+BenchmarkThreadScaling/SemCgo/conc2048-4       	       3	7652272347 ns/op	      2048 concurrency	         1.000 peakDthreads	        15.98 peakRSSmib	        13.00 peakThreads	      2102 peakVSZmib
+PASS
+ok  	ffibench	41.062s

@@ -87,14 +87,14 @@ func TestCommittedCrossoverIntervalsMatchBenchstat(t *testing.T) {
 			{"BenchmarkCrossoverParallel/Gusset/", 10000, "3.00 µs ± 3%"},
 		},
 		linuxCrossoverDir: {
-			{"BenchmarkCrossoverSerial/RawCgo/", 1000, "1.35 µs ± 2%"},
-			{"BenchmarkCrossoverSerial/Gusset/", 1000, "5.25 µs ± 11%"},
-			{"BenchmarkCrossoverParallel/RawCgo/", 1000, "421.50 ns ± 7%"},
-			{"BenchmarkCrossoverParallel/Gusset/", 1000, "2.61 µs ± 7%"},
-			{"BenchmarkCrossoverSerial/RawCgo/", 10000, "12.90 µs ± 4%"},
-			{"BenchmarkCrossoverSerial/Gusset/", 10000, "21.24 µs ± 11%"},
-			{"BenchmarkCrossoverParallel/RawCgo/", 10000, "4.16 µs ± 3%"},
-			{"BenchmarkCrossoverParallel/Gusset/", 10000, "5.71 µs ± 5%"},
+			{"BenchmarkCrossoverSerial/RawCgo/", 1000, "1.32 µs ± 1%"},
+			{"BenchmarkCrossoverSerial/Gusset/", 1000, "5.34 µs ± 11%"},
+			{"BenchmarkCrossoverParallel/RawCgo/", 1000, "436.35 ns ± 4%"},
+			{"BenchmarkCrossoverParallel/Gusset/", 1000, "3.23 µs ± 8%"},
+			{"BenchmarkCrossoverSerial/RawCgo/", 10000, "13.03 µs ± 3%"},
+			{"BenchmarkCrossoverSerial/Gusset/", 10000, "22.08 µs ± 9%"},
+			{"BenchmarkCrossoverParallel/RawCgo/", 10000, "5.49 µs ± 16%"},
+			{"BenchmarkCrossoverParallel/Gusset/", 10000, "5.85 µs ± 5%"},
 		},
 	} {
 		t.Run(filepath.Base(dir), func(t *testing.T) {
