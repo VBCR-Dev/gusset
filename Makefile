@@ -378,6 +378,10 @@ soak: linked-target-dir
 LOADGEN_DIR ?= target/loadgen
 LOADGEN_STRESS_DURATION ?= 5s
 
+# Thresholds live in tools/loadgen/policies/<scenario>.json; 0 turns a check off
+# for latency, slope, rate, live-byte and thread limits. large-transfer has no RSS
+# slope limit: over a few seconds the fitted slope is mostly noise, and good runs
+# have exceeded 700 MiB/min. Its end-of-run Rust live-byte limit still applies.
 loadgen-stress: linked-target-dir
 	cargo build --locked --release
 	go generate ./internal/ffi
@@ -385,7 +389,7 @@ loadgen-stress: linked-target-dir
 	@for s in oversubscribed deadline-storm panic-storm large-transfer memlimit; do \
 		echo "== loadgen stress: $$s ($(LOADGEN_STRESS_DURATION))"; \
 		go run ./tools/loadgen run --scenario=$$s --duration=$(LOADGEN_STRESS_DURATION) --out=$(LOADGEN_DIR)/$$s.json || exit 1; \
-		go run ./tools/loadgen compare --max-rss-slope-mib-per-min=0 --max-fd-delta=16 --max-ring-stalls=0 --max-unexpected-errors=0 $(LOADGEN_DIR)/$$s.json || exit 1; \
+		go run ./tools/loadgen compare --policy=tools/loadgen/policies/$$s.json $(LOADGEN_DIR)/$$s.json || exit 1; \
 	done
 
 loadgen-soak: linked-target-dir
@@ -393,7 +397,7 @@ loadgen-soak: linked-target-dir
 	go generate ./internal/ffi
 	@mkdir -p $(LOADGEN_DIR)
 	go run ./tools/loadgen run --scenario=soak-mixed --duration=$(SOAK_DURATION) --out=$(LOADGEN_DIR)/soak.json
-	go run ./tools/loadgen compare --max-rss-slope-mib-per-min=32 --max-fd-delta=16 --max-ring-stalls=0 --max-unexpected-errors=0 $(LOADGEN_DIR)/soak.json
+	go run ./tools/loadgen compare --policy=tools/loadgen/policies/soak-mixed.json $(LOADGEN_DIR)/soak.json
 
 # Supported platform set, compile-verified. Gusset is unix-only by construction
 # (POSIX pipe, sigaltstack, pthread stack accounting); lib.rs fails the build on a
