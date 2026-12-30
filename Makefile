@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-spin-policy bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs check-formal ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
+.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-shm bench-spin-policy bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs check-formal ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
 
 GOBIN := $(shell go env GOBIN)
 ifeq ($(GOBIN),)
@@ -258,6 +258,20 @@ bench-crossover: linked-target-dir
 		'ThreadPressure/10000000it/SemCgo'
 	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/threads-gusset-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/Gusset'
+
+# Payload scaling: ipc shared-memory buffers versus pipe-copied
+# internal/isolate and in-process Gusset across 64 B to 1 MiB payloads.
+SHM_BENCHTIME ?= 500ms
+bench-shm: linked-target-dir
+	cargo build --locked --release -p gusset
+	go generate ./internal/ffi
+	RECORD_DIR=. RECORD_PKG=./ipc bench/record.sh $(CROSS_DIR)/shm-payload-$(CROSS_SUFFIX) $(SHM_BENCHTIME) $(SCALING_COUNT) \
+		BenchmarkProcCallBufferPayloadScaling \
+		BenchmarkProcAllocCallBufferPayloadScaling \
+		BenchmarkProcSubmitWaitBufferPayloadScaling \
+		BenchmarkInProcPayloadScaling
+	RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh $(CROSS_DIR)/pipe-payload-$(CROSS_SUFFIX) $(SHM_BENCHTIME) $(SCALING_COUNT) \
+		BenchmarkProcCallPayloadScaling
 
 # Spin-policy comparison: SpinBalanced (default) versus SpinLowCPU across
 # serial work sizes, 1/2/4/8/GOMAXPROCS concurrency sweeps, and co-located
