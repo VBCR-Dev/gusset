@@ -258,6 +258,8 @@ bench-crossover: linked-target-dir
 		'ThreadPressure/10000000it/SemCgo'
 	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/threads-gusset-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/Gusset'
+	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/threads-directipc-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
+		'ThreadPressure/10000000it/DirectIPC'
 
 # Payload scaling: ipc shared-memory buffers versus pipe-copied
 # internal/isolate and in-process Gusset across 64 B to 1 MiB payloads.
@@ -321,6 +323,8 @@ bench-scaling: linked-target-dir
 		'ThreadScaling/SemCgo'
 	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
+	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/scaling-directipc-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/DirectIPC'
 
 # Raw blocking cgo, native Gusset, and pure-Go Wasm (wazero) on byte-identical
 # rs_spin work. Lives in its own module (bench/wasm/go.mod) so wazero never

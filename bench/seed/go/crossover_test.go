@@ -1155,6 +1155,49 @@ func threadPressure(b *testing.B, iters uint32) {
 		sampler.Wait()
 		reportPeakThreads(b, "Gusset", peak.Load(), base)
 	})
+
+	b.Run(fmt.Sprintf("DirectIPC/conc%d", threadPressureConcurrency), func(b *testing.B) {
+		p := startDirectOOPProc(b, poolSize())
+		want := Spin(uint64(iters))
+		warm, err := p.Call(uint64(iters))
+		if err != nil {
+			b.Fatalf("warm-up Call failed: %v", err)
+		}
+		if warm != want {
+			b.Fatalf("warm-up Call parity mismatch: got %#x, want %#x", warm, want)
+		}
+
+		base := gusset.Threads()
+		var peak atomic.Int64
+		peak.Store(base)
+		stop := make(chan struct{})
+		sampler := sampleThreads(stop, &peak)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var wg sync.WaitGroup
+			for range threadPressureConcurrency {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					got, err := p.Call(uint64(iters))
+					if err != nil {
+						b.Errorf("Call failed: %v", err)
+						return
+					}
+					if got != want {
+						b.Errorf("Call parity mismatch: got %#x, want %#x", got, want)
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		b.StopTimer()
+		close(stop)
+		sampler.Wait()
+		reportPeakThreads(b, "DirectIPC", peak.Load(), base)
+	})
 }
 
 // threadScalingConcurrency is the sweep the thread-cost plot is drawn from.
@@ -1307,6 +1350,54 @@ func BenchmarkThreadScaling(b *testing.B) {
 			memSampler.Wait()
 			b.ReportMetric(float64(conc), "concurrency")
 			reportPeakThreads(b, "Gusset", peak.Load(), base)
+			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
+			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
+		})
+
+		b.Run(fmt.Sprintf("DirectIPC/conc%d", conc), func(b *testing.B) {
+			p := startDirectOOPProc(b, poolSize())
+			want := Spin(uint64(iters))
+			warm, err := p.Call(uint64(iters))
+			if err != nil {
+				b.Fatalf("warm-up Call failed: %v", err)
+			}
+			if warm != want {
+				b.Fatalf("warm-up Call parity mismatch: got %#x, want %#x", warm, want)
+			}
+
+			base := gusset.Threads()
+			var peak atomic.Int64
+			peak.Store(base)
+			stop := make(chan struct{})
+			sampler := sampleThreads(stop, &peak)
+			var peakRSS, peakVSZ atomic.Int64
+			memSampler := sampleMemory(stop, &peakRSS, &peakVSZ)
+
+			b.ResetTimer()
+			for range b.N {
+				var wg sync.WaitGroup
+				for range conc {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						got, err := p.Call(uint64(iters))
+						if err != nil {
+							b.Errorf("Call failed: %v", err)
+							return
+						}
+						if got != want {
+							b.Errorf("Call parity mismatch: got %#x, want %#x", got, want)
+						}
+					}()
+				}
+				wg.Wait()
+			}
+			b.StopTimer()
+			close(stop)
+			sampler.Wait()
+			memSampler.Wait()
+			b.ReportMetric(float64(conc), "concurrency")
+			reportPeakThreads(b, "DirectIPC", peak.Load(), base)
 			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
 			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
 		})
