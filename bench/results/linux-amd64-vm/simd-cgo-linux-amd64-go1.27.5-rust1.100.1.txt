@@ -1,0 +1,447 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-30T03:29:43Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/seed/go .
+# gusset-bench-commit: 45233d1983f6d8b8f655b487b5432756f35078f2
+# gusset-bench-commit-modified: 7
+# gusset-bench-arms: ^BenchmarkSumSquares$/^256B$ ^BenchmarkSumSquares$/^4000B$ ^BenchmarkSumSquares$/^65536B$ ^BenchmarkSumSquares$/^1048576B$ ^BenchmarkSumSquaresParallel$/^256B$/^GoScalar$ ^BenchmarkSumSquaresParallel$/^256B$/^GoSIMD$ ^BenchmarkSumSquaresParallel$/^256B$/^RawCgo$ ^BenchmarkSumSquaresParallel$/^256B$/^SemCgo$ ^BenchmarkSumSquaresParallel$/^256B$/^Gusset$ ^BenchmarkSumSquaresParallel$/^4000B$/^GoScalar$ ^BenchmarkSumSquaresParallel$/^4000B$/^GoSIMD$ ^BenchmarkSumSquaresParallel$/^4000B$/^RawCgo$ ^BenchmarkSumSquaresParallel$/^4000B$/^SemCgo$ ^BenchmarkSumSquaresParallel$/^4000B$/^Gusset$ ^BenchmarkSumSquaresParallel$/^65536B$/^GoScalar$ ^BenchmarkSumSquaresParallel$/^65536B$/^GoSIMD$ ^BenchmarkSumSquaresParallel$/^65536B$/^RawCgo$ ^BenchmarkSumSquaresParallel$/^65536B$/^SemCgo$ ^BenchmarkSumSquaresParallel$/^65536B$/^Gusset ^BenchmarkSumSquaresParallel$/^1048576B$/^GoScalar$ ^BenchmarkSumSquaresParallel$/^1048576B$/^GoSIMD$ ^BenchmarkSumSquaresParallel$/^1048576B$/^RawCgo$ ^BenchmarkSumSquaresParallel$/^1048576B$/^SemCgo$ ^BenchmarkSumSquaresParallel$/^1048576B$/^Gusset
+# gusset-bench-benchtime: 250ms
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.26
+# gusset-bench-cpu-idle-after: 99.26
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquares/256B/GoScalar-4         	 1903996	       151.9 ns/op	1685.42 MB/s	       153.0 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoScalar-4         	 1969768	       153.1 ns/op	1672.38 MB/s	       154.4 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoScalar-4         	 1976517	       154.3 ns/op	1659.40 MB/s	       155.4 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoScalar-4         	 1955234	       162.0 ns/op	1580.25 MB/s	       159.9 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoScalar-4         	 1830300	       152.5 ns/op	1678.94 MB/s	       153.9 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoScalar-4         	 1971298	       154.8 ns/op	1653.64 MB/s	       155.6 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoSIMD-4           	 3163882	        96.27 ns/op	2659.24 MB/s	        96.57 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoSIMD-4           	 3181858	        99.40 ns/op	2575.49 MB/s	        98.42 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoSIMD-4           	 3155592	        95.09 ns/op	2692.24 MB/s	        95.72 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoSIMD-4           	 3123926	        97.37 ns/op	2629.06 MB/s	        96.90 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoSIMD-4           	 3145623	        97.70 ns/op	2620.38 MB/s	        98.10 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoSIMD-4           	 3026071	        99.20 ns/op	2580.68 MB/s	        99.56 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/RawCgo-4           	  938109	       326.8 ns/op	 783.34 MB/s	       341.6 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/RawCgo-4           	  913230	       324.2 ns/op	 789.69 MB/s	       344.7 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/RawCgo-4           	  822357	       322.6 ns/op	 793.52 MB/s	       331.2 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/RawCgo-4           	  979748	       317.8 ns/op	 805.66 MB/s	       333.1 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/RawCgo-4           	  984220	       322.6 ns/op	 793.51 MB/s	       340.2 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/RawCgo-4           	  911758	       353.8 ns/op	 723.59 MB/s	       371.2 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/SemCgo-4           	  712430	       462.1 ns/op	 554.03 MB/s	       490.0 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/SemCgo-4           	  701646	       433.8 ns/op	 590.09 MB/s	       435.5 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/SemCgo-4           	  647295	       440.0 ns/op	 581.78 MB/s	       452.2 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/SemCgo-4           	  713005	       445.5 ns/op	 574.68 MB/s	       447.5 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/SemCgo-4           	  883346	       418.3 ns/op	 612.02 MB/s	       426.4 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/SemCgo-4           	 1000000	       287.7 ns/op	 889.95 MB/s	       289.7 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/Gusset-4           	   66290	      3871 ns/op	  66.12 MB/s	     11169 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/256B/Gusset-4           	   64000	      4731 ns/op	  54.11 MB/s	     12675 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/256B/Gusset-4           	   51754	      4906 ns/op	  52.19 MB/s	     13306 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/256B/Gusset-4           	   71019	      4119 ns/op	  62.15 MB/s	     11808 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/256B/Gusset-4           	   80359	      3982 ns/op	  64.28 MB/s	     11402 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/256B/Gusset-4           	   72724	      4054 ns/op	  63.15 MB/s	     11761 cpu-ns/op	       8 B/op	       1 allocs/op
+PASS
+ok  	ffibench	11.581s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquares/4000B/GoScalar-4         	  131556	      2285 ns/op	1750.82 MB/s	      2293 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoScalar-4         	  129477	      2293 ns/op	1744.56 MB/s	      2289 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoScalar-4         	  132994	      2330 ns/op	1717.00 MB/s	      2328 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoScalar-4         	  130107	      2241 ns/op	1784.60 MB/s	      2261 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoScalar-4         	  132804	      2256 ns/op	1772.86 MB/s	      2270 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoScalar-4         	  128846	      2282 ns/op	1752.54 MB/s	      2287 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoSIMD-4           	  238687	      1309 ns/op	3056.56 MB/s	      1302 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoSIMD-4           	  229312	      1284 ns/op	3116.18 MB/s	      1294 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoSIMD-4           	  222272	      1272 ns/op	3144.51 MB/s	      1283 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoSIMD-4           	  228176	      1297 ns/op	3082.89 MB/s	      1306 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoSIMD-4           	  231698	      1297 ns/op	3084.42 MB/s	      1302 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoSIMD-4           	  223092	      1303 ns/op	3069.88 MB/s	      1314 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/RawCgo-4           	  121318	      2474 ns/op	1616.77 MB/s	      2691 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/RawCgo-4           	  124693	      2710 ns/op	1476.23 MB/s	      2960 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/RawCgo-4           	  124292	      2418 ns/op	1654.26 MB/s	      2628 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/RawCgo-4           	  112618	      2520 ns/op	1587.46 MB/s	      2770 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/RawCgo-4           	  123536	      2506 ns/op	1596.13 MB/s	      2732 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/RawCgo-4           	  124614	      2488 ns/op	1608.01 MB/s	      2749 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/SemCgo-4           	  119796	      2490 ns/op	1606.61 MB/s	      2693 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/SemCgo-4           	  120520	      2524 ns/op	1585.03 MB/s	      2733 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/SemCgo-4           	  121190	      2504 ns/op	1597.48 MB/s	      2708 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/SemCgo-4           	  116594	      2570 ns/op	1556.41 MB/s	      2786 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/SemCgo-4           	  120645	      2481 ns/op	1612.52 MB/s	      2684 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/SemCgo-4           	  119937	      2498 ns/op	1601.58 MB/s	      2706 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/Gusset-4           	   36393	      8118 ns/op	 492.75 MB/s	     23248 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/4000B/Gusset-4           	   35924	      7927 ns/op	 504.59 MB/s	     22718 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/4000B/Gusset-4           	   36822	      8806 ns/op	 454.22 MB/s	     24843 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/4000B/Gusset-4           	   33712	      7829 ns/op	 510.89 MB/s	     22322 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/4000B/Gusset-4           	   37087	      8957 ns/op	 446.56 MB/s	     24909 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/4000B/Gusset-4           	   37998	      7978 ns/op	 501.37 MB/s	     22999 cpu-ns/op	       8 B/op	       1 allocs/op
+PASS
+ok  	ffibench	10.958s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquares/65536B/GoScalar-4         	    7951	     36987 ns/op	1771.86 MB/s	     37432 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoScalar-4         	    8202	     37438 ns/op	1750.50 MB/s	     37551 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoScalar-4         	    7986	     37099 ns/op	1766.54 MB/s	     37340 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoScalar-4         	    7972	     37173 ns/op	1763.00 MB/s	     37332 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoScalar-4         	    8160	     37036 ns/op	1769.50 MB/s	     37343 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoScalar-4         	    7305	     37212 ns/op	1761.17 MB/s	     37246 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoSIMD-4           	   12952	     23336 ns/op	2808.37 MB/s	     23681 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoSIMD-4           	   12931	     22248 ns/op	2945.66 MB/s	     22251 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoSIMD-4           	   13845	     22296 ns/op	2939.40 MB/s	     22420 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoSIMD-4           	   12976	     22231 ns/op	2947.94 MB/s	     22422 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoSIMD-4           	   12824	     21982 ns/op	2981.39 MB/s	     21804 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoSIMD-4           	   13686	     21894 ns/op	2993.36 MB/s	     22007 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/RawCgo-4           	    7188	     43247 ns/op	1515.39 MB/s	     53992 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/RawCgo-4           	    7234	     42664 ns/op	1536.09 MB/s	     51985 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/RawCgo-4           	    7509	     41264 ns/op	1588.19 MB/s	     54264 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/RawCgo-4           	    6998	     42495 ns/op	1542.21 MB/s	     53338 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/RawCgo-4           	    6882	     41583 ns/op	1576.01 MB/s	     50760 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/RawCgo-4           	    6943	     42131 ns/op	1555.54 MB/s	     52280 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/SemCgo-4           	    7308	     43872 ns/op	1493.81 MB/s	     53484 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/SemCgo-4           	    7044	     41397 ns/op	1583.11 MB/s	     52062 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/SemCgo-4           	    7189	     42554 ns/op	1540.08 MB/s	     48110 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/SemCgo-4           	    7376	     41279 ns/op	1587.62 MB/s	     49592 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/SemCgo-4           	    6956	     42507 ns/op	1541.76 MB/s	     51736 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/SemCgo-4           	    6696	     41324 ns/op	1585.92 MB/s	     50920 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GussetCopy-4       	    3824	     81429 ns/op	 804.82 MB/s	    198871 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetCopy-4       	    3090	     89205 ns/op	 734.66 MB/s	    206721 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetCopy-4       	    3607	     88685 ns/op	 738.98 MB/s	    198053 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetCopy-4       	    3277	     78648 ns/op	 833.29 MB/s	    187908 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetCopy-4       	    3565	     80060 ns/op	 818.58 MB/s	    195394 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetCopy-4       	    3693	     89672 ns/op	 730.84 MB/s	    212908 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetZeroCopy-4   	    4071	     93156 ns/op	 703.51 MB/s	    206381 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetZeroCopy-4   	    3566	     82245 ns/op	 796.84 MB/s	    194724 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetZeroCopy-4   	    3696	     76166 ns/op	 860.44 MB/s	    188505 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetZeroCopy-4   	    4168	     78961 ns/op	 829.98 MB/s	    187729 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetZeroCopy-4   	    3553	     92989 ns/op	 704.77 MB/s	    214086 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetZeroCopy-4   	    4342	     86285 ns/op	 759.53 MB/s	    206938 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetCopyIn-4     	    2841	    107302 ns/op	 610.76 MB/s	    253697 cpu-ns/op	     144 B/op	       4 allocs/op
+BenchmarkSumSquares/65536B/GussetCopyIn-4     	    2467	    103398 ns/op	 633.82 MB/s	    245248 cpu-ns/op	     144 B/op	       4 allocs/op
+BenchmarkSumSquares/65536B/GussetCopyIn-4     	    3230	    105109 ns/op	 623.50 MB/s	    247725 cpu-ns/op	     144 B/op	       4 allocs/op
+BenchmarkSumSquares/65536B/GussetCopyIn-4     	    2787	     99770 ns/op	 656.87 MB/s	    229126 cpu-ns/op	     144 B/op	       4 allocs/op
+BenchmarkSumSquares/65536B/GussetCopyIn-4     	    3000	     94803 ns/op	 691.29 MB/s	    227516 cpu-ns/op	     144 B/op	       4 allocs/op
+BenchmarkSumSquares/65536B/GussetCopyIn-4     	    2840	     91524 ns/op	 716.05 MB/s	    219369 cpu-ns/op	     144 B/op	       4 allocs/op
+PASS
+ok  	ffibench	15.609s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquares/1048576B/GoScalar-4         	     501	    600237 ns/op	1746.94 MB/s	    602914 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoScalar-4         	     508	    598853 ns/op	1750.97 MB/s	    600159 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoScalar-4         	     496	    598227 ns/op	1752.81 MB/s	    602308 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoScalar-4         	     505	    598546 ns/op	1751.87 MB/s	    603481 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoScalar-4         	     495	    593958 ns/op	1765.41 MB/s	    598869 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoScalar-4         	     495	    604253 ns/op	1735.33 MB/s	    604321 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoSIMD-4           	     733	    371934 ns/op	2819.25 MB/s	    374752 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoSIMD-4           	     836	    363560 ns/op	2884.19 MB/s	    363804 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoSIMD-4           	     847	    351284 ns/op	2984.98 MB/s	    352573 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoSIMD-4           	     771	    345687 ns/op	3033.31 MB/s	    346463 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoSIMD-4           	     885	    371232 ns/op	2824.59 MB/s	    370089 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoSIMD-4           	     872	    345901 ns/op	3031.43 MB/s	    347773 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/RawCgo-4           	     429	    691936 ns/op	1515.42 MB/s	    741070 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/RawCgo-4           	     436	    698359 ns/op	1501.49 MB/s	    754163 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/RawCgo-4           	     428	    691899 ns/op	1515.50 MB/s	    773645 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/RawCgo-4           	     436	    702676 ns/op	1492.26 MB/s	    781947 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/RawCgo-4           	     438	    701050 ns/op	1495.72 MB/s	    781217 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/RawCgo-4           	     438	    698723 ns/op	1500.70 MB/s	    748605 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/SemCgo-4           	     415	    692367 ns/op	1514.48 MB/s	    741728 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/SemCgo-4           	     391	    705867 ns/op	1485.52 MB/s	    754425 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/SemCgo-4           	     433	    713948 ns/op	1468.70 MB/s	    795344 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/SemCgo-4           	     438	    701338 ns/op	1495.11 MB/s	    785178 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/SemCgo-4           	     441	    702146 ns/op	1493.39 MB/s	    784306 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/SemCgo-4           	     366	    752657 ns/op	1393.16 MB/s	    833260 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopy-4       	     242	   1245944 ns/op	 841.59 MB/s	   1462289 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopy-4       	     229	   1237936 ns/op	 847.04 MB/s	   1454655 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopy-4       	     241	   1285237 ns/op	 815.86 MB/s	   1511299 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopy-4       	     234	   1301923 ns/op	 805.41 MB/s	   1521325 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopy-4       	     225	   1349215 ns/op	 777.17 MB/s	   1585391 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopy-4       	     235	   1310615 ns/op	 800.06 MB/s	   1519004 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetZeroCopy-4   	     278	   1123375 ns/op	 933.42 MB/s	   1272442 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetZeroCopy-4   	     280	   1081122 ns/op	 969.90 MB/s	   1240929 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetZeroCopy-4   	     255	   1080001 ns/op	 970.90 MB/s	   1247706 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetZeroCopy-4   	     271	   1103710 ns/op	 950.05 MB/s	   1261509 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetZeroCopy-4   	     285	   1113906 ns/op	 941.35 MB/s	   1286488 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetZeroCopy-4   	     279	   1097852 ns/op	 955.12 MB/s	   1266158 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopyIn-4     	     218	   1415958 ns/op	 740.54 MB/s	   1677417 cpu-ns/op	     144 B/op	       4 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopyIn-4     	     218	   1388231 ns/op	 755.33 MB/s	   1637362 cpu-ns/op	     144 B/op	       4 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopyIn-4     	     212	   1444954 ns/op	 725.68 MB/s	   1711830 cpu-ns/op	     144 B/op	       4 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopyIn-4     	     205	   1443651 ns/op	 726.34 MB/s	   1718912 cpu-ns/op	     144 B/op	       4 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopyIn-4     	     212	   1391145 ns/op	 753.75 MB/s	   1643292 cpu-ns/op	     144 B/op	       4 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopyIn-4     	     218	   1428570 ns/op	 734.00 MB/s	   1703298 cpu-ns/op	     144 B/op	       4 allocs/op
+PASS
+ok  	ffibench	16.608s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/256B/GoScalar-4         	 7494844	        39.28 ns/op	6516.59 MB/s	       156.4 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/GoScalar-4         	 7614033	        39.25 ns/op	6522.94 MB/s	       156.5 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/GoScalar-4         	 7469172	        39.34 ns/op	6506.79 MB/s	       156.6 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/GoScalar-4         	 7339622	        39.01 ns/op	6561.61 MB/s	       155.6 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/GoScalar-4         	 7669879	        38.94 ns/op	6573.45 MB/s	       155.6 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/GoScalar-4         	 7636819	        39.00 ns/op	6564.01 MB/s	       155.9 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	2.049s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/256B/GoSIMD-4         	11921262	        23.64 ns/op	10828.03 MB/s	        94.44 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/GoSIMD-4         	11893338	        24.01 ns/op	10663.57 MB/s	        95.86 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/GoSIMD-4         	12457840	        25.44 ns/op	10062.99 MB/s	       100.2 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/GoSIMD-4         	11944989	        24.30 ns/op	10535.62 MB/s	        95.91 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/GoSIMD-4         	12272317	        24.02 ns/op	10658.67 MB/s	        95.35 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/GoSIMD-4         	12376932	        24.09 ns/op	10627.56 MB/s	        95.74 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	1.958s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/256B/RawCgo-4         	 4372852	        71.43 ns/op	3584.09 MB/s	       250.7 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/RawCgo-4         	 4520022	        70.50 ns/op	3631.11 MB/s	       248.1 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/RawCgo-4         	 4497064	        74.63 ns/op	3430.38 MB/s	       259.2 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/RawCgo-4         	 4282069	        75.31 ns/op	3399.25 MB/s	       267.4 cpu-ns/op	         1.000 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/RawCgo-4         	 4180016	        70.80 ns/op	3615.61 MB/s	       250.3 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/RawCgo-4         	 3866384	        73.88 ns/op	3464.91 MB/s	       253.8 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	2.589s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/256B/SemCgo-4         	  870182	       337.0 ns/op	 759.54 MB/s	       888.4 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/SemCgo-4         	  912072	       338.9 ns/op	 755.31 MB/s	       900.7 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/SemCgo-4         	  898606	       332.7 ns/op	 769.57 MB/s	       874.5 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/SemCgo-4         	  763483	       345.7 ns/op	 740.62 MB/s	       933.4 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/SemCgo-4         	  865804	       333.2 ns/op	 768.25 MB/s	       896.5 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/256B/SemCgo-4         	  872650	       329.4 ns/op	 777.19 MB/s	       886.7 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	2.293s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/256B/Gusset-4         	   90504	      3082 ns/op	  83.05 MB/s	      7385 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/256B/Gusset-4         	   87481	      3052 ns/op	  83.88 MB/s	      7336 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/256B/Gusset-4         	   88254	      3270 ns/op	  78.28 MB/s	      8385 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/256B/Gusset-4         	   87248	      3419 ns/op	  74.88 MB/s	      8577 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/256B/Gusset-4         	   92131	      3407 ns/op	  75.13 MB/s	      8260 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/256B/Gusset-4         	   87279	      3564 ns/op	  71.83 MB/s	      8982 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+PASS
+ok  	ffibench	2.031s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/4000B/GoScalar-4         	  461692	       569.8 ns/op	7020.12 MB/s	      2268 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/GoScalar-4         	  518466	       566.7 ns/op	7058.82 MB/s	      2258 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/GoScalar-4         	  509800	       565.1 ns/op	7077.99 MB/s	      2254 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/GoScalar-4         	  524641	       563.7 ns/op	7096.59 MB/s	      2252 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/GoScalar-4         	  469659	       566.0 ns/op	7066.57 MB/s	      2257 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/GoScalar-4         	  515350	       576.1 ns/op	6943.34 MB/s	      2281 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	1.774s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/4000B/GoSIMD-4         	  819741	       321.5 ns/op	12440.67 MB/s	      1280 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/GoSIMD-4         	  904369	       321.7 ns/op	12432.79 MB/s	      1280 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/GoSIMD-4         	  897531	       328.4 ns/op	12180.07 MB/s	      1305 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/GoSIMD-4         	  880917	       319.3 ns/op	12526.49 MB/s	      1273 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/GoSIMD-4         	  911119	       320.4 ns/op	12485.87 MB/s	      1276 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/GoSIMD-4         	  895105	       320.5 ns/op	12479.94 MB/s	      1276 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	1.993s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/4000B/RawCgo-4         	  458576	       785.0 ns/op	5095.45 MB/s	      2712 cpu-ns/op	         1.000 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/RawCgo-4         	  346380	       784.8 ns/op	5097.12 MB/s	      2711 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/RawCgo-4         	  460516	       848.2 ns/op	4716.14 MB/s	      2907 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/RawCgo-4         	  366742	       796.9 ns/op	5019.21 MB/s	      2768 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/RawCgo-4         	  435175	       770.2 ns/op	5193.68 MB/s	      2706 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/RawCgo-4         	  418275	       789.4 ns/op	5067.20 MB/s	      2734 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	2.308s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/4000B/SemCgo-4         	  294856	       948.7 ns/op	4216.15 MB/s	      3219 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/SemCgo-4         	  363577	       887.0 ns/op	4509.45 MB/s	      3057 cpu-ns/op	         1.000 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/SemCgo-4         	  373605	       877.6 ns/op	4558.12 MB/s	      3034 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/SemCgo-4         	  372372	       890.4 ns/op	4492.23 MB/s	      3002 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/SemCgo-4         	  291618	       881.7 ns/op	4536.80 MB/s	      3021 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/4000B/SemCgo-4         	  376986	       862.3 ns/op	4638.75 MB/s	      3059 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	1.936s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/4000B/Gusset-4         	   68746	      4329 ns/op	 924.07 MB/s	     13279 cpu-ns/op	         1.000 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/4000B/Gusset-4         	   73323	      4033 ns/op	 991.88 MB/s	     12597 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/4000B/Gusset-4         	   68860	      4325 ns/op	 924.81 MB/s	     13903 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/4000B/Gusset-4         	   62466	      4490 ns/op	 890.86 MB/s	     13962 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/4000B/Gusset-4         	   59442	      4707 ns/op	 849.88 MB/s	     13936 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/4000B/Gusset-4         	   67869	      4200 ns/op	 952.34 MB/s	     12789 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+PASS
+ok  	ffibench	2.561s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/65536B/GoScalar-4         	   30651	      9457 ns/op	6930.02 MB/s	     37113 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/GoScalar-4         	   31910	      9303 ns/op	7044.89 MB/s	     36941 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/GoScalar-4         	   32140	      9558 ns/op	6856.70 MB/s	     37751 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/GoScalar-4         	   32233	      9368 ns/op	6995.51 MB/s	     37115 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/GoScalar-4         	   32391	      9287 ns/op	7056.95 MB/s	     37034 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/GoScalar-4         	   32258	      9415 ns/op	6960.52 MB/s	     37387 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	2.406s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/65536B/GoSIMD-4         	   45282	      5836 ns/op	11230.52 MB/s	     22944 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/GoSIMD-4         	   53990	      5596 ns/op	11711.43 MB/s	     22331 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/GoSIMD-4         	   51538	      5656 ns/op	11587.73 MB/s	     22392 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/GoSIMD-4         	   52448	      5466 ns/op	11989.45 MB/s	     21715 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/GoSIMD-4         	   55044	      5471 ns/op	11979.06 MB/s	     21749 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/GoSIMD-4         	   52209	      5502 ns/op	11910.72 MB/s	     21871 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	2.122s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/65536B/RawCgo-4         	   23685	     14128 ns/op	4638.63 MB/s	     47414 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/RawCgo-4         	   23179	     13603 ns/op	4817.91 MB/s	     49108 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/RawCgo-4         	   22598	     13792 ns/op	4751.83 MB/s	     46567 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/RawCgo-4         	   21418	     14748 ns/op	4443.76 MB/s	     49398 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/RawCgo-4         	   21520	     13005 ns/op	5039.48 MB/s	     46150 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/RawCgo-4         	   23252	     13863 ns/op	4727.47 MB/s	     46719 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	3.003s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/65536B/SemCgo-4         	   22605	     13330 ns/op	4916.42 MB/s	     46029 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/SemCgo-4         	   22821	     13366 ns/op	4903.13 MB/s	     46754 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/SemCgo-4         	   20964	     13673 ns/op	4793.03 MB/s	     46020 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/SemCgo-4         	   21536	     12791 ns/op	5123.53 MB/s	     45256 cpu-ns/op	         1.000 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/SemCgo-4         	   20145	     13499 ns/op	4854.92 MB/s	     46617 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/65536B/SemCgo-4         	   21451	     13064 ns/op	5016.50 MB/s	     46294 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	2.604s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/65536B/GussetCopy-4         	   10921	     24410 ns/op	2684.82 MB/s	     94420 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetCopy-4         	   13257	     21083 ns/op	3108.49 MB/s	     81534 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetCopy-4         	   14439	     20986 ns/op	3122.83 MB/s	     82237 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetCopy-4         	   14262	     22715 ns/op	2885.15 MB/s	     86990 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetCopy-4         	   13550	     21574 ns/op	3037.79 MB/s	     83591 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetCopy-4         	   13990	     20515 ns/op	3194.55 MB/s	     80131 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetZeroCopy-4     	   12206	     20691 ns/op	3167.44 MB/s	     80680 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetZeroCopy-4     	   14556	     23326 ns/op	2809.53 MB/s	     90767 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetZeroCopy-4     	   14682	     19696 ns/op	3327.40 MB/s	     77616 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetZeroCopy-4     	   14426	     22228 ns/op	2948.29 MB/s	     82395 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetZeroCopy-4     	   14800	     20397 ns/op	3212.99 MB/s	     80135 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetZeroCopy-4     	   14304	     20299 ns/op	3228.52 MB/s	     79589 cpu-ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetCopyIn-4       	    8594	     32465 ns/op	2018.66 MB/s	    111919 cpu-ns/op	         0 Δthreads	     144 B/op	       4 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetCopyIn-4       	    8466	     34457 ns/op	1901.98 MB/s	    118819 cpu-ns/op	         1.000 Δthreads	     144 B/op	       4 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetCopyIn-4       	   10555	     31758 ns/op	2063.59 MB/s	    113890 cpu-ns/op	         0 Δthreads	     144 B/op	       4 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetCopyIn-4       	   10000	     29287 ns/op	2237.71 MB/s	    103152 cpu-ns/op	         0 Δthreads	     144 B/op	       4 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetCopyIn-4       	   11854	     23343 ns/op	2807.50 MB/s	     87229 cpu-ns/op	         0 Δthreads	     144 B/op	       4 allocs/op
+BenchmarkSumSquaresParallel/65536B/GussetCopyIn-4       	    8629	     35394 ns/op	1851.62 MB/s	    123033 cpu-ns/op	         0 Δthreads	     144 B/op	       4 allocs/op
+PASS
+ok  	ffibench	8.865s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/1048576B/GoScalar-4         	    1993	    150325 ns/op	6975.39 MB/s	    596974 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GoScalar-4         	    1935	    149530 ns/op	7012.46 MB/s	    595572 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GoScalar-4         	    1923	    152587 ns/op	6871.98 MB/s	    602798 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GoScalar-4         	    1990	    149980 ns/op	6991.43 MB/s	    595178 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GoScalar-4         	    1935	    148763 ns/op	7048.64 MB/s	    593838 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GoScalar-4         	    1968	    150122 ns/op	6984.81 MB/s	    597376 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	2.105s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/1048576B/GoSIMD-4         	    3438	     88531 ns/op	11844.23 MB/s	    351994 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GoSIMD-4         	    3454	     86954 ns/op	12059.02 MB/s	    346581 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GoSIMD-4         	    3028	     87912 ns/op	11927.54 MB/s	    349804 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GoSIMD-4         	    3246	     90839 ns/op	11543.28 MB/s	    358945 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GoSIMD-4         	    3357	     87003 ns/op	12052.18 MB/s	    345758 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GoSIMD-4         	    3338	     87346 ns/op	12004.92 MB/s	    348340 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	2.056s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/1048576B/RawCgo-4         	    1686	    173892 ns/op	6030.03 MB/s	    691941 cpu-ns/op	         1.000 Δthreads	       3 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/RawCgo-4         	    1533	    183967 ns/op	5699.80 MB/s	    694296 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/RawCgo-4         	    1659	    175530 ns/op	5973.76 MB/s	    694327 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/RawCgo-4         	    1632	    182244 ns/op	5753.70 MB/s	    712715 cpu-ns/op	         1.000 Δthreads	       4 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/RawCgo-4         	    1486	    184160 ns/op	5693.84 MB/s	    718552 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/RawCgo-4         	    1608	    178061 ns/op	5888.87 MB/s	    703317 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	1.872s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/1048576B/SemCgo-4         	    1317	    192726 ns/op	5440.75 MB/s	    747573 cpu-ns/op	         1.000 Δthreads	       6 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/SemCgo-4         	    1664	    174930 ns/op	5994.26 MB/s	    693738 cpu-ns/op	         1.000 Δthreads	       3 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/SemCgo-4         	    1705	    181698 ns/op	5770.98 MB/s	    705753 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/SemCgo-4         	    1374	    185343 ns/op	5657.47 MB/s	    709465 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/SemCgo-4         	    1476	    184384 ns/op	5686.91 MB/s	    715717 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkSumSquaresParallel/1048576B/SemCgo-4         	    1665	    179425 ns/op	5844.09 MB/s	    708533 cpu-ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	ffibench	2.077s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquaresParallel/1048576B/GussetCopy-4         	     856	    343691 ns/op	3050.93 MB/s	   1226991 cpu-ns/op	         0 Δthreads	      11 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetCopy-4         	     874	    346744 ns/op	3024.07 MB/s	   1211905 cpu-ns/op	         0 Δthreads	      11 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetCopy-4         	     874	    343525 ns/op	3052.40 MB/s	   1215022 cpu-ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetCopy-4         	     882	    339946 ns/op	3084.53 MB/s	   1211499 cpu-ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetCopy-4         	     873	    341361 ns/op	3071.75 MB/s	   1213724 cpu-ns/op	         0 Δthreads	      12 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetCopy-4         	     805	    347600 ns/op	3016.62 MB/s	   1230799 cpu-ns/op	         0 Δthreads	      10 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetZeroCopy-4     	    1136	    262710 ns/op	3991.39 MB/s	   1014968 cpu-ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetZeroCopy-4     	    1072	    261232 ns/op	4013.96 MB/s	   1017710 cpu-ns/op	         0 Δthreads	      10 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetZeroCopy-4     	    1087	    271002 ns/op	3869.26 MB/s	   1028479 cpu-ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetZeroCopy-4     	    1056	    277448 ns/op	3779.36 MB/s	   1058133 cpu-ns/op	         0 Δthreads	      11 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetZeroCopy-4     	    1065	    266334 ns/op	3937.07 MB/s	   1015713 cpu-ns/op	         0 Δthreads	      10 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetZeroCopy-4     	    1066	    266854 ns/op	3929.40 MB/s	   1028877 cpu-ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetCopyIn-4       	     606	    487988 ns/op	2148.78 MB/s	   1504238 cpu-ns/op	         0 Δthreads	     146 B/op	       4 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetCopyIn-4       	     608	    510145 ns/op	2055.45 MB/s	   1627030 cpu-ns/op	         0 Δthreads	     148 B/op	       4 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetCopyIn-4       	     638	    698015 ns/op	1502.23 MB/s	   2226003 cpu-ns/op	         0 Δthreads	     146 B/op	       4 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetCopyIn-4       	     391	    781490 ns/op	1341.77 MB/s	   2482189 cpu-ns/op	         1.000 Δthreads	     162 B/op	       4 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetCopyIn-4       	     403	    854040 ns/op	1227.78 MB/s	   2700154 cpu-ns/op	         0 Δthreads	     150 B/op	       4 allocs/op
+BenchmarkSumSquaresParallel/1048576B/GussetCopyIn-4       	     356	    755295 ns/op	1388.30 MB/s	   2409607 cpu-ns/op	         0 Δthreads	     147 B/op	       4 allocs/op
+PASS
+ok  	ffibench	7.016s
