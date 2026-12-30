@@ -3,6 +3,7 @@ package ci_test
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -494,6 +495,20 @@ func TestNightlyHammerJobsTakeTheReplaySeed(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(lines, "\n"), "hammer_seed:") {
 		t.Error("nightly.yml declares no hammer_seed dispatch input")
+	}
+}
+
+// B/op includes one-time setup divided by b.N, so a busy machine that finishes
+// few iterations reports more of it with no code change. The Makefile's bounds
+// must accept real samples of that kind.
+func TestAllocBoundsAcceptLowIterationRuns(t *testing.T) {
+	file, err := filepath.Abs("../../tools/ci/benchgate/testdata/allocs_low_n.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("make", "-C", "../..", "alloc-gate", "ALLOC_FILE="+file)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("make alloc-gate rejected unchanged code: %v\n%s", err, out)
 	}
 }
 

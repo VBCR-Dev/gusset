@@ -446,12 +446,18 @@ lint:
 # Reads raw `go test -bench -benchmem` output and enforces both allocs/op (-max)
 # and B/op (-max-bytes) ceilings on every deterministic gated benchmark.
 #
-# ChannelHop, DeadlineExpiry, Discard, and Stats must stay at 0 allocs/op and
-# 0 B/op. The cgo call path measures 1 alloc/op (1-6 B/op depending on b.N
-# amortization), so CallNoop, CallParallel, SubmitWait, CallNoopBare, and
-# CallNoopTraced are bounded at 1 alloc/op and 16 B/op. Payload, buffer, error,
-# result-size, WaitBuffer, and SIMD benchmarks are bounded at their measured
-# deterministic ceilings with small B/op headroom for b.N amortization.
+# -max is the steady allocs/op, exactly. -max-bytes is the steady B/op plus room
+# for one-time setup: go test divides every byte allocated in the timed loop by
+# b.N, and a handle's first call allocates about 6 KB. An idle 100ms run does
+# thousands of iterations and shows 1-2 B/op for the 1-byte call path; a busy
+# machine can leave b.N near 100 and show 60. So every row whose handle is cold
+# when timing starts gets at least 96 bytes over its steady value, which holds
+# down to about 70 iterations. The 0-byte result rows warm up first and get 16.
+# An extra allocation per call is caught by -max whatever its size.
+# ChannelHop, DeadlineExpiry, Stats and the pure-Go SumSquares rows have no such
+# setup and stay at 0 B/op.
+# tools/ci/benchgate/testdata/allocs_low_n.txt holds real low-b.N samples that
+# these bounds must accept (TestAllocBoundsAcceptLowIterationRuns).
 #
 # Excluded gated benchmarks (not in ALLOC_BOUNDS):
 # - BenchmarkCompletionTransport: its parallel rows allocate variably from
@@ -468,45 +474,45 @@ ALLOC_FILE ?= bench/results/allocs.tmp
 ALLOC_BOUNDS ?= \
 	-max ChannelHop=0 -max-bytes ChannelHop=0 \
 	-max DeadlineExpiry=0 -max-bytes DeadlineExpiry=0 \
-	-max Discard=0 -max-bytes Discard=0 \
+	-max Discard=0 -max-bytes Discard=96 \
 	-max Stats=0 -max-bytes Stats=0 \
-	-max GussetCallNoop=1 -max-bytes GussetCallNoop=16 \
-	-max GussetCallParallel=1 -max-bytes GussetCallParallel=16 \
-	-max GussetSubmitWait=1 -max-bytes GussetSubmitWait=16 \
-	-max CallNoopBare=1 -max-bytes CallNoopBare=16 \
-	-max CallNoopTraced=1 -max-bytes CallNoopTraced=16 \
+	-max GussetCallNoop=1 -max-bytes GussetCallNoop=96 \
+	-max GussetCallParallel=1 -max-bytes GussetCallParallel=96 \
+	-max GussetSubmitWait=1 -max-bytes GussetSubmitWait=96 \
+	-max CallNoopBare=1 -max-bytes CallNoopBare=96 \
+	-max CallNoopTraced=1 -max-bytes CallNoopTraced=96 \
 	-max BufferAllocParallel=3 -max-bytes BufferAllocParallel=160 \
 	-max GussetBufferLarge=1 -max-bytes GussetBufferLarge=65664 \
 	-max GussetBufferLargeZeroCopy=3 -max-bytes GussetBufferLargeZeroCopy=160 \
-	-max Area1/Inline4096B=1 -max-bytes Area1/Inline4096B=4160 \
+	-max Area1/Inline4096B=1 -max-bytes Area1/Inline4096B=4192 \
 	-max Area1/GoSreeRoundTrip/4097B=7 -max-bytes Area1/GoSreeRoundTrip/4097B=5248 \
-	-max Area1/AutoSpillCall/4097B=1 -max-bytes Area1/AutoSpillCall/4097B=4928 \
-	-max Area1/CallBytes/4097B=1 -max-bytes Area1/CallBytes/4097B=4928 \
+	-max Area1/AutoSpillCall/4097B=1 -max-bytes Area1/AutoSpillCall/4097B=4960 \
+	-max Area1/CallBytes/4097B=1 -max-bytes Area1/CallBytes/4097B=4960 \
 	-max Area1/GoSreeRoundTrip/64KiB=7 -max-bytes Area1/GoSreeRoundTrip/64KiB=66048 \
 	-max Area1/AutoSpillCall/64KiB=1 -max-bytes Area1/AutoSpillCall/64KiB=65664 \
 	-max Area1/CallBytes/64KiB=1 -max-bytes Area1/CallBytes/64KiB=65664 \
-	-max Area1/ReusedBufCallBuffer/64KiB=3 -max-bytes Area1/ReusedBufCallBuffer/64KiB=160 \
-	-max Area1_ErrorPath/FfiErrString=3 -max-bytes Area1_ErrorPath/FfiErrString=128 \
-	-max Area1_ErrorPath/FfiTypedErrStatus=3 -max-bytes Area1_ErrorPath/FfiTypedErrStatus=128 \
-	-max Area1_ErrorPath/InlineOkEnvelope32B=1 -max-bytes Area1_ErrorPath/InlineOkEnvelope32B=48 \
-	-max GussetCallResult/0B=0 -max-bytes GussetCallResult/0B=0 \
+	-max Area1/ReusedBufCallBuffer/64KiB=3 -max-bytes Area1/ReusedBufCallBuffer/64KiB=232 \
+	-max Area1_ErrorPath/FfiErrString=3 -max-bytes Area1_ErrorPath/FfiErrString=200 \
+	-max Area1_ErrorPath/FfiTypedErrStatus=3 -max-bytes Area1_ErrorPath/FfiTypedErrStatus=200 \
+	-max Area1_ErrorPath/InlineOkEnvelope32B=1 -max-bytes Area1_ErrorPath/InlineOkEnvelope32B=128 \
+	-max GussetCallResult/0B=0 -max-bytes GussetCallResult/0B=16 \
 	-max GussetCallResult/48B=1 -max-bytes GussetCallResult/48B=64 \
 	-max GussetCallResult/49B=1 -max-bytes GussetCallResult/49B=80 \
 	-max GussetCallResult/256B=1 -max-bytes GussetCallResult/256B=272 \
 	-max GussetCallResult/1024B=1 -max-bytes GussetCallResult/1024B=1040 \
 	-max GussetCallResult/4096B=1 -max-bytes GussetCallResult/4096B=4160 \
-	-max GussetSubmitWaitResult/0B=0 -max-bytes GussetSubmitWaitResult/0B=0 \
+	-max GussetSubmitWaitResult/0B=0 -max-bytes GussetSubmitWaitResult/0B=16 \
 	-max GussetSubmitWaitResult/48B=1 -max-bytes GussetSubmitWaitResult/48B=64 \
 	-max GussetSubmitWaitResult/49B=1 -max-bytes GussetSubmitWaitResult/49B=80 \
 	-max GussetSubmitWaitResult/256B=1 -max-bytes GussetSubmitWaitResult/256B=272 \
 	-max GussetSubmitWaitResult/1024B=1 -max-bytes GussetSubmitWaitResult/1024B=1040 \
 	-max GussetSubmitWaitResult/4096B=1 -max-bytes GussetSubmitWaitResult/4096B=4160 \
 	-max GussetSubmitWaitResult/4097B=1 -max-bytes GussetSubmitWaitResult/4097B=4928 \
-	-max GussetWaitBuffer/0B=1 -max-bytes GussetWaitBuffer/0B=128 \
-	-max GussetWaitBuffer/48B=2 -max-bytes GussetWaitBuffer/48B=288 \
-	-max GussetWaitBuffer/256B=2 -max-bytes GussetWaitBuffer/256B=384 \
-	-max GussetWaitBuffer/1024B=2 -max-bytes GussetWaitBuffer/1024B=1152 \
-	-max GussetWaitBuffer/4096B=2 -max-bytes GussetWaitBuffer/4096B=4256 \
+	-max GussetWaitBuffer/0B=1 -max-bytes GussetWaitBuffer/0B=192 \
+	-max GussetWaitBuffer/48B=2 -max-bytes GussetWaitBuffer/48B=324 \
+	-max GussetWaitBuffer/256B=2 -max-bytes GussetWaitBuffer/256B=448 \
+	-max GussetWaitBuffer/1024B=2 -max-bytes GussetWaitBuffer/1024B=1216 \
+	-max GussetWaitBuffer/4096B=2 -max-bytes GussetWaitBuffer/4096B=4288 \
 	-max GussetWaitBufferResultSize/0B=1 -max-bytes GussetWaitBufferResultSize/0B=128 \
 	-max GussetWaitBufferResultSize/48B=2 -max-bytes GussetWaitBufferResultSize/48B=288 \
 	-max GussetWaitBufferResultSize/49B=2 -max-bytes GussetWaitBufferResultSize/49B=192 \
