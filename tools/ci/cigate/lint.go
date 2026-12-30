@@ -992,61 +992,194 @@ func nestedModulesWithoutShim(mods, exportDirs []string) []string {
 	return out
 }
 
-// discoverCgoShimTags inspects non-test .go files in dir that import "C" and
-// reports whether any are compiled with default tags plus any custom build tags
-// gating cgo files or #cgo directives in dir.
+// discoverCgoShimTags recursively inspects non-test .go files belonging to the
+// Go module rooted at dir that import "C" and reports whether any are compiled
+// with default tags plus any custom build-tag combinations (preserving compound
+// AND expressions as comma-separated tag lists) gating cgo files or #cgo
+// directives.
 func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string) {
-	entries, err := os.ReadDir(dir)
+	tagSet := map[string]bool{}
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path == dir {
+				return nil
+			}
+			name := d.Name()
+			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" || name == "vendor" || name == "target" {
+				return filepath.SkipDir
+			}
+			if _, statErr := os.Stat(filepath.Join(path, "go.mod")); statErr == nil {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !bytes.Contains(data, []byte(`"C"`)) {
+			return nil
+		}
+		if !goFileImportsC(fset, path, data) {
+			return nil
+		}
+
+		expr := extractFileBuildExpr(data)
+		var fileClauses [][]string
+		if expr == nil {
+			fileClauses = [][]string{{}}
+		} else {
+			fileClauses = constraintCustomTagSets(expr)
+		}
+		if len(fileClauses) == 0 {
+			// Unsatisfiable (e.g. //go:build ignore).
+			return nil
+		}
+
+		for _, clause := range fileClauses {
+			if len(clause) == 0 {
+				hasDefault = true
+			} else {
+				tagSet[strings.Join(clause, ",")] = true
+			}
+		}
+
+		for _, dirClause := range extractCgoDirectiveTagSets(data) {
+			for _, fileClause := range fileClauses {
+				merged := mergeTagClauses(fileClause, dirClause)
+				if len(merged) > 0 {
+					tagSet[strings.Join(merged, ",")] = true
+				}
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return true, nil
-	}
-	tagSet := map[string]bool{}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
-			continue
-		}
-		p := filepath.Join(dir, e.Name())
-		data, err := os.ReadFile(p)
-		if err != nil || !bytes.Contains(data, []byte(`import "C"`)) {
-			continue
-		}
-		tags, _ := extractFileBuildTags(p)
-		var fileCustom []string
-		ignored := false
-		for _, t := range tags {
-			if t == "ignore" {
-				ignored = true
-				break
-			}
-			if t == "cgo" || t == "unix" || knownGOOS[t] || knownGOARCH[t] || goReleaseTagRe.MatchString(t) {
-				continue
-			}
-			fileCustom = append(fileCustom, t)
-		}
-		if ignored {
-			continue
-		}
-		if len(fileCustom) == 0 {
-			hasDefault = true
-		} else {
-			for _, t := range fileCustom {
-				tagSet[t] = true
-			}
-		}
-		for _, t := range extractCgoDirectiveTags(data) {
-			if t == "ignore" || t == "cgo" || t == "unix" || knownGOOS[t] || knownGOARCH[t] || goReleaseTagRe.MatchString(t) {
-				continue
-			}
-			tagSet[t] = true
-		}
 	}
 	return hasDefault, sortedKeys(tagSet)
 }
 
-// extractCgoDirectiveTags extracts build tags referenced in `#cgo <constraint> <key>:`
-// directive lines (for example `#cgo gusset_pkgconfig pkg-config: gusset`).
-func extractCgoDirectiveTags(data []byte) []string {
-	var tags []string
+func goFileImportsC(fset *token.FileSet, filename string, data []byte) bool {
+	file, err := parser.ParseFile(fset, filename, data, parser.ImportsOnly)
+	if err != nil {
+		return false
+	}
+	for _, imp := range file.Imports {
+		if imp.Path.Value == `"C"` {
+			return true
+		}
+	}
+	return false
+}
+
+func isStandardBuildTag(tag string) bool {
+	return tag == "cgo" || tag == "unix" || tag == "race" || tag == "msan" || tag == "asan" ||
+		knownGOOS[tag] || knownGOARCH[tag] || goReleaseTagRe.MatchString(tag) ||
+		strings.HasPrefix(tag, "goexperiment.")
+}
+
+func extractFileBuildExpr(data []byte) constraint.Expr {
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "package ") {
+			break
+		}
+		if constraint.IsGoBuild(line) {
+			if expr, err := constraint.Parse(line); err == nil {
+				return expr
+			}
+		}
+	}
+	return nil
+}
+
+// constraintCustomTagSets expands a //go:build expression into a list of
+// custom-tag conjunctions (DNF clauses) that satisfy it. An empty clause means
+// default tags satisfy the expression; an empty outer slice means the file is
+// ignored (e.g. //go:build ignore).
+func constraintCustomTagSets(expr constraint.Expr) [][]string {
+	const maxClauses = 32
+	switch e := expr.(type) {
+	case *constraint.TagExpr:
+		if e.Tag == "ignore" {
+			return nil
+		}
+		if isStandardBuildTag(e.Tag) {
+			return [][]string{{}}
+		}
+		return [][]string{{e.Tag}}
+	case *constraint.NotExpr:
+		// Negated constraints (e.g. !gusset_pkgconfig) are satisfied by leaving
+		// the custom tag unset (default build).
+		return [][]string{{}}
+	case *constraint.OrExpr:
+		left := constraintCustomTagSets(e.X)
+		right := constraintCustomTagSets(e.Y)
+		return dedupTagClauses(append(left, right...), maxClauses)
+	case *constraint.AndExpr:
+		left := constraintCustomTagSets(e.X)
+		right := constraintCustomTagSets(e.Y)
+		if len(left) == 0 || len(right) == 0 {
+			return nil
+		}
+		var out [][]string
+		for _, l := range left {
+			for _, r := range right {
+				out = append(out, mergeTagClauses(l, r))
+				if len(out) >= maxClauses {
+					return dedupTagClauses(out, maxClauses)
+				}
+			}
+		}
+		return dedupTagClauses(out, maxClauses)
+	default:
+		return [][]string{{}}
+	}
+}
+
+func mergeTagClauses(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(a)+len(b))
+	for _, t := range a {
+		set[t] = true
+	}
+	for _, t := range b {
+		set[t] = true
+	}
+	return sortedKeys(set)
+}
+
+func dedupTagClauses(clauses [][]string, limit int) [][]string {
+	seen := make(map[string]bool, len(clauses))
+	var out [][]string
+	for _, c := range clauses {
+		key := strings.Join(c, ",")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, c)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+// extractCgoDirectiveTagSets extracts custom build-tag conjunctions referenced
+// in `#cgo <constraint> <key>:` directive lines (for example
+// `#cgo gusset_pkgconfig pkg-config: gusset` or `#cgo linux,feat_a,feat_b LDFLAGS: -lfoo`).
+func extractCgoDirectiveTagSets(data []byte) [][]string {
+	var sets [][]string
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -1069,15 +1202,28 @@ func extractCgoDirectiveTags(data []byte) []string {
 			continue
 		}
 		for _, expr := range fields[:colonIdx] {
+			clauseSet := map[string]bool{}
+			ignored := false
 			for _, part := range strings.Split(expr, ",") {
-				tag := strings.TrimPrefix(strings.TrimSpace(part), "!")
-				if tag != "" {
-					tags = append(tags, tag)
+				p := strings.TrimSpace(part)
+				if p == "" || strings.HasPrefix(p, "!") {
+					continue
 				}
+				if p == "ignore" {
+					ignored = true
+					break
+				}
+				if isStandardBuildTag(p) {
+					continue
+				}
+				clauseSet[p] = true
+			}
+			if !ignored && len(clauseSet) > 0 {
+				sets = append(sets, sortedKeys(clauseSet))
 			}
 		}
 	}
-	return tags
+	return dedupTagClauses(sets, 32)
 }
 
 func (c *lintConfig) stepStaticcheck() error {
