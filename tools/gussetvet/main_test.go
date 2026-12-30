@@ -1056,7 +1056,7 @@ func reassignAfterFree(h *gusset.Handle, n int) error {
 	return nil
 }
 `)
-		v, err := checkBufferAndTicketUsage(buildContext(nil), []string{dir})
+		v, err := runBufferTicketAnalyzer(buildContext(nil), []string{dir})
 		if err != nil {
 			t.Fatal(err)
 		}

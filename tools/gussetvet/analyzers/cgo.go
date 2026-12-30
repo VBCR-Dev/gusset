@@ -124,6 +124,7 @@ type PackageCgoInfo struct {
 	OrigFiles      []string
 	Directives     map[string]bool // package-wide `#cgo ...` lines from import "C" preambles
 	SawCgo         bool
+	HasCImport     bool
 	GoCRefs        []GoCRef
 	ExportComments []ExportComment
 	CGraph         *cparse.Graph
@@ -253,6 +254,14 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 		// from the original file so nothing rewritten/elided by cmd/cgo is missed.
 		if wasRewritten {
 			collectRawCRefs(pass, file, fset, origPath, info)
+		}
+
+		// Record whether any raw file imports "C".
+		for _, imp := range file.Imports {
+			if imp.Path.Value == `"C"` {
+				info.HasCImport = true
+				break
+			}
 		}
 
 		// Extract import "C" preambles.
@@ -401,6 +410,7 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 	for _, imp := range f.Imports {
 		if imp.Path.Value == `"C"` {
 			hasRawCImport = true
+			info.HasCImport = true
 			break
 		}
 	}
@@ -481,6 +491,7 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 						return true
 					}
 				}
+				info.HasCImport = true
 				info.GoCRefs = append(info.GoCRefs, GoCRef{
 					Name:     cName,
 					Filename: filepath.Clean(p.Filename),
@@ -501,6 +512,7 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 				Filename: filepath.Clean(p.Filename),
 				Pos:      node.Pos(),
 				Line:     p.Line,
+				IsCall:   false,
 			})
 
 		case *ast.Ident:
@@ -527,11 +539,13 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 					return true
 				}
 			}
+			info.HasCImport = true
 			info.GoCRefs = append(info.GoCRefs, GoCRef{
 				Name:     cName,
 				Filename: filepath.Clean(p.Filename),
 				Pos:      node.Pos(),
 				Line:     p.Line,
+				IsCall:   true,
 			})
 		}
 		return true
@@ -545,6 +559,7 @@ func collectRawCRefs(pass *analysis.Pass, file *ast.File, fset *token.FileSet, o
 	for _, imp := range file.Imports {
 		if imp.Path.Value == `"C"` {
 			hasCImport = true
+			info.HasCImport = true
 			break
 		}
 	}
@@ -552,22 +567,44 @@ func collectRawCRefs(pass *analysis.Pass, file *ast.File, fset *token.FileSet, o
 		return
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
-		sel, ok := n.(*ast.SelectorExpr)
-		if !ok {
-			return true
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			fun := node.Fun
+			for {
+				p, ok := fun.(*ast.ParenExpr)
+				if !ok {
+					break
+				}
+				fun = p.X
+			}
+			if sel, ok := fun.(*ast.SelectorExpr); ok {
+				if ident, ok := sel.X.(*ast.Ident); ok && ident.Name == "C" {
+					p := fset.Position(sel.Pos())
+					pos := info.PosForFileLine(pass, origPath, p.Line, p.Column)
+					info.GoCRefs = append(info.GoCRefs, GoCRef{
+						Name:     sel.Sel.Name,
+						Filename: filepath.Clean(origPath),
+						Pos:      pos,
+						Line:     p.Line,
+						IsCall:   true,
+					})
+				}
+			}
+		case *ast.SelectorExpr:
+			ident, ok := node.X.(*ast.Ident)
+			if !ok || ident.Name != "C" {
+				return true
+			}
+			p := fset.Position(node.Pos())
+			pos := info.PosForFileLine(pass, origPath, p.Line, p.Column)
+			info.GoCRefs = append(info.GoCRefs, GoCRef{
+				Name:     node.Sel.Name,
+				Filename: filepath.Clean(origPath),
+				Pos:      pos,
+				Line:     p.Line,
+				IsCall:   false,
+			})
 		}
-		ident, ok := sel.X.(*ast.Ident)
-		if !ok || ident.Name != "C" {
-			return true
-		}
-		p := fset.Position(sel.Pos())
-		pos := info.PosForFileLine(pass, origPath, p.Line, p.Column)
-		info.GoCRefs = append(info.GoCRefs, GoCRef{
-			Name:     sel.Sel.Name,
-			Filename: filepath.Clean(origPath),
-			Pos:      pos,
-			Line:     p.Line,
-		})
 		return true
 	})
 }

@@ -141,6 +141,11 @@ func TestR6Analyzer(t *testing.T) {
 	analysistest.Run(t, testdata, analyzers.R6Analyzer, "r6bad")
 }
 
+func TestBufferTicketAnalyzer(t *testing.T) {
+	testdata := analysistest.TestData()
+	analysistest.Run(t, testdata, analyzers.BufferTicketAnalyzer, "bufbad")
+}
+
 // TestSiblingCFile_R4AndR5 verifies that sibling .c files compiled by cgo are
 // parsed with modernc.org/cc/v4, catching both R4 free/realloc (including macros
 // and parenthesized calls) and R5 multi-hop C trampolines with exact .c:line positions.

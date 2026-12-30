@@ -11,14 +11,31 @@ extern void gusset_submit(void *p);
 extern void** alloc_slot(void);
 */
 import "C"
-import "unsafe"
+import (
+	"context"
+	"unsafe"
+)
 
 type FakeBuffer struct {
 	data []byte
 }
 
-func (b *FakeBuffer) Bytes() []byte { return b.data }
-func (b *FakeBuffer) Free() error   { b.data = nil; return nil }
+func (b *FakeBuffer) Bytes() []byte                     { return b.data }
+func (b *FakeBuffer) Read(fn func([]byte) error) error  { return fn(b.data) }
+func (b *FakeBuffer) Write(fn func([]byte) error) error { return fn(b.data) }
+func (b *FakeBuffer) View(fn func([]byte) error) error  { return fn(b.data) }
+func (b *FakeBuffer) Seal()                             {}
+func (b *FakeBuffer) Free() error                       { b.data = nil; return nil }
+
+type FakeHandle struct{}
+
+func (h *FakeHandle) NewBuffer(n int) (*FakeBuffer, error) { return &FakeBuffer{}, nil }
+func (h *FakeHandle) CallBuffer(ctx context.Context, in *FakeBuffer) (*FakeBuffer, error) {
+	return &FakeBuffer{}, nil
+}
+func (h *FakeHandle) Submit(ctx context.Context, in []byte) (uint64, error) { return 1, nil }
+func (h *FakeHandle) Close() error                                          { return nil }
+func (h *FakeHandle) CloseContext(ctx context.Context) error                { return nil }
 
 var globalPtr unsafe.Pointer
 var globalSlice []byte
@@ -90,4 +107,99 @@ func CleanCopyBeforeFree(b *FakeBuffer) []byte {
 	defer b.Free()
 	out := append([]byte(nil), b.Bytes()...)
 	return out
+}
+
+func BadUnsafeStringSliceData(b *FakeBuffer) string {
+	defer b.Free()
+	view := b.Bytes()
+	return unsafe.String(unsafe.SliceData(view), len(view)) // want `R16: unsafe\.String over Rust-owned buffer memory`
+}
+
+func BadUnsafeStringSliceDataAlias(b *FakeBuffer) string {
+	defer b.Free()
+	view := b.Bytes()
+	ptr := unsafe.SliceData(view)
+	return unsafe.String(ptr, len(view)) // want `R16: unsafe\.String over Rust-owned buffer memory`
+}
+
+func BadReadCallbackOuterEscape(b *FakeBuffer) []byte {
+	var leaked []byte
+	_ = b.Read(func(p []byte) error {
+		leaked = p // want `R16: Rust buffer slice view p from Buffer\.Read callback escapes callback scope`
+		return nil
+	})
+	return leaked
+}
+
+func BadWriteCallbackOuterEscape(b *FakeBuffer) []byte {
+	var leaked []byte
+	_ = b.Write(func(p []byte) error {
+		leaked = p[1:4] // want `R16: Rust buffer slice view p from Buffer\.Write callback escapes callback scope`
+		return nil
+	})
+	return leaked
+}
+
+func BadViewCallbackOuterEscape(b *FakeBuffer) []byte {
+	var leaked []byte
+	_ = b.View(func(p []byte) error {
+		leaked = p // want `R16: Rust buffer slice view p from Buffer\.View callback escapes callback scope`
+		return nil
+	})
+	return leaked
+}
+
+func BadReadCallbackGlobalAndChannelAndGoroutine(b *FakeBuffer, ch chan<- []byte) {
+	_ = b.Read(func(p []byte) error {
+		globalSlice = p // want `R16: Rust buffer slice view p escapes into package-level variable`
+		ch <- p         // want `R16: Rust buffer slice view p sent over channel`
+		go func() {
+			_ = len(p) // want `R16: Rust buffer slice view p captured by goroutine`
+		}()
+		return nil
+	})
+}
+
+func BadReadCallbackUnsafeString(b *FakeBuffer) string {
+	var s string
+	_ = b.Read(func(p []byte) error {
+		s = unsafe.String(unsafe.SliceData(p), len(p)) // want `R16: unsafe\.String over Rust-owned buffer memory`
+		return nil
+	})
+	return s
+}
+
+func BadCallbackReentrantDeadlocks(ctx context.Context, h *FakeHandle, b *FakeBuffer) {
+	_ = b.Read(func(p []byte) error {
+		_ = b.Free()                                   // want `R16: re-entrant b\.Free\(\) inside Buffer\.Read callback will deadlock`
+		b.Seal()                                       // want `R16: re-entrant b\.Seal\(\) inside Buffer\.Read callback will deadlock`
+		_ = b.Read(func([]byte) error { return nil })  // want `R16: re-entrant b\.Read\(\) inside Buffer\.Read callback will deadlock`
+		_ = b.Write(func([]byte) error { return nil }) // want `R16: re-entrant b\.Write\(\) inside Buffer\.Read callback will deadlock`
+		_ = b.View(func([]byte) error { return nil })  // want `R16: re-entrant b\.View\(\) inside Buffer\.Read callback will deadlock`
+		_ = h.Close()                                  // want `R16: re-entrant Handle\.Close\(\) inside Buffer\.Read callback will deadlock`
+		_ = h.CloseContext(ctx)                        // want `R16: re-entrant Handle\.CloseContext\(\) inside Buffer\.Read callback will deadlock`
+		return nil
+	})
+}
+
+func BadCallbackDeferFreeDeadlock(b *FakeBuffer) {
+	_ = b.Write(func(p []byte) error {
+		defer b.Free() // want `R16: re-entrant b\.Free\(\) inside Buffer\.Write callback will deadlock`
+		return nil
+	})
+}
+
+func CleanScopedCallbacks(b *FakeBuffer) ([]byte, string, byte) {
+	var copied []byte
+	var str string
+	var b0 byte
+	_ = b.Read(func(p []byte) error {
+		copied = append([]byte(nil), p...)
+		str = string(p)
+		if len(p) > 0 {
+			b0 = p[0]
+		}
+		return nil
+	})
+	return copied, str, b0
 }
