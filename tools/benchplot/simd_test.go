@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -78,6 +80,83 @@ BenchmarkSumSquares/65536B/GussetCopyIn-4	1000	25000 ns/op	2621 MB/s
 	} {
 		if !strings.Contains(copyInTable, want) {
 			t.Errorf("copy-in SIMD table missing %q:\n%s", want, copyInTable)
+		}
+	}
+}
+
+func TestRenderSIMDCgoBlockIncludesRawCgoSemCgoAndParallel(t *testing.T) {
+	dir := t.TempDir()
+	var sb strings.Builder
+	sb.WriteString(`# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-29T12:00:00Z
+# gusset-bench-host: devbox
+# gusset-bench-count: 6
+# gusset-bench-cpu-idle-before: 99.0
+# gusset-bench-cpu-idle-after: 99.0
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+`)
+	addRep := func(name string, ns, cpuNS, bOp, allocs float64, extra string) {
+		for range 6 {
+			fmt.Fprintf(&sb, "%s\t1000\t%.2f ns/op\t%.2f cpu-ns/op\t%.0f B/op\t%.0f allocs/op%s\n",
+				name, ns, cpuNS, bOp, allocs, extra)
+		}
+	}
+	for _, sz := range []struct {
+		bytes  int
+		inline bool
+	}{
+		{256, true},
+		{4000, true},
+		{65536, false},
+		{1048576, false},
+	} {
+		scale := float64(sz.bytes) / 256.0
+		szStr := strconv.Itoa(sz.bytes)
+		// Serial
+		addRep("BenchmarkSumSquares/"+szStr+"B/GoScalar-4", 150*scale, 150*scale, 0, 0, "")
+		addRep("BenchmarkSumSquares/"+szStr+"B/GoSIMD-4", 90*scale, 90*scale, 0, 0, "")
+		addRep("BenchmarkSumSquares/"+szStr+"B/RawCgo-4", 60+24*scale, 60+24*scale, 0, 0, "")
+		addRep("BenchmarkSumSquares/"+szStr+"B/SemCgo-4", 90+24*scale, 90+24*scale, 0, 0, "")
+		if sz.inline {
+			addRep("BenchmarkSumSquares/"+szStr+"B/Gusset-4", 3500+24*scale, 5000+24*scale, 8, 1, "")
+		} else {
+			addRep("BenchmarkSumSquares/"+szStr+"B/GussetCopy-4", 4000+90*scale, 6000+90*scale, 8, 1, "")
+			addRep("BenchmarkSumSquares/"+szStr+"B/GussetZeroCopy-4", 3500+24*scale, 5000+24*scale, 8, 1, "")
+			addRep("BenchmarkSumSquares/"+szStr+"B/GussetCopyIn-4", 5000+110*scale, 7000+110*scale, 48, 3, "")
+		}
+		// Parallel
+		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GoScalar-4", 40*scale, 160*scale, 0, 0, "\t0 Δthreads")
+		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GoSIMD-4", 25*scale, 100*scale, 0, 0, "\t0 Δthreads")
+		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/RawCgo-4", 20+8*scale, 80+32*scale, 0, 0, "\t3 Δthreads")
+		addRep("BenchmarkSumSquaresParallel/"+szStr+"B/SemCgo-4", 30+8*scale, 120+32*scale, 0, 0, "\t1 Δthreads")
+		if sz.inline {
+			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/Gusset-4", 2000+8*scale, 4000+32*scale, 8, 1, "\t0 Δthreads")
+		} else {
+			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GussetCopy-4", 2500+30*scale, 5000+100*scale, 8, 1, "\t0 Δthreads")
+			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GussetZeroCopy-4", 2000+8*scale, 4000+32*scale, 8, 1, "\t0 Δthreads")
+			addRep("BenchmarkSumSquaresParallel/"+szStr+"B/GussetCopyIn-4", 3000+40*scale, 6000+120*scale, 48, 3, "\t0 Δthreads")
+		}
+	}
+
+	f := writeBenchFixture(t, dir, "simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt", sb.String())
+	out := renderSIMDCgoBlock(f)
+	for _, want := range []string{
+		"| Input | Go scalar | Go SIMD | RawCgo | SemCgo | Gusset (copy) | Gusset (zero-copy) | Gusset (copy-in) |",
+		"— (inline)",
+		"GB/s",
+		"cpu-ns/op",
+		"allocs/op",
+		"Δthreads",
+		"Parallel",
+		"`simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt`",
+		"Go 1.27.5, Rust 1.100.1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("SIMD cgo block missing %q:\n%s", want, out)
 		}
 	}
 }

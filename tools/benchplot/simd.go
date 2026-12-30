@@ -41,6 +41,11 @@ func loadSIMDCopyInFile() *benchfile.File {
 	return mustLoadFile(copyInPath)
 }
 
+func loadSIMDCgoFile() *benchfile.File {
+	cgoPath := mustOne(vmResultsDir, "simd-cgo-*.txt")
+	return mustLoadFile(cgoPath)
+}
+
 // discoverSIMDSizes extracts the ascending byte sizes recorded in a
 // BenchmarkSumSquares results file.
 func discoverSIMDSizes(m map[string][]benchfile.Sample) []simdSize {
@@ -222,5 +227,118 @@ func renderSIMDBlock(multi, native, sse2 *benchfile.File) string {
 		b.WriteString("\n" + formatCaption(extractProvenance(sse2), extractProvenance(native), extractProvenance(multi)))
 	}
 
+	return b.String()
+}
+
+// renderSIMDCgoBlock renders serial and parallel SIMD comparison tables that
+// include zero-copy RawCgo and SemCgo baselines alongside GoScalar, GoSIMD,
+// and Gusset, including wall time (with 95% CIs), CPU time (cpu-ns/op),
+// allocation counts (B/op, allocs/op), and parallel thread growth (Δthreads).
+func renderSIMDCgoBlock(f *benchfile.File) string {
+	m := f.ByName
+	base := filepath.Base(f.Path)
+	if base == "" || base == "." {
+		base = "simd-cgo.txt"
+	}
+
+	var b strings.Builder
+
+	renderWallTable := func(benchPrefix string) {
+		b.WriteString("| Input | Go scalar | Go SIMD | RawCgo | SemCgo | Gusset (copy) | Gusset (zero-copy) | Gusset (copy-in) |\n")
+		b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+		for _, sz := range simdSizes {
+			prefix := fmt.Sprintf("%s/%dB/", benchPrefix, sz.bytes)
+			goScalar := mustDurCI(m, prefix+"GoScalar", "ns/op")
+			goSIMD := mustDurCI(m, prefix+"GoSIMD", "ns/op")
+			rawCgo := mustDurCI(m, prefix+"RawCgo", "ns/op")
+			semCgo := mustDurCI(m, prefix+"SemCgo", "ns/op")
+			if sz.inline {
+				gusInline := mustDurCI(m, prefix+"Gusset", "ns/op")
+				b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s | %s | — (inline) | — (inline) |\n",
+					sz.label, goScalar, goSIMD, rawCgo, semCgo, gusInline))
+			} else {
+				gusCopy := mustDurCI(m, prefix+"GussetCopy", "ns/op")
+				gusZero := mustDurCI(m, prefix+"GussetZeroCopy", "ns/op")
+				gusCopyIn := mustDurCI(m, prefix+"GussetCopyIn", "ns/op")
+				b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %s | %s |\n",
+					sz.label, goScalar, goSIMD, rawCgo, semCgo, gusCopy, gusZero, gusCopyIn))
+			}
+		}
+	}
+
+	// Serial table
+	b.WriteString(fmt.Sprintf("\n**Serial SIMD with zero-copy cgo baselines (`RawCgo`, `SemCgo`).** "+
+		"Medians and 95%% confidence intervals from `bench/results/linux-amd64-vm/%s`. "+
+		"All transports run the identical 4096-byte-chunked `sum_squares` kernel; `RawCgo` and `SemCgo` pass the Go slice pointer directly without copying.\n\n", base))
+	renderWallTable("BenchmarkSumSquares")
+
+	const oneMiB = float64(1 << 20)
+	gbps := func(name string) float64 {
+		return oneMiB / mustMedian(m, name, "ns/op")
+	}
+	b.WriteString(fmt.Sprintf(
+		"\nAt 1 MiB (serial), median throughput is **%.2f GB/s** (Go scalar), **%.2f GB/s** (Go SIMD), "+
+			"**%.2f GB/s** (RawCgo), **%.2f GB/s** (SemCgo), **%.2f GB/s** (Gusset copy), "+
+			"**%.2f GB/s** (Gusset zero-copy), and **%.2f GB/s** (Gusset copy-in).\n\n",
+		gbps("BenchmarkSumSquares/1048576B/GoScalar"),
+		gbps("BenchmarkSumSquares/1048576B/GoSIMD"),
+		gbps("BenchmarkSumSquares/1048576B/RawCgo"),
+		gbps("BenchmarkSumSquares/1048576B/SemCgo"),
+		gbps("BenchmarkSumSquares/1048576B/GussetCopy"),
+		gbps("BenchmarkSumSquares/1048576B/GussetZeroCopy"),
+		gbps("BenchmarkSumSquares/1048576B/GussetCopyIn"),
+	))
+
+	type transportRow struct {
+		label string
+		arm   string
+	}
+	transports := []transportRow{
+		{"Go scalar", "GoScalar"},
+		{"Go SIMD", "GoSIMD"},
+		{"RawCgo", "RawCgo"},
+		{"SemCgo", "SemCgo"},
+		{"Gusset (copy)", "GussetCopy"},
+		{"Gusset (zero-copy)", "GussetZeroCopy"},
+		{"Gusset (copy-in)", "GussetCopyIn"},
+	}
+
+	b.WriteString("**Serial 1 MiB CPU time and allocations.**\n\n")
+	b.WriteString("| Transport | Wall time (ns/op) | CPU time (cpu-ns/op) | B/op | allocs/op |\n")
+	b.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
+	for _, tr := range transports {
+		name := "BenchmarkSumSquares/1048576B/" + tr.arm
+		b.WriteString(fmt.Sprintf("| %s | %s | %s | %.0f | %.0f |\n",
+			tr.label,
+			mustDurCI(m, name, "ns/op"),
+			mustDurCI(m, name, "cpu-ns/op"),
+			mustMedian(m, name, "B/op"),
+			mustMedian(m, name, "allocs/op"),
+		))
+	}
+
+	// Parallel table
+	b.WriteString(fmt.Sprintf("\n**Parallel SIMD with zero-copy cgo baselines (all cores busy).** "+
+		"Medians and 95%% confidence intervals from `bench/results/linux-amd64-vm/%s` (`BenchmarkSumSquaresParallel`).\n\n", base))
+	renderWallTable("BenchmarkSumSquaresParallel")
+
+	b.WriteString("\n**Parallel 1 MiB CPU time, allocations, and thread growth (`Δthreads`).**\n\n")
+	b.WriteString("| Transport | Wall time (ns/op) | CPU time (cpu-ns/op) | B/op | allocs/op | Δthreads |\n")
+	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, tr := range transports {
+		name := "BenchmarkSumSquaresParallel/1048576B/" + tr.arm
+		b.WriteString(fmt.Sprintf("| %s | %s | %s | %.0f | %.0f | %.0f |\n",
+			tr.label,
+			mustDurCI(m, name, "ns/op"),
+			mustDurCI(m, name, "cpu-ns/op"),
+			mustMedian(m, name, "B/op"),
+			mustMedian(m, name, "allocs/op"),
+			mustMedian(m, name, "Δthreads"),
+		))
+	}
+
+	if f.Path != "" {
+		b.WriteString("\n" + formatCaption(extractProvenance(f)))
+	}
 	return b.String()
 }
