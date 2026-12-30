@@ -851,6 +851,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	simdMulti, simdNative, simdSSE2 := loadSIMDFiles()
 	simdCopyIn := loadSIMDCopyInFile()
+	simdCgo := loadSIMDCgoFile()
 
 	files := map[string]string{
 		"crossover.svg": crossoverChart(darwin.tm, darwin.works),
@@ -883,7 +884,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		simdCopyIn,
 		"**Per-call buffer allocation + copy-in (`GussetCopyIn`, AVX2).** Unlike `Gusset (copy)` above (which reuses one `Buffer`), `GussetCopyIn` allocates a fresh `Buffer`, copies input bytes, submits, waits, and frees on every call. Cells show `median (min–max)`.",
 		"Gusset → Rust (zero-copy)",
-	)
+	) + renderSIMDCgoBlock(simdCgo)
 	if writeDocBlock(docPath, simdDocBlockName, choosingSIMDBody, *check) {
 		stale = true
 	}

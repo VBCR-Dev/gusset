@@ -30,6 +30,8 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 
 ### Fixed
 
+- **The Rust sum-of-squares benchmark kernel is vectorized again (`crates/gusset/src/pool/sys.rs`, R15).** Release builds check integer overflow, so `sum()` tested every addition and the AVX2 and AVX-512 variants ran as scalar loops. A wrapping fold replaces it, exact for the 4096-byte chunks it receives. `docs/adoption.md` shows the same fold for your own kernels.
+- **`docs/choosing.md` compares Go SIMD with zero-copy raw cgo as well as Gusset, serially and with every core busy, and names the fastest arm per input size.** CI now checks that all of them compute the same sum (`make test-simd-parity`).
 - **The lock-free panic table no longer slows calls that never panic (R15).** Every FFI call and every worker job first clears its thread's recorded panic location. That lookup walked all 256 slots even when empty, which made `Call` and `Submit`/`Wait` about 10% slower. It now scans only slots that have been used, so it reads one counter until something panics.
 - **`Submit` no longer holds a pool permit while it waits at the `WithMaxUncollected` ceiling, and closing or poisoning the handle wakes it at once (`submit.go`, `handle.go`, `drain.go`).** A submitter that is told a slot is free and then loses its context passes the wake to the next one.
 - **`NewBuffer` latches the poisoned state when the allocation panics in Rust (`buffer.go`), and poison learned by a large-input `Call` or by `Cancel` wakes parked submitters (`submit.go`, `wait.go`).**

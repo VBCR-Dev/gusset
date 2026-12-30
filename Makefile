@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-spin-policy bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs check-formal ci-local docs docs-check cross fuzz fuzz-race clean install install-build uninstall bench-wasm
+.PHONY: all linked-target-dir build test acceptance test-uniffi-link test-simd-parity bench bench-crossover bench-spin-policy bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs check-formal ci-local docs docs-check cross fuzz fuzz-race clean install install-build uninstall bench-wasm
 
 GOBIN := $(shell go env GOBIN)
 ifeq ($(GOBIN),)
@@ -160,6 +160,16 @@ test-uniffi-link:
 	umbrella_sha=$$(go run ./tools/gussetseal -stage -o $(UNIFFI_STAGED) $(UNIFFI_UMBRELLA)); \
 	test $${#umbrella_sha} -eq 64 || { echo "cannot stage $(UNIFFI_UMBRELLA); run: cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target" >&2; exit 1; }; \
 	CGO_LDFLAGS="-L$(CURDIR)/$(UNIFFI_STAGED_DIR)" go test -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
+
+# The SIMD comparison in docs/choosing.md is only worth reading if every arm
+# computes the same sum. bench/seed/go is its own module and the file needs
+# GOEXPERIMENT=simd, so neither `go test ./...` nor the root simd run reaches it.
+test-simd-parity: linked-target-dir
+	cargo build --locked --release -p gusset
+	CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p ffibench --target-dir bench/seed/rs/target
+	go generate ./internal/ffi
+	GOEXPERIMENT=simd go -C bench/seed/go vet .
+	go run ./tools/ci/cigate test-filtered -env GOEXPERIMENT=simd -- go test -C bench/seed/go -json -run '^TestSIMDSumSquaresCgoParity$$' -count=1 .
 
 # -count=10: benchstat refuses to quote a confidence interval below 6 samples, and
 # the committed data used to have 5 — so every README figure was a point estimate
@@ -603,7 +613,7 @@ check-formal:
 	cargo metadata --locked --format-version 1 >/dev/null; \
 	cargo kani -p gusset
 
-ci-local: build test test-uniffi-link lint docs-check check-specs
+ci-local: build test test-uniffi-link test-simd-parity lint docs-check check-specs
 	GOEXPERIMENT=simd go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	go test -run '^$$' -bench '^(BenchmarkCallNoopBare|BenchmarkCallNoopTraced)$$' -benchtime=100ms -benchmem . >> $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	@cat $(ALLOC_FILE)

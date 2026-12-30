@@ -210,6 +210,9 @@ func BenchmarkSumSquares(b *testing.B) {
 
 		b.Run(fmt.Sprintf("%dB/GoScalar", n), func(b *testing.B) {
 			b.SetBytes(int64(n))
+			b.ReportAllocs()
+			b.ResetTimer()
+			startCPU := cpuTimeNS()
 			for i := 0; i < b.N; i++ {
 				got := sumSquaresScalar(in)
 				if got != want {
@@ -217,9 +220,14 @@ func BenchmarkSumSquares(b *testing.B) {
 				}
 				sink += got
 			}
+			b.StopTimer()
+			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 		})
 		b.Run(fmt.Sprintf("%dB/GoSIMD", n), func(b *testing.B) {
 			b.SetBytes(int64(n))
+			b.ReportAllocs()
+			b.ResetTimer()
+			startCPU := cpuTimeNS()
 			for i := 0; i < b.N; i++ {
 				got := sumSquaresSIMD(in)
 				if got != want {
@@ -227,12 +235,16 @@ func BenchmarkSumSquares(b *testing.B) {
 				}
 				sink += got
 			}
+			b.StopTimer()
+			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 		})
 		if n+1 <= 4096 {
 			b.Run(fmt.Sprintf("%dB/Gusset", n), func(b *testing.B) {
 				b.SetBytes(int64(n))
 				payload := append([]byte{10}, in...)
+				b.ReportAllocs()
 				b.ResetTimer()
+				startCPU := cpuTimeNS()
 				for i := 0; i < b.N; i++ {
 					out, err := h.Call(ctx, payload)
 					if err != nil {
@@ -244,6 +256,8 @@ func BenchmarkSumSquares(b *testing.B) {
 					}
 					sink += got
 				}
+				b.StopTimer()
+				b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 			})
 			continue
 		}
@@ -258,7 +272,9 @@ func BenchmarkSumSquares(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer buf.Free()
+			b.ReportAllocs()
 			b.ResetTimer()
+			startCPU := cpuTimeNS()
 			for i := 0; i < b.N; i++ {
 				bb := buf.Bytes()
 				bb[0] = 10
@@ -277,6 +293,8 @@ func BenchmarkSumSquares(b *testing.B) {
 				}
 				sink += got
 			}
+			b.StopTimer()
+			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 		})
 
 		// Zero-copy arm: input bytes already live in a pre-filled Rust Buffer,
@@ -291,7 +309,9 @@ func BenchmarkSumSquares(b *testing.B) {
 			bb := buf.Bytes()
 			bb[0] = 10
 			copy(bb[1:], in)
+			b.ReportAllocs()
 			b.ResetTimer()
+			startCPU := cpuTimeNS()
 			for i := 0; i < b.N; i++ {
 				t, err := h.Submit(ctx, buf)
 				if err != nil {
@@ -307,11 +327,16 @@ func BenchmarkSumSquares(b *testing.B) {
 				}
 				sink += got
 			}
+			b.StopTimer()
+			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 		})
 		// Per-call copy-in: allocates a fresh Rust Buffer, copies the Go input
 		// slice into it, submits, waits, and frees the buffer on every call.
 		b.Run(fmt.Sprintf("%dB/GussetCopyIn", n), func(b *testing.B) {
 			b.SetBytes(int64(n))
+			b.ReportAllocs()
+			b.ResetTimer()
+			startCPU := cpuTimeNS()
 			for i := 0; i < b.N; i++ {
 				buf, err := h.NewBuffer(n + 1)
 				if err != nil {
@@ -336,6 +361,8 @@ func BenchmarkSumSquares(b *testing.B) {
 				}
 				sink += got
 			}
+			b.StopTimer()
+			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 		})
 	}
 }
