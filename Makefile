@@ -240,6 +240,7 @@ bench-crossover: linked-target-dir
 		CrossoverSerial/PureGo CrossoverSerial/RawCgo CrossoverSerial/SemCgo CrossoverSerial/Gusset \
 		CrossoverParallel/PureGo CrossoverParallel/RawCgo CrossoverParallel/SemCgo CrossoverParallel/Gusset
 	RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh $(CROSS_DIR)/isolate-$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
+		CrossoverSerial/DirectIPC CrossoverParallel/DirectIPC \
 		CrossoverSerial/IsolateIPC CrossoverParallel/IsolateIPC
 	@# One transport per file, and one isolated -count=1 process per repetition.
 	@#

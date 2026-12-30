@@ -85,6 +85,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv(execProbeEnv) == "1" {
 		os.Exit(execProbe())
 	}
+	if os.Getenv(directWorkerEnv) == "1" {
+		os.Exit(directWorkerMain())
+	}
 	if os.Getenv(workerEnv) == "1" {
 		os.Exit(workerMain())
 	}
