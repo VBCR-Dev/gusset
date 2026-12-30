@@ -402,7 +402,6 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 			// Prevent R1 from running on pure-Go or non-FFI pattern targets.
 			analyzers.SetR1TargetDir("__none__")
 		}
-		analyzers.SetR5CheckAllCalls(true)
 		analyzers.SetR5EnforceExportList(&listed)
 
 		pkgViolations, err := analyzePackage(pkg, root, true, analyzers.AllAnalyzers())
@@ -414,7 +413,8 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 	}
 
 	// Module-wide checks:
-	// 1. Run R5Analyzer on any non-target cgo packages under each module root.
+	// 1. Run BufferTicketAnalyzer (and R6Analyzer) on all non-target packages
+	//    under each module root, plus R5Analyzer on any non-target cgo packages.
 	// 2. Scan every file (including uncompiled build-tagged files and C/C++ sources)
 	//    for R4 (C.free/C.realloc + C free/realloc) and R5 (//export callbacks).
 	for _, root := range roots {
@@ -429,32 +429,33 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 			if checkedDirs[pkgDir] {
 				continue
 			}
+			checkedDirs[pkgDir] = true
 			cgoPkg, err := hasCgoImport(ctx, pkgDir)
 			if err != nil {
 				fmt.Fprintf(stderr, "gussetvet: %v; R5 was not checked\n", err)
 				return exitFailed
 			}
-			if !cgoPkg {
-				continue
-			}
 			pkg, err := loadPackageForAnalysis(ctx, pkgDir, tags)
 			if err != nil {
-				fmt.Fprintf(stderr, "gussetvet: %v; R5 was not checked\n", err)
+				fmt.Fprintf(stderr, "gussetvet: %v\n", err)
 				return exitFailed
 			}
 			if pkg == nil {
 				continue
 			}
+			modAnalyzers := []*analysis.Analyzer{analyzers.BufferTicketAnalyzer, analyzers.R6Analyzer}
 			resetAnalyzerConfig()
-			if len(rootExportSlice) > 0 {
-				analyzers.SetExports(rootExportSlice)
+			if cgoPkg {
+				if len(rootExportSlice) > 0 {
+					analyzers.SetExports(rootExportSlice)
+				}
+				analyzers.SetR5EnforceExportList(&falseVal)
+				modAnalyzers = append(modAnalyzers, analyzers.R5Analyzer)
 			}
-			analyzers.SetR5CheckAllCalls(true)
-			analyzers.SetR5EnforceExportList(&falseVal)
 
-			modViolations, err := analyzePackage(pkg, root, false, []*analysis.Analyzer{analyzers.R5Analyzer})
+			modViolations, err := analyzePackage(pkg, root, false, modAnalyzers)
 			if err != nil {
-				fmt.Fprintf(stderr, "gussetvet: %v; R5 was not checked\n", err)
+				fmt.Fprintf(stderr, "gussetvet: %v\n", err)
 				return exitFailed
 			}
 			violations = append(violations, modViolations...)
@@ -568,7 +569,6 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 	}
 	defer resetAnalyzerConfig()
 	analyzers.SetExports(exports)
-	analyzers.SetR5CheckAllCalls(true)
 	trueVal := true
 	analyzers.SetR5EnforceExportList(&trueVal)
 	return analyzePackage(pkg, "", true, []*analysis.Analyzer{analyzers.R5Analyzer})

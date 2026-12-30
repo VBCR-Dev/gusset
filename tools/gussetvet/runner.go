@@ -163,7 +163,6 @@ func resetAnalyzerConfig() {
 	analyzers.SetExports(nil)
 	analyzers.SetExportsFile("")
 	analyzers.SetR1TargetDir("")
-	analyzers.SetR5CheckAllCalls(false)
 	analyzers.SetR5EnforceExportList(nil)
 }
 

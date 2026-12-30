@@ -39,18 +39,8 @@ var (
 	exportsFileCfg  string
 	explicitSyms    []string
 	r1TargetDir     string
-	r5CheckAllCalls bool
 	r5EnforceListed *bool
 )
-
-// SetR5CheckAllCalls controls whether R5Analyzer requires #cgo noescape and
-// #cgo nocallback on every non-exempt C.<fn> call (used by the CLI runner for
-// module-wide R5 enforcement) or only on symbols in the active export set.
-func SetR5CheckAllCalls(v bool) {
-	cfgMu.Lock()
-	defer cfgMu.Unlock()
-	r5CheckAllCalls = v
-}
 
 // SetR5EnforceExportList overrides whether R5Analyzer rejects non-exempt C.<fn>
 // calls that are absent from the active export list. Pass nil to restore the
@@ -130,6 +120,8 @@ func ReadExports(path string) ([]string, error) {
 }
 
 // resolveExports determines the export symbol set for a package located in pkgDir.
+// The returned listed boolean is true when the set comes from an explicit or local
+// export list (1-4) and false when it comes from a module or built-in fallback (5-6).
 // Precedence:
 //  1. flagVal (from -exports flag on the analyzer)
 //  2. exportsFileCfg (from SetExportsFile)
@@ -137,7 +129,7 @@ func ReadExports(path string) ([]string, error) {
 //  4. <pkgDir>/exports.txt if it exists
 //  5. <moduleRoot>/internal/ffi/exports.txt if it exists
 //  6. DefaultExports (Gusset's 17 built-in exports)
-func resolveExports(flagVal, pkgDir string) (map[string]bool, []string, error) {
+func resolveExports(flagVal, pkgDir string) (map[string]bool, []string, bool, error) {
 	cfgMu.RLock()
 	fileCfg := exportsFileCfg
 	symsCfg := explicitSyms
@@ -150,33 +142,33 @@ func resolveExports(flagVal, pkgDir string) (map[string]bool, []string, error) {
 	if chosenFile != "" {
 		syms, err := ReadExports(chosenFile)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
-		return toSet(syms), syms, nil
+		return toSet(syms), syms, true, nil
 	}
 	if len(symsCfg) > 0 {
-		return toSet(symsCfg), symsCfg, nil
+		return toSet(symsCfg), symsCfg, true, nil
 	}
 	if pkgDir != "" {
 		localList := filepath.Join(pkgDir, "exports.txt")
 		if _, err := os.Stat(localList); err == nil {
 			syms, err := ReadExports(localList)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, false, err
 			}
-			return toSet(syms), syms, nil
+			return toSet(syms), syms, true, nil
 		}
 		if modRoot, err := findModuleRoot(pkgDir); err == nil {
 			ffiList := filepath.Join(modRoot, "internal", "ffi", "exports.txt")
 			if _, err := os.Stat(ffiList); err == nil {
 				syms, err := ReadExports(ffiList)
 				if err == nil {
-					return toSet(syms), syms, nil
+					return toSet(syms), syms, false, nil
 				}
 			}
 		}
 	}
-	return toSet(DefaultExports), DefaultExports, nil
+	return toSet(DefaultExports), DefaultExports, false, nil
 }
 
 func toSet(syms []string) map[string]bool {

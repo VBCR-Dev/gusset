@@ -45,50 +45,51 @@ func runR5(pass *analysis.Pass) (any, error) {
 		return nil, nil
 	}
 
-	exportSet, _, err := resolveExports(r5ExportsFlag, info.PkgDir)
+	exportSet, _, listed, err := resolveExports(r5ExportsFlag, info.PkgDir)
 	if err != nil {
 		return nil, err
 	}
 
 	cfgMu.RLock()
-	checkAllCalls := r5CheckAllCalls
 	enforceListedOverride := r5EnforceListed
-	fileCfg := exportsFileCfg
-	symsCfg := explicitSyms
 	cfgMu.RUnlock()
 
-	enforceListed := false
+	enforceListed := listed
 	if enforceListedOverride != nil {
 		enforceListed = *enforceListedOverride
-	} else if r5ExportsFlag != "" || fileCfg != "" || len(symsCfg) > 0 {
-		enforceListed = true
 	}
 
-	// 2. Check #cgo noescape and #cgo nocallback (and export-list membership when listed).
+	// 2. Check #cgo noescape and #cgo nocallback for every Go C call (and every
+	//    reference to an exported symbol), and flag unlisted C calls when an
+	//    export list is active, matching CLI mode.
 	type missingKey struct {
 		file string
 		sym  string
 		kind string
 	}
+	type unlistedKey struct {
+		file string
+		sym  string
+	}
 	reportedMissing := make(map[missingKey]bool)
-	reportedUnlisted := make(map[missingKey]bool)
+	reportedUnlisted := make(map[unlistedKey]bool)
 	for _, ref := range info.GoCRefs {
 		if CrossFreeAllowed(ref.Filename) {
 			continue
 		}
-		if ref.IsCall && IsExemptCSymbol(ref.Name) {
-			continue
-		}
-		inExports := exportSet[ref.Name]
-		if !inExports && !(checkAllCalls && ref.IsCall) {
-			continue
-		}
-		if enforceListed && ref.IsCall && !inExports {
-			uk := missingKey{file: ref.Filename, sym: ref.Name, kind: "unlisted"}
-			if !reportedUnlisted[uk] {
-				reportedUnlisted[uk] = true
-				pass.Reportf(ref.Pos, "R5: unlisted C.%s call is not in exports.txt", ref.Name)
+		if ref.IsCall {
+			if IsExemptCSymbol(ref.Name) {
+				continue
 			}
+			if enforceListed && !exportSet[ref.Name] {
+				uk := unlistedKey{file: ref.Filename, sym: ref.Name}
+				if !reportedUnlisted[uk] {
+					reportedUnlisted[uk] = true
+					pass.Reportf(ref.Pos, "R5: unlisted C.%s call is not in exports.txt", ref.Name)
+				}
+			}
+		} else if !exportSet[ref.Name] {
+			continue
 		}
 		for _, kind := range []string{"noescape", "nocallback"} {
 			want := fmt.Sprintf("#cgo %s %s", kind, ref.Name)

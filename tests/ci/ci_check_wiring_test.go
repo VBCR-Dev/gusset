@@ -597,6 +597,139 @@ func TestNightlyTSanRunsEveryRustTestBinaryOrNamesWhyNot(t *testing.T) {
 	}
 }
 
+// --- every Go FFI test package runs under nightly go test -asan --------------
+
+var requiredGoASanPackages = []string{
+	"./tests/pitfalls/",
+	"./tests/e2e/",
+	"./tests/panic_zoo/",
+	"./tests/shutdown/",
+	"./tests/shutdown_incomplete/",
+}
+
+var (
+	minPassedFlag = regexp.MustCompile(`\s-{1,2}min-passed(?:=|\s+)\d+`)
+	goTestASan    = regexp.MustCompile(`\bgo\s+test\b[^\n]*\s-asan\b`)
+	asanNoLeaks   = regexp.MustCompile(`ASAN_OPTIONS:\s*['"]?[^\n]*detect_leaks=0`)
+	tsanExpectEnv = regexp.MustCompile(`GUSSET_TSAN_EXPECT_RACE:\s*['"]?1['"]?\b`)
+)
+
+// goASanPackageViolations checks that the nightly sanitizer job keeps the R4
+// cross-free negative test and runs every Go FFI test package under
+// `go test -asan` wrapped in `cigate test-filtered` with explicit `-min-passed`
+// and `-require-pass` floors and `ASAN_OPTIONS: detect_leaks=0`.
+func goASanPackageViolations(lines []string) []string {
+	var jobText string
+	for _, job := range splitJobs(lines) {
+		if strings.TrimSpace(strings.SplitN(job, "\n", 2)[0]) == "sanitizer:" {
+			jobText = job
+			break
+		}
+	}
+	if jobText == "" {
+		return []string{"nightly.yml is missing the sanitizer job"}
+	}
+
+	var out []string
+	if !asanNoLeaks.MatchString(jobText) {
+		out = append(out, "nightly.yml sanitizer job must set ASAN_OPTIONS with detect_leaks=0 for Go -asan runs")
+	}
+
+	hasR4 := false
+	covered := map[string]bool{}
+	for _, b := range runBlocks(strings.Split(jobText, "\n")) {
+		for _, ll := range logicalLines(b.body) {
+			text := ll.text
+			if goTestASan.MatchString(text) && strings.Contains(text, "TestR4_CrossFreeIsDetectedUnderASan") {
+				hasR4 = true
+			}
+			if !cigateWrapped.MatchString(text) || !goTestASan.MatchString(text) {
+				continue
+			}
+			flags, cmd, hasSep := strings.Cut(text, " -- ")
+			if !hasSep || !minPassedFlag.MatchString(flags) || !requirePassFlag.MatchString(flags) {
+				continue
+			}
+			for _, pkg := range requiredGoASanPackages {
+				if strings.Contains(cmd, pkg) {
+					covered[pkg] = true
+				}
+			}
+		}
+	}
+	if !hasR4 {
+		out = append(out, "nightly.yml sanitizer job must keep the TestR4_CrossFreeIsDetectedUnderASan step under go test -asan")
+	}
+	for _, pkg := range requiredGoASanPackages {
+		if !covered[pkg] {
+			out = append(out, "nightly.yml sanitizer job does not run "+pkg+" under `cigate test-filtered -min-passed ... -require-pass ... -- go test -asan`")
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func TestNightlySanitizerRunsAllGoFFIPackagesUnderASan(t *testing.T) {
+	for _, v := range goASanPackageViolations(workflows(t)["nightly.yml"]) {
+		t.Error(v)
+	}
+}
+
+// --- nightly TSan job arms and verifies its planted-fault negative control ---
+
+// tsanNegativeControlViolations checks that the nightly tsan job sets job-wide
+// RUSTFLAGS with -Zsanitizer=thread, runs --test tsan_negative_control with
+// GUSSET_TSAN_EXPECT_RACE=1, and asserts that tsan_detects_planted_data_race
+// actually ran and passed.
+func tsanNegativeControlViolations(lines []string) []string {
+	var jobText string
+	for _, job := range splitJobs(lines) {
+		if strings.TrimSpace(strings.SplitN(job, "\n", 2)[0]) == "tsan:" {
+			jobText = job
+			break
+		}
+	}
+	if jobText == "" {
+		return []string{"nightly.yml is missing the tsan job"}
+	}
+
+	var out []string
+	header, _, hasSteps := strings.Cut(jobText, "\n    steps:")
+	if !hasSteps || !strings.Contains(header, "-Zsanitizer=thread") {
+		out = append(out, "nightly.yml tsan job must set job-wide RUSTFLAGS with -Zsanitizer=thread so the negative control proves the same flag as the test steps")
+	}
+	if !tsanExpectEnv.MatchString(jobText) {
+		out = append(out, "nightly.yml tsan job must set GUSSET_TSAN_EXPECT_RACE=1 to arm tsan_negative_control")
+	}
+
+	hasControlRun := false
+	hasPassAssert := false
+	for _, b := range runBlocks(strings.Split(jobText, "\n")) {
+		bodyText := strings.Join(b.body, "\n")
+		for _, ll := range logicalLines(b.body) {
+			if strings.Contains(ll.text, "cargo test") && strings.Contains(ll.text, "--test tsan_negative_control") {
+				hasControlRun = true
+				if cigateWrapped.MatchString(ll.text) || strings.Contains(bodyText, "tsan_detects_planted_data_race") {
+					hasPassAssert = true
+				}
+			}
+		}
+	}
+	if !hasControlRun {
+		out = append(out, "nightly.yml tsan job does not run --test tsan_negative_control")
+	} else if !hasPassAssert {
+		out = append(out, "nightly.yml tsan job runs tsan_negative_control without asserting tsan_detects_planted_data_race passed")
+	}
+	slices.Sort(out)
+	return out
+}
+
+func TestNightlyTSanRunsNegativeControlArmed(t *testing.T) {
+	for _, v := range tsanNegativeControlViolations(workflows(t)["nightly.yml"]) {
+		t.Error(v)
+	}
+}
+
 // --- planted violations ------------------------------------------------------
 
 func TestPlantedCheckWiringViolationsAreCaught(t *testing.T) {
@@ -643,6 +776,62 @@ func TestPlantedCheckWiringViolationsAreCaught(t *testing.T) {
 		{"multiline run with only set -o pipefail", multilineRunWithoutStrictShellViolations("x", step("", "set -o pipefail", "echo hi")), multilineRunWithoutStrictShellViolations("x", step("bash -euo pipefail {0}", "echo hi"))},
 		{"multiline run with only set -eu", multilineRunWithoutStrictShellViolations("x", step("", "set -eu", "echo hi")), multilineRunWithoutStrictShellViolations("x", step("", "set -o errexit -o nounset -o pipefail", "echo hi"))},
 		{"multiline run with set -euo pipefail after a command", multilineRunWithoutStrictShellViolations("x", step("", "echo hi", "set -euo pipefail")), multilineRunWithoutStrictShellViolations("x", []string{"      - name: single", "        run: echo hi"})},
+		{
+			"sanitizer job missing Go FFI ASan packages",
+			goASanPackageViolations([]string{
+				"jobs:",
+				"  sanitizer:",
+				"    steps:",
+				"      - name: R4",
+				"        env:",
+				"          ASAN_OPTIONS: detect_leaks=0",
+				"        run: go test -asan -run TestR4_CrossFreeIsDetectedUnderASan ./tests/pitfalls/",
+			}),
+			goASanPackageViolations([]string{
+				"jobs:",
+				"  sanitizer:",
+				"    steps:",
+				"      - name: R4",
+				"        env:",
+				"          ASAN_OPTIONS: detect_leaks=0",
+				"        run: |",
+				"          set -euo pipefail",
+				"          go test -asan -run TestR4_CrossFreeIsDetectedUnderASan ./tests/pitfalls/",
+				"          go run ./tools/ci/cigate test-filtered -min-passed 240 -require-pass '^TestA$' -- go test -asan ./tests/pitfalls/",
+				"          go run ./tools/ci/cigate test-filtered -min-passed 35 -require-pass '^TestB$' -- go test -asan ./tests/e2e/",
+				"          go run ./tools/ci/cigate test-filtered -min-passed 7 -require-pass '^TestC$' -- go test -asan ./tests/panic_zoo/",
+				"          go run ./tools/ci/cigate test-filtered -min-passed 2 -require-pass '^TestD$' -- go test -asan ./tests/shutdown/",
+				"          go run ./tools/ci/cigate test-filtered -min-passed 1 -require-pass '^TestE$' -- go test -asan ./tests/shutdown_incomplete/",
+			}),
+		},
+		{
+			"tsan job missing GUSSET_TSAN_EXPECT_RACE",
+			tsanNegativeControlViolations([]string{
+				"jobs:",
+				"  tsan:",
+				"    env:",
+				"      RUSTFLAGS: -Zsanitizer=thread",
+				"    steps:",
+				"      - name: neg",
+				"        run: |",
+				"          set -euo pipefail",
+				"          cargo test --locked -p gusset --test tsan_negative_control",
+			}),
+			tsanNegativeControlViolations([]string{
+				"jobs:",
+				"  tsan:",
+				"    env:",
+				"      RUSTFLAGS: -Zsanitizer=thread",
+				"    steps:",
+				"      - name: neg",
+				"        env:",
+				"          GUSSET_TSAN_EXPECT_RACE: '1'",
+				"        run: |",
+				"          set -euo pipefail",
+				"          cargo test --locked -p gusset --test tsan_negative_control | tee out.txt",
+				"          grep -qE '^test tsan_detects_planted_data_race \\.\\.\\. ok$' out.txt",
+			}),
+		},
 	}
 	for _, c := range cases {
 		if len(c.got) == 0 {

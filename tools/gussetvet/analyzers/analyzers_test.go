@@ -81,6 +81,56 @@ func TestR5Analyzer_BadDirectivesTrampolinesCallbacks(t *testing.T) {
 	}
 }
 
+// TestR5Analyzer_UnlistedCCallAndMissingDirectives verifies that R5Analyzer in
+// vettool mode checks #cgo noescape/nocallback for every C function call and
+// flags unlisted C.<fn>() calls when an exports.txt export list is present,
+// matching CLI gussetvet parity while not flagging exempt C symbols or types.
+func TestR5Analyzer_UnlistedCCallAndMissingDirectives(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "go.mod", "module example.com/r5unlisted\n\ngo 1.27\n")
+	writeFile(t, dir, "exports.txt", "allowed_fn\n")
+	writeFile(t, dir, "shim.go", `package r5unlisted
+
+/*
+#cgo noescape allowed_fn
+#cgo nocallback allowed_fn
+#include <stdint.h>
+typedef struct { uint32_t code; } Status;
+static const uint32_t STATUS_OK = 0;
+extern void allowed_fn(uint32_t x);
+extern void unlisted_fn(void);
+*/
+import "C"
+
+func Call(x uint32) uint32 {
+	var st C.Status
+	st.code = C.uint32_t(x)
+	C.allowed_fn(st.code)
+	C.unlisted_fn()
+	return uint32(C.STATUS_OK)
+}
+`)
+
+	diags := runCheckerOnDir(t, dir, analyzers.R5Analyzer)
+	joined := strings.Join(diags, "\n")
+
+	wantSubstrings := []string{
+		"shim.go:18: R5: unlisted C.unlisted_fn call is not in exports.txt",
+		"shim.go:18: R5: missing '#cgo noescape unlisted_fn'",
+		"shim.go:18: R5: missing '#cgo nocallback unlisted_fn'",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing expected diagnostic %q in:\n%s", want, joined)
+		}
+	}
+	for _, forbidden := range []string{"allowed_fn", "uint32_t", "Status", "STATUS_OK"} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("unexpected diagnostic mentioning %q in:\n%s", forbidden, joined)
+		}
+	}
+}
+
 func TestR1Analyzer(t *testing.T) {
 	testdata := analysistest.TestData()
 	analysistest.Run(t, testdata, analyzers.R1Analyzer, "r1clean", "r1bad")
