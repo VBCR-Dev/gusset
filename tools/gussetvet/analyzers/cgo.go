@@ -1,6 +1,7 @@
 package analyzers
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -160,9 +161,11 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 		rawPos := pass.Fset.PositionFor(f.Package, false)
 		cleanRaw := filepath.Clean(rawPos.Filename)
 
-		origPath := resolveOriginalGoFile(pass.Fset, f)
-		if origPath == "" {
-			origPath = cleanRaw
+		// Only cmd/cgo's output stands in for another file. In any other file a
+		// //line directive names a generator's input, which need not exist.
+		origPath := cleanRaw
+		if isCgoGeneratedName(cleanRaw) {
+			origPath = resolveOriginalGoFile(pass.Fset, f)
 		}
 		if origPath == "" {
 			continue
@@ -220,11 +223,11 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 		if file == nil {
 			wasRewritten = true
 			if _, err := os.Stat(origPath); err != nil {
-				continue
+				return nil, fmt.Errorf("stat rewritten Go file %s: %w", origPath, err)
 			}
 			parsed, err := parser.ParseFile(rawFset, origPath, nil, parser.ParseComments)
 			if err != nil {
-				continue
+				return nil, fmt.Errorf("parse rewritten Go file %s: %w", origPath, err)
 			}
 			file = parsed
 			fset = rawFset
@@ -276,26 +279,30 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 	// Discover and parse sibling C sources and headers in PkgDir.
 	if info.PkgDir != "" {
 		entries, err := os.ReadDir(info.PkgDir)
-		if err == nil {
-			var cPaths []string
-			for _, e := range entries {
-				if e.IsDir() {
-					continue
-				}
-				name := e.Name()
-				if IsCSource(name) && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_") {
-					cPaths = append(cPaths, filepath.Join(info.PkgDir, name))
-				}
+		if err != nil {
+			return nil, fmt.Errorf("read package dir %s: %w", info.PkgDir, err)
+		}
+		var cPaths []string
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
 			}
-			sort.Strings(cPaths)
-			info.CFiles = cPaths
-			for _, cp := range cPaths {
-				unit, err := cparse.ParseFile(cp, cparse.ParseOptions{
-					IncludeDirs: includeDirs,
-				})
-				if err == nil && unit != nil {
-					cUnits = append(cUnits, unit)
-				}
+			name := e.Name()
+			if IsCSource(name) && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_") {
+				cPaths = append(cPaths, filepath.Join(info.PkgDir, name))
+			}
+		}
+		sort.Strings(cPaths)
+		info.CFiles = cPaths
+		for _, cp := range cPaths {
+			unit, err := cparse.ParseFile(cp, cparse.ParseOptions{
+				IncludeDirs: includeDirs,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("parse %s: %w", cp, err)
+			}
+			if unit != nil {
+				cUnits = append(cUnits, unit)
 			}
 		}
 	}
@@ -393,6 +400,15 @@ func resolveOriginalGoFile(fset *token.FileSet, f *ast.File) string {
 	return fset.Position(f.Package).Filename
 }
 
+// cgoSourceName maps a name cmd/cgo invented for a rewritten call back to the C
+// name in the source. cmd/cgo renames only C.malloc, to _CMalloc.
+func cgoSourceName(name string) string {
+	if name == "_CMalloc" {
+		return "malloc"
+	}
+	return name
+}
+
 // collectTypedCRefs walks f using pass.TypesInfo to find C.<name> references
 // (in raw files) and _Cfunc_<name> / _C2func_<name> references (in cgo-rewritten files).
 func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
@@ -469,6 +485,7 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 				} else {
 					return true
 				}
+				cName = cgoSourceName(cName)
 				if cName == "" || IsExemptCSymbol(cName) {
 					return true
 				}
@@ -501,6 +518,7 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 				Filename: filepath.Clean(p.Filename),
 				Pos:      node.Pos(),
 				Line:     p.Line,
+				IsCall:   false,
 			})
 
 		case *ast.Ident:
@@ -514,6 +532,7 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 			} else {
 				return true
 			}
+			cName = cgoSourceName(cName)
 			if cName == "" {
 				return true
 			}
@@ -532,6 +551,7 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 				Filename: filepath.Clean(p.Filename),
 				Pos:      node.Pos(),
 				Line:     p.Line,
+				IsCall:   true,
 			})
 		}
 		return true
@@ -552,22 +572,44 @@ func collectRawCRefs(pass *analysis.Pass, file *ast.File, fset *token.FileSet, o
 		return
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
-		sel, ok := n.(*ast.SelectorExpr)
-		if !ok {
-			return true
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			fun := node.Fun
+			for {
+				p, ok := fun.(*ast.ParenExpr)
+				if !ok {
+					break
+				}
+				fun = p.X
+			}
+			if sel, ok := fun.(*ast.SelectorExpr); ok {
+				if ident, ok := sel.X.(*ast.Ident); ok && ident.Name == "C" {
+					p := fset.Position(sel.Pos())
+					pos := info.PosForFileLine(pass, origPath, p.Line, p.Column)
+					info.GoCRefs = append(info.GoCRefs, GoCRef{
+						Name:     sel.Sel.Name,
+						Filename: filepath.Clean(origPath),
+						Pos:      pos,
+						Line:     p.Line,
+						IsCall:   true,
+					})
+				}
+			}
+		case *ast.SelectorExpr:
+			ident, ok := node.X.(*ast.Ident)
+			if !ok || ident.Name != "C" {
+				return true
+			}
+			p := fset.Position(node.Pos())
+			pos := info.PosForFileLine(pass, origPath, p.Line, p.Column)
+			info.GoCRefs = append(info.GoCRefs, GoCRef{
+				Name:     node.Sel.Name,
+				Filename: filepath.Clean(origPath),
+				Pos:      pos,
+				Line:     p.Line,
+				IsCall:   false,
+			})
 		}
-		ident, ok := sel.X.(*ast.Ident)
-		if !ok || ident.Name != "C" {
-			return true
-		}
-		p := fset.Position(sel.Pos())
-		pos := info.PosForFileLine(pass, origPath, p.Line, p.Column)
-		info.GoCRefs = append(info.GoCRefs, GoCRef{
-			Name:     sel.Sel.Name,
-			Filename: filepath.Clean(origPath),
-			Pos:      pos,
-			Line:     p.Line,
-		})
 		return true
 	})
 }

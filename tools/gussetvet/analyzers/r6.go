@@ -5,6 +5,7 @@ import (
 	"go/token"
 	"go/types"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -16,10 +17,13 @@ var r6ExportsFlag string
 //   - R6: Go pointers passed to C.<export> calls must remain ephemeral (not stored
 //     into C memory, not retained in package-level globals across calls, and not
 //     pointing to Go structs containing nested Go pointers).
-//   - R16: unsafe.Slice views derived from Rust buffers (e.g. Buffer.Bytes() or
-//     C.gusset_buf_alloc/C.gusset_take) must not escape their owning Buffer scope
-//     (returned after Free/defer Free, stored in globals, sent on channels,
-//     captured by goroutines, used after explicit Free, or converted via unsafe.String).
+//   - R16: unsafe.Slice views derived from Rust buffers (Buffer.Bytes(),
+//     Buffer.Read/Write/View callbacks, or C.gusset_buf_alloc/C.gusset_take) must
+//     not escape their owning Buffer or callback scope (returned after Free/defer
+//     Free, stored in globals or outer captured variables, sent on channels,
+//     captured by goroutines, used after explicit Free, or converted via
+//     unsafe.String including through unsafe.SliceData), and scoped callbacks must
+//     not make re-entrant Free/Seal/Read/Write/View/Close/CloseContext calls.
 var R6Analyzer = &analysis.Analyzer{
 	Name: "gussetr6",
 	Doc:  "enforces static Gusset R6/R16 pointer lifetime and Rust buffer unsafe.Slice scope rules",
@@ -54,6 +58,8 @@ func runR6(pass *analysis.Pass) (any, error) {
 	// so the root gusset package can wrap them in *Buffer.
 	isInternalFFI := pass.Pkg != nil && (pass.Pkg.Name() == "ffi" || strings.HasSuffix(pass.Pkg.Path(), "/internal/ffi"))
 
+	owners := collectBufferOwners(pass)
+
 	for _, f := range pass.Files {
 		fname := filepath.Clean(pass.Fset.Position(f.Package).Filename)
 		if CrossFreeAllowed(fname) {
@@ -64,20 +70,34 @@ func runR6(pass *analysis.Pass) (any, error) {
 			if !ok || fd.Body == nil {
 				continue
 			}
-			checkBlockR6R16(pass, fd.Body, exportSet, pkgVars, isInternalFFI)
+			checkBlockR6R16(pass, fd.Body, exportSet, pkgVars, isInternalFFI, owners, nil)
 		}
 	}
 	return nil, nil
 }
 
-func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[string]bool, pkgVars map[types.Object]bool, isInternalFFI bool) {
+type scopedCallbackCtx struct {
+	bufObj     types.Object
+	methodName string
+	funcLit    *ast.FuncLit
+	paramObj   types.Object
+}
+
+type nestedFuncTask struct {
+	body            *ast.BlockStmt
+	activeCallbacks []*scopedCallbackCtx
+}
+
+func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[string]bool, pkgVars map[types.Object]bool, isInternalFFI bool, owners *bufferOwners, activeCallbacks []*scopedCallbackCtx) {
 	// --- Pass 1: Collect facts about variables in this function/closure scope ---
 	// cMemPtrs: variables holding pointers returned by C calls (e.g. C.malloc, C.gusset_buf_alloc).
 	cMemPtrs := make(map[types.Object]bool)
 	// goPtrVars: variables holding a Go pointer (e.g. p := &x or p := unsafe.Pointer(&x)).
 	goPtrVars := make(map[types.Object]bool)
-	// bufViews: variables holding a []byte view derived from a Rust buffer, mapped to the owning buffer var (or nil if direct unsafe.Slice).
+	// bufViews: variables holding a []byte view (or pointer into it) derived from a Rust buffer, mapped to the owning buffer var (or nil if direct unsafe.Slice).
 	bufViews := make(map[types.Object]types.Object)
+	// scopedViews: subset of bufViews whose lifetime ends when the enclosing Buffer.Read/Write/View callback returns.
+	scopedViews := make(map[types.Object]bool)
 	// freedBufs: buffer objects that have defer buf.Free() or buf.Free() in this scope.
 	freedBufs := make(map[types.Object]bool)
 	// explicitFreePos: earliest non-deferred top-level buf.Free() position per buffer object.
@@ -88,8 +108,22 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 	globalStoredObjs := make(map[types.Object]token.Pos)
 	// varAlias maps local temp vars (such as cmd/cgo's `_cgo0 := p`) back to their RHS expr.
 	varAlias := make(map[types.Object]ast.Expr)
-	// nestedFuncs collects nested FuncLit bodies (excluding deferred closures) to analyze in their own scope.
-	var nestedFuncs []*ast.BlockStmt
+	// nestedFuncs collects nested FuncLit bodies to analyze in their own scope.
+	var nestedFuncs []nestedFuncTask
+	// scopedCallbackLits maps FuncLit nodes passed to Buffer.Read/Write/View to their callback context.
+	scopedCallbackLits := make(map[*ast.FuncLit]*scopedCallbackCtx)
+
+	for _, cb := range activeCallbacks {
+		if cb.paramObj != nil {
+			bufViews[cb.paramObj] = cb.bufObj
+			scopedViews[cb.paramObj] = true
+		}
+	}
+
+	var currentCB *scopedCallbackCtx
+	if len(activeCallbacks) > 0 {
+		currentCB = activeCallbacks[len(activeCallbacks)-1]
+	}
 
 	// Record explicit top-level buf.Free() calls in body.List (not inside defer, closures, or branches).
 	for _, stmt := range body.List {
@@ -122,11 +156,17 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 		switch stmt := n.(type) {
 		case *ast.DeferStmt:
 			// Direct `defer buf.Free()` or `defer func() { buf.Free() }()`.
+			if len(activeCallbacks) > 0 {
+				checkReentrantCallbackCall(pass, stmt.Call, owners, activeCallbacks)
+			}
 			if bufObj := matchBufferFreeCall(pass, stmt.Call); bufObj != nil {
 				freedBufs[bufObj] = true
 			} else if fl, ok := stmt.Call.Fun.(*ast.FuncLit); ok && fl.Body != nil {
 				ast.Inspect(fl.Body, func(inner ast.Node) bool {
 					if call, ok := inner.(*ast.CallExpr); ok {
+						if len(activeCallbacks) > 0 {
+							checkReentrantCallbackCall(pass, call, owners, activeCallbacks)
+						}
 						if bufObj := matchBufferFreeCall(pass, call); bufObj != nil {
 							freedBufs[bufObj] = true
 						}
@@ -135,12 +175,24 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 				})
 			}
 			return false
+		case *ast.GoStmt:
+			// Do not descend into goroutine calls for re-entrant deadlock checks
+			// (goroutines run asynchronously); escaping views are checked in Pass 3b.
+			if fl, ok := stmt.Call.Fun.(*ast.FuncLit); ok && fl.Body != nil {
+				nestedFuncs = append(nestedFuncs, nestedFuncTask{body: fl.Body, activeCallbacks: nil})
+			}
+			return false
 		case *ast.FuncLit:
 			if isCgoWrapperFuncLit(stmt) {
 				return true
 			}
 			if stmt.Body != nil {
-				nestedFuncs = append(nestedFuncs, stmt.Body)
+				if cbCtx, ok := scopedCallbackLits[stmt]; ok {
+					nextCBs := append(append([]*scopedCallbackCtx(nil), activeCallbacks...), cbCtx)
+					nestedFuncs = append(nestedFuncs, nestedFuncTask{body: stmt.Body, activeCallbacks: nextCBs})
+				} else {
+					nestedFuncs = append(nestedFuncs, nestedFuncTask{body: stmt.Body, activeCallbacks: nil})
+				}
 			}
 			return false
 		case *ast.ExprStmt:
@@ -179,6 +231,16 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 						}
 					}
 
+					// Check escape of scoped callback view into an outer-scope (non-global) variable.
+					if currentCB != nil {
+						targetObj := assignTargetRootObj(pass, lhs)
+						if targetObj != nil && !pkgVars[targetObj] && isOutsideNode(targetObj.Pos(), currentCB.funcLit) {
+							if viewObj := matchScopedEscapeExpr(pass, rhs, bufViews, scopedViews); viewObj != nil {
+								pass.Reportf(stmt.Pos(), "R16: Rust buffer slice view %s from Buffer.%s callback escapes callback scope; copy bytes instead", viewObj.Name(), currentCB.methodName)
+							}
+						}
+					}
+
 					if lhsObj == nil {
 						continue
 					}
@@ -192,14 +254,15 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 					if isGoPointerExpr(pass, rhs, goPtrVars) {
 						goPtrVars[lhsObj] = true
 					}
-					// Track Rust buffer views: view := buf.Bytes() or unsafe.Slice(cPtr, n)
-					if bufObj := matchBufferBytesCall(pass, rhs); bufObj != nil {
+					// Track Rust buffer views: view := buf.Bytes(), unsafe.Slice(cPtr, n), or derived slice/pointer.
+					if bufObj := matchBufferBytesCall(pass, unwrapViewWrapper(pass, rhs)); bufObj != nil {
 						bufViews[lhsObj] = bufObj
 					} else if !isInternalFFI && isUnsafeSliceFromC(pass, rhs, cMemPtrs) {
 						bufViews[lhsObj] = nil
-					} else if srcObj := rootIdentObject(pass, rhs); srcObj != nil {
-						if owner, isView := bufViews[srcObj]; isView {
-							bufViews[lhsObj] = owner
+					} else if srcObj, ok := derivedBufViewSource(pass, rhs, bufViews); ok {
+						bufViews[lhsObj] = bufViews[srcObj]
+						if scopedViews[srcObj] {
+							scopedViews[lhsObj] = true
 						}
 					}
 				}
@@ -220,17 +283,26 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 				if isGoPointerExpr(pass, rhs, goPtrVars) {
 					goPtrVars[lhsObj] = true
 				}
-				if bufObj := matchBufferBytesCall(pass, rhs); bufObj != nil {
+				if bufObj := matchBufferBytesCall(pass, unwrapViewWrapper(pass, rhs)); bufObj != nil {
 					bufViews[lhsObj] = bufObj
 				} else if !isInternalFFI && isUnsafeSliceFromC(pass, rhs, cMemPtrs) {
 					bufViews[lhsObj] = nil
-				} else if srcObj := rootIdentObject(pass, rhs); srcObj != nil {
-					if owner, isView := bufViews[srcObj]; isView {
-						bufViews[lhsObj] = owner
+				} else if srcObj, ok := derivedBufViewSource(pass, rhs, bufViews); ok {
+					bufViews[lhsObj] = bufViews[srcObj]
+					if scopedViews[srcObj] {
+						scopedViews[lhsObj] = true
 					}
 				}
 			}
 		case *ast.CallExpr:
+			// Check re-entrant deadlock calls inside Buffer.Read/Write/View callbacks.
+			if len(activeCallbacks) > 0 {
+				checkReentrantCallbackCall(pass, stmt, owners, activeCallbacks)
+			}
+			// Register Buffer.Read/Write/View callback literals for scoped analysis.
+			if cbCtx := matchScopedBufferCallbackCall(pass, stmt); cbCtx != nil {
+				scopedCallbackLits[cbCtx.funcLit] = cbCtx
+			}
 			// Check C.<export>(...) calls for R6 pointer-passing violations.
 			if cName := cCallName(pass, stmt); cName != "" && exportSet[cName] {
 				for _, arg := range stmt.Args {
@@ -273,10 +345,10 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 
 	// --- Pass 3: Report R16 escaping unsafe.Slice views derived from Rust buffers ---
 	if len(bufViews) > 0 {
-		// 3a. Escaping via package-level variable assignment when buffer is freed.
+		// 3a. Escaping via package-level variable assignment when buffer is freed or view is callback-scoped.
 		for viewObj, owner := range bufViews {
 			if storePos, stored := globalStoredObjs[viewObj]; stored {
-				if owner == nil || freedBufs[owner] {
+				if owner == nil || freedBufs[owner] || scopedViews[viewObj] {
 					pass.Reportf(storePos, "R16: Rust buffer slice view %s escapes into package-level variable past its owning Buffer scope", viewObj.Name())
 				}
 			}
@@ -290,7 +362,9 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 			case *ast.ReturnStmt:
 				for _, res := range stmt.Results {
 					if viewObj, owner, ok := matchBufViewExpr(pass, res, bufViews); ok {
-						if owner != nil && freedBufs[owner] {
+						if scopedViews[viewObj] {
+							pass.Reportf(res.Pos(), "R16: Rust buffer slice view %s escapes Buffer callback scope; copy bytes before returning", viewObj.Name())
+						} else if owner != nil && freedBufs[owner] {
 							pass.Reportf(res.Pos(), "R16: Rust buffer slice view %s returned after Buffer.Free/defer Free; copy bytes before freeing", viewObj.Name())
 						} else if owner == nil && !isInternalFFI {
 							pass.Reportf(res.Pos(), "R16: unsafe.Slice view %s over Rust memory escapes function without owning Buffer", viewObj.Name())
@@ -299,7 +373,7 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 				}
 			case *ast.SendStmt:
 				if viewObj, owner, ok := matchBufViewExpr(pass, stmt.Value, bufViews); ok {
-					if owner == nil || freedBufs[owner] {
+					if owner == nil || freedBufs[owner] || scopedViews[viewObj] {
 						pass.Reportf(stmt.Pos(), "R16: Rust buffer slice view %s sent over channel may outlive owning Buffer.Free", viewObj.Name())
 					}
 				}
@@ -311,7 +385,7 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 						return true
 					}
 					if obj := identObject(pass, id); obj != nil && obj.Pos() < stmt.Pos() {
-						if owner, isView := bufViews[obj]; isView && (owner == nil || (owner.Pos() < stmt.Pos() && freedBufs[owner])) {
+						if owner, isView := bufViews[obj]; isView && (owner == nil || scopedViews[obj] || (owner.Pos() < stmt.Pos() && freedBufs[owner])) {
 							pass.Reportf(id.Pos(), "R16: Rust buffer slice view %s captured by goroutine may outlive owning Buffer.Free", obj.Name())
 							return false
 						}
@@ -353,9 +427,9 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 		}
 	}
 
-	// Analyze nested function literals in their own independent scope.
+	// Analyze nested function literals in their own scope (carrying active callback locks if scoped).
 	for _, nested := range nestedFuncs {
-		checkBlockR6R16(pass, nested, exportSet, pkgVars, isInternalFFI)
+		checkBlockR6R16(pass, nested.body, exportSet, pkgVars, isInternalFFI, owners, nested.activeCallbacks)
 	}
 }
 
@@ -436,8 +510,8 @@ func rootIdentObject(pass *analysis.Pass, expr ast.Expr) types.Object {
 			}
 			return nil
 		case *ast.CallExpr:
-			// Unwrap unsafe.Pointer(x) or type conversions like (*C.uint8_t)(x).
-			if len(e.Args) == 1 && isConversionOrUnsafePtr(pass, e) {
+			// Unwrap unsafe.Pointer(x), unsafe.SliceData(x), or type conversions like (*C.uint8_t)(x).
+			if len(e.Args) == 1 && (isConversionOrUnsafePtr(pass, e) || isUnsafeSliceDataCall(pass, e)) {
 				expr = e.Args[0]
 				continue
 			}
@@ -449,36 +523,263 @@ func rootIdentObject(pass *analysis.Pass, expr ast.Expr) types.Object {
 	return nil
 }
 
+func isUnsafeSliceDataCall(pass *analysis.Pass, call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "SliceData" {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	if pass.TypesInfo != nil {
+		if pkgName, ok := pass.TypesInfo.Uses[id].(*types.PkgName); ok && pkgName.Imported() != nil {
+			return pkgName.Imported().Path() == "unsafe"
+		}
+	}
+	return id.Name == "unsafe"
+}
+
+func unwrapViewWrapper(pass *analysis.Pass, expr ast.Expr) ast.Expr {
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.SliceExpr:
+			expr = e.X
+		case *ast.UnaryExpr:
+			if e.Op == token.AND {
+				if idx, ok := e.X.(*ast.IndexExpr); ok {
+					expr = idx.X
+					continue
+				}
+				expr = e.X
+				continue
+			}
+			return expr
+		case *ast.CallExpr:
+			if len(e.Args) == 1 && (isConversionOrUnsafePtr(pass, e) || isUnsafeSliceDataCall(pass, e)) {
+				expr = e.Args[0]
+				continue
+			}
+			return expr
+		default:
+			return expr
+		}
+	}
+	return expr
+}
+
+// derivedBufViewSource reports whether rhs is a slice or pointer expression
+// derived from an existing bufViews variable (excluding scalar byte indexing
+// like `b := view[0]`).
+func derivedBufViewSource(pass *analysis.Pass, rhs ast.Expr, bufViews map[types.Object]types.Object) (types.Object, bool) {
+	if _, isIndex := rhs.(*ast.IndexExpr); isIndex {
+		return nil, false
+	}
+	inner := unwrapViewWrapper(pass, rhs)
+	if _, isIndex := inner.(*ast.IndexExpr); isIndex {
+		return nil, false
+	}
+	if srcObj := identObject(pass, inner); srcObj != nil {
+		if _, isView := bufViews[srcObj]; isView {
+			return srcObj, true
+		}
+	}
+	return nil, false
+}
+
+func assignTargetRootObj(pass *analysis.Pass, lhs ast.Expr) types.Object {
+	for lhs != nil {
+		switch e := lhs.(type) {
+		case *ast.Ident:
+			return identObject(pass, e)
+		case *ast.ParenExpr:
+			lhs = e.X
+		case *ast.SelectorExpr:
+			lhs = e.X
+		case *ast.IndexExpr:
+			lhs = e.X
+		case *ast.StarExpr:
+			lhs = e.X
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func isOutsideNode(pos token.Pos, node ast.Node) bool {
+	if !pos.IsValid() || node == nil {
+		return false
+	}
+	return pos < node.Pos() || pos > node.End()
+}
+
+func matchScopedEscapeExpr(pass *analysis.Pass, rhs ast.Expr, bufViews map[types.Object]types.Object, scopedViews map[types.Object]bool) types.Object {
+	if viewObj, _, ok := matchBufViewExpr(pass, rhs, bufViews); ok && scopedViews[viewObj] {
+		return viewObj
+	}
+	// Check `outer = append(outer, p)` (appending slice header into [][]byte),
+	// while allowing `outer = append(outer, p...)` which copies bytes.
+	if call, ok := rhs.(*ast.CallExpr); ok && !call.Ellipsis.IsValid() {
+		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "append" && len(call.Args) >= 2 {
+			for _, arg := range call.Args[1:] {
+				if viewObj, _, ok := matchBufViewExpr(pass, arg, bufViews); ok && scopedViews[viewObj] {
+					return viewObj
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func matchScopedBufferCallbackCall(pass *analysis.Pass, call *ast.CallExpr) *scopedCallbackCtx {
+	if len(call.Args) != 1 {
+		return nil
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	switch sel.Sel.Name {
+	case "Read", "Write", "View":
+	default:
+		return nil
+	}
+	if pass.TypesInfo == nil {
+		return nil
+	}
+	recvType := pass.TypesInfo.TypeOf(sel.X)
+	if recvType == nil || !isBufferType(recvType) {
+		return nil
+	}
+	cbLit, ok := call.Args[0].(*ast.FuncLit)
+	if !ok || cbLit.Body == nil {
+		return nil
+	}
+	var paramObj types.Object
+	if cbLit.Type != nil && cbLit.Type.Params != nil && len(cbLit.Type.Params.List) >= 1 && len(cbLit.Type.Params.List[0].Names) >= 1 {
+		name := cbLit.Type.Params.List[0].Names[0]
+		if name.Name != "_" {
+			paramObj = identObject(pass, name)
+		}
+	}
+	return &scopedCallbackCtx{
+		bufObj:     rootIdentObject(pass, sel.X),
+		methodName: sel.Sel.Name,
+		funcLit:    cbLit,
+		paramObj:   paramObj,
+	}
+}
+
+func checkReentrantCallbackCall(pass *analysis.Pass, call *ast.CallExpr, owners *bufferOwners, activeCallbacks []*scopedCallbackCtx) {
+	if call == nil || pass.TypesInfo == nil || len(activeCallbacks) == 0 {
+		return
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return
+	}
+	recvType := pass.TypesInfo.TypeOf(sel.X)
+	if recvType == nil {
+		return
+	}
+	method := sel.Sel.Name
+	if isBufferType(recvType) {
+		switch method {
+		case "Free", "Read", "Write", "View", "Seal":
+			recvObj := rootIdentObject(pass, sel.X)
+			if recvObj == nil {
+				return
+			}
+			for _, cb := range slices.Backward(activeCallbacks) {
+				if cb.bufObj != nil && cb.bufObj == recvObj {
+					pass.Reportf(call.Pos(), "R16: re-entrant %s.%s() inside Buffer.%s callback will deadlock", recvObj.Name(), method, cb.methodName)
+					return
+				}
+			}
+		}
+		return
+	}
+	if isHandleType(recvType) {
+		if method == "Close" || method == "CloseContext" {
+			for _, cb := range slices.Backward(activeCallbacks) {
+				switch owners.relation(pass, cb.bufObj, sel.X) {
+				case ownerSame:
+					pass.Reportf(call.Pos(), "R16: re-entrant Handle.%s() inside Buffer.%s callback will deadlock", method, cb.methodName)
+					return
+				case ownerUnknown:
+					pass.Reportf(call.Pos(), "R16: re-entrant Handle.%s() inside Buffer.%s callback will deadlock if that handle owns the buffer", method, cb.methodName)
+					return
+				}
+			}
+		}
+	}
+}
+
 func isConversionOrUnsafePtr(pass *analysis.Pass, call *ast.CallExpr) bool {
 	if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
 		if id, ok := sel.X.(*ast.Ident); ok && id.Name == "unsafe" && sel.Sel.Name == "Pointer" {
 			return true
 		}
 	}
+	if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "string" {
+		// string(b) copies bytes into a new Go string; it does not alias Rust memory.
+		return false
+	}
 	if pass.TypesInfo != nil {
 		if tv, ok := pass.TypesInfo.Types[call.Fun]; ok && tv.IsType() {
+			if basic, ok := tv.Type.Underlying().(*types.Basic); ok && basic.Kind() == types.String {
+				return false
+			}
 			return true
 		}
 	}
 	return false
 }
 
-// isBufferType reports whether t is a Gusset Buffer type (has both Bytes() []byte and Free() error).
+// isBufferType reports whether t is a Gusset Buffer type (has Free() and at least one of Bytes/Read/Write/View).
 func isBufferType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
 	ms := types.NewMethodSet(t)
-	hasBytes, hasFree := false, false
+	hasView, hasFree := false, false
 	for i := 0; i < ms.Len(); i++ {
 		name := ms.At(i).Obj().Name()
-		if name == "Bytes" {
-			hasBytes = true
-		} else if name == "Free" {
+		switch name {
+		case "Bytes", "Read", "Write", "View":
+			hasView = true
+		case "Free":
 			hasFree = true
 		}
 	}
-	return hasBytes && hasFree
+	return hasView && hasFree
+}
+
+// isHandleType reports whether t is a Gusset Handle type: it has Close and an
+// operation that returns a Gusset Buffer. Close and Submit alone describe any
+// worker pool.
+func isHandleType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	ms := types.NewMethodSet(t)
+	hasClose, hasBufferOp := false, false
+	for i := 0; i < ms.Len(); i++ {
+		m := ms.At(i)
+		switch m.Obj().Name() {
+		case "Close":
+			hasClose = true
+		case "NewBuffer", "CallBuffer", "WaitBuffer":
+			sig, ok := m.Type().(*types.Signature)
+			if ok && sig.Results().Len() > 0 && isBufferType(sig.Results().At(0).Type()) {
+				hasBufferOp = true
+			}
+		}
+	}
+	return hasClose && hasBufferOp
 }
 
 func matchBufferBytesCall(pass *analysis.Pass, expr ast.Expr) types.Object {
@@ -528,7 +829,11 @@ func matchBufViewExpr(pass *analysis.Pass, expr ast.Expr, bufViews map[types.Obj
 }
 
 func isDerivedFromBufView(pass *analysis.Pass, expr ast.Expr, bufViews map[types.Object]types.Object) bool {
-	if obj := rootIdentObject(pass, expr); obj != nil {
+	inner := unwrapViewWrapper(pass, expr)
+	if matchBufferBytesCall(pass, inner) != nil {
+		return true
+	}
+	if obj := rootIdentObject(pass, inner); obj != nil {
 		if _, ok := bufViews[obj]; ok {
 			return true
 		}
