@@ -1280,3 +1280,40 @@ func TestScanModuleFlag(t *testing.T) {
 		t.Fatalf("-scan-module + -exports: exit %d, want 2", code)
 	}
 }
+
+func TestFailClosedOnUnreadableSiblingCFile(t *testing.T) {
+	mod := t.TempDir()
+	write(t, mod, "go.mod", "module example.com/unreadablec\n\ngo 1.27\n")
+	ffi := filepath.Join(mod, "internal", "ffi")
+	if err := os.MkdirAll(ffi, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, ffi, "exports.txt", "gusset_a\n")
+	write(t, ffi, "ffi.go", `package ffi
+/*
+#cgo noescape gusset_a
+#cgo nocallback gusset_a
+*/
+import "C"
+func A() { C.gusset_a() }
+`)
+	// A dangling symlink is a non-directory .c entry whose os.ReadFile fails
+	// regardless of UID (including root).
+	brokenC := filepath.Join(ffi, "broken.c")
+	if err := os.Symlink(filepath.Join(ffi, "does_not_exist.c"), brokenC); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := checkDirectives(buildContext(nil), ffi, []string{"gusset_a"}); err == nil {
+		t.Fatalf("checkDirectives (R5) passed silently on unreadable sibling C file %s", brokenC)
+	}
+	if _, err := checkAllocatorSymmetry(mod); err == nil {
+		t.Fatalf("checkAllocatorSymmetry (R4) passed silently on unreadable sibling C file %s", brokenC)
+	}
+
+	var stdout, stderr strings.Builder
+	if code := run(ffi, &stdout, &stderr); code != 1 {
+		t.Fatalf("run() on unreadable sibling C file: exit %d, want 1; stdout:\n%s\nstderr:\n%s",
+			code, stdout.String(), stderr.String())
+	}
+}
