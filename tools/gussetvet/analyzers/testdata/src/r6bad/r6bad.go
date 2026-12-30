@@ -203,3 +203,42 @@ func CleanScopedCallbacks(b *FakeBuffer) ([]byte, string, byte) {
 	})
 	return copied, str, b0
 }
+
+func BadCloseOwningHandle(h *FakeHandle) error {
+	b, err := h.NewBuffer(8)
+	if err != nil {
+		return err
+	}
+	defer b.Free()
+	same := h
+	return b.View(func(p []byte) error {
+		return same.Close() // want `R16: re-entrant Handle\.Close\(\) inside Buffer\.View callback will deadlock$`
+	})
+}
+
+func BadCloseUnknownHandle(h *FakeHandle, b *FakeBuffer) error {
+	return b.View(func(p []byte) error {
+		return h.Close() // want `R16: re-entrant Handle\.Close\(\) inside Buffer\.View callback will deadlock if that handle owns the buffer`
+	})
+}
+
+func GoodCloseUnrelatedHandle(h, other *FakeHandle) error {
+	b, err := h.NewBuffer(8)
+	if err != nil {
+		return err
+	}
+	defer b.Free()
+	return b.View(func(p []byte) error {
+		return other.Close()
+	})
+}
+
+type pool struct{}
+
+func (p *pool) Submit(ctx context.Context, job func()) error { return nil }
+func (p *pool) Close() error                                 { return nil }
+func (p *pool) CloseContext(ctx context.Context) error       { return nil }
+
+func GoodClosePoolInCallback(p *pool, b *FakeBuffer) error {
+	return b.Read(func([]byte) error { return p.Close() })
+}

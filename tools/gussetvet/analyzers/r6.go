@@ -58,6 +58,8 @@ func runR6(pass *analysis.Pass) (any, error) {
 	// so the root gusset package can wrap them in *Buffer.
 	isInternalFFI := pass.Pkg != nil && (pass.Pkg.Name() == "ffi" || strings.HasSuffix(pass.Pkg.Path(), "/internal/ffi"))
 
+	owners := collectBufferOwners(pass)
+
 	for _, f := range pass.Files {
 		fname := filepath.Clean(pass.Fset.Position(f.Package).Filename)
 		if CrossFreeAllowed(fname) {
@@ -68,7 +70,7 @@ func runR6(pass *analysis.Pass) (any, error) {
 			if !ok || fd.Body == nil {
 				continue
 			}
-			checkBlockR6R16(pass, fd.Body, exportSet, pkgVars, isInternalFFI, nil)
+			checkBlockR6R16(pass, fd.Body, exportSet, pkgVars, isInternalFFI, owners, nil)
 		}
 	}
 	return nil, nil
@@ -86,7 +88,7 @@ type nestedFuncTask struct {
 	activeCallbacks []*scopedCallbackCtx
 }
 
-func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[string]bool, pkgVars map[types.Object]bool, isInternalFFI bool, activeCallbacks []*scopedCallbackCtx) {
+func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[string]bool, pkgVars map[types.Object]bool, isInternalFFI bool, owners *bufferOwners, activeCallbacks []*scopedCallbackCtx) {
 	// --- Pass 1: Collect facts about variables in this function/closure scope ---
 	// cMemPtrs: variables holding pointers returned by C calls (e.g. C.malloc, C.gusset_buf_alloc).
 	cMemPtrs := make(map[types.Object]bool)
@@ -155,7 +157,7 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 		case *ast.DeferStmt:
 			// Direct `defer buf.Free()` or `defer func() { buf.Free() }()`.
 			if len(activeCallbacks) > 0 {
-				checkReentrantCallbackCall(pass, stmt.Call, activeCallbacks)
+				checkReentrantCallbackCall(pass, stmt.Call, owners, activeCallbacks)
 			}
 			if bufObj := matchBufferFreeCall(pass, stmt.Call); bufObj != nil {
 				freedBufs[bufObj] = true
@@ -163,7 +165,7 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 				ast.Inspect(fl.Body, func(inner ast.Node) bool {
 					if call, ok := inner.(*ast.CallExpr); ok {
 						if len(activeCallbacks) > 0 {
-							checkReentrantCallbackCall(pass, call, activeCallbacks)
+							checkReentrantCallbackCall(pass, call, owners, activeCallbacks)
 						}
 						if bufObj := matchBufferFreeCall(pass, call); bufObj != nil {
 							freedBufs[bufObj] = true
@@ -295,7 +297,7 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 		case *ast.CallExpr:
 			// Check re-entrant deadlock calls inside Buffer.Read/Write/View callbacks.
 			if len(activeCallbacks) > 0 {
-				checkReentrantCallbackCall(pass, stmt, activeCallbacks)
+				checkReentrantCallbackCall(pass, stmt, owners, activeCallbacks)
 			}
 			// Register Buffer.Read/Write/View callback literals for scoped analysis.
 			if cbCtx := matchScopedBufferCallbackCall(pass, stmt); cbCtx != nil {
@@ -427,7 +429,7 @@ func checkBlockR6R16(pass *analysis.Pass, body *ast.BlockStmt, exportSet map[str
 
 	// Analyze nested function literals in their own scope (carrying active callback locks if scoped).
 	for _, nested := range nestedFuncs {
-		checkBlockR6R16(pass, nested.body, exportSet, pkgVars, isInternalFFI, nested.activeCallbacks)
+		checkBlockR6R16(pass, nested.body, exportSet, pkgVars, isInternalFFI, owners, nested.activeCallbacks)
 	}
 }
 
@@ -671,7 +673,7 @@ func matchScopedBufferCallbackCall(pass *analysis.Pass, call *ast.CallExpr) *sco
 	}
 }
 
-func checkReentrantCallbackCall(pass *analysis.Pass, call *ast.CallExpr, activeCallbacks []*scopedCallbackCtx) {
+func checkReentrantCallbackCall(pass *analysis.Pass, call *ast.CallExpr, owners *bufferOwners, activeCallbacks []*scopedCallbackCtx) {
 	if call == nil || pass.TypesInfo == nil || len(activeCallbacks) == 0 {
 		return
 	}
@@ -702,8 +704,16 @@ func checkReentrantCallbackCall(pass *analysis.Pass, call *ast.CallExpr, activeC
 	}
 	if isHandleType(recvType) {
 		if method == "Close" || method == "CloseContext" {
-			cb := activeCallbacks[len(activeCallbacks)-1]
-			pass.Reportf(call.Pos(), "R16: re-entrant Handle.%s() inside Buffer.%s callback will deadlock", method, cb.methodName)
+			for _, cb := range slices.Backward(activeCallbacks) {
+				switch owners.relation(pass, cb.bufObj, sel.X) {
+				case ownerSame:
+					pass.Reportf(call.Pos(), "R16: re-entrant Handle.%s() inside Buffer.%s callback will deadlock", method, cb.methodName)
+					return
+				case ownerUnknown:
+					pass.Reportf(call.Pos(), "R16: re-entrant Handle.%s() inside Buffer.%s callback will deadlock if that handle owns the buffer", method, cb.methodName)
+					return
+				}
+			}
 		}
 	}
 }
@@ -748,22 +758,28 @@ func isBufferType(t types.Type) bool {
 	return hasView && hasFree
 }
 
-// isHandleType reports whether t is a Gusset Handle type (has Close and at least one Handle operation).
+// isHandleType reports whether t is a Gusset Handle type: it has Close and an
+// operation that returns a Gusset Buffer. Close and Submit alone describe any
+// worker pool.
 func isHandleType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
 	ms := types.NewMethodSet(t)
-	hasClose, hasOp := false, false
+	hasClose, hasBufferOp := false, false
 	for i := 0; i < ms.Len(); i++ {
-		switch ms.At(i).Obj().Name() {
+		m := ms.At(i)
+		switch m.Obj().Name() {
 		case "Close":
 			hasClose = true
-		case "NewBuffer", "CallBuffer", "WaitBuffer", "Submit", "CloseContext":
-			hasOp = true
+		case "NewBuffer", "CallBuffer", "WaitBuffer":
+			sig, ok := m.Type().(*types.Signature)
+			if ok && sig.Results().Len() > 0 && isBufferType(sig.Results().At(0).Type()) {
+				hasBufferOp = true
+			}
 		}
 	}
-	return hasClose && hasOp
+	return hasClose && hasBufferOp
 }
 
 func matchBufferBytesCall(pass *analysis.Pass, expr ast.Expr) types.Object {
