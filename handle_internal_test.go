@@ -1381,6 +1381,8 @@ func TestCallRegistersWaiterWithTicket(t *testing.T) {
 				}
 			}
 			s.mu.Unlock()
+			// With one P this loop would otherwise starve the callers.
+			runtime.Gosched()
 		}
 	}
 	if unregistered > 0 {
