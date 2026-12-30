@@ -41,6 +41,7 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 - **`gussetvet` catches three R4/R5 violations it passed (`tools/gussetvet`):** a `#cgo noescape` or `nocallback` line commented out inside a `/* */` preamble, directives above an import group of several specs (cmd/cgo ignores both), and `free`, `realloc` or a trampoline in a sibling header or C++ file. It read only `.c` files. An adopter's module may now report code it did not before.
 - **`gussetvet` as a `go vet` tool now applies R5 to every C call, as the command line does, and the buffer and ticket checks cover the whole module (`tools/gussetvet`).** It checked only the shim's own exports before, so a module gated on it may report code it did not.
 - **`gussetseal -stage` no longer deletes its input when a symlink leads to it inside the staging directory (`tools/gussetseal/strip.go`).** It refuses, as it already did for a plain path.
+- **`gussetseal` on Linux keeps common symbols global when it seals with `llvm-objcopy` (`tools/gussetseal/main.go`).** They became local before, and a program linked against the sealed archive could crash. A symbol that is both a COMDAT group name and a common no longer fails the seal with "multiple redefinition".
 - **`cigate lint` runs the tool binary whose version it checked, not another build earlier on `PATH` (`tools/ci/cigate/lint.go`).** `make lint` and CI were not affected.
 - **Rust buffers are freed when `Take` or `BufAlloc` refuses the pointer or length it was given (`internal/ffi/ffi.go`).**
 
