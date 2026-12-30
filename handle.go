@@ -41,6 +41,21 @@ type pendingObservation struct {
 	completedAt time.Time
 }
 
+// handleMutex wraps sync.Mutex with an optional test-only lock hook.
+// In production onLock is nil, costing one predicted-not-taken atomic pointer
+// load and zero allocations.
+type handleMutex struct {
+	sync.Mutex
+	onLock atomic.Pointer[func()]
+}
+
+func (m *handleMutex) Lock() {
+	if fn := m.onLock.Load(); fn != nil {
+		(*fn)()
+	}
+	m.Mutex.Lock()
+}
+
 // handleState owns the active Gusset runtime session resources (I4).
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
@@ -81,7 +96,7 @@ type handleState struct {
 	// drainErr is why drainPipe stopped, when it stopped with the handle
 	// still open. Stored before drainExited; see closedErr.
 	drainErr atomic.Pointer[drainExitError]
-	mu       sync.Mutex
+	mu       handleMutex
 	cgoMu    sync.RWMutex
 	// pending maps a ticket to its waiter's channel. deliver, and drainPipe's
 	// exit when it sends "handle closed", set the entry to nil as they send;
@@ -130,6 +145,14 @@ type handleState struct {
 	hasInFlightIDs   atomic.Bool
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
+	// uncollectedCount mirrors len(completed) under mu so submitPrepared can
+	// fast-path the maxUncollected check without acquiring mu when no submitter
+	// is parked waiting on uncollectedCh.
+	uncollectedCount atomic.Int32
+	// uncollectedWaiters counts submitters currently parked on maxUncollected
+	// backpressure so admitted submitters only lock mu to pass on wakeups when
+	// waiters exist.
+	uncollectedWaiters atomic.Int32
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
 	// stopCh is closed once as soon as the handle is closed or poisoned, waking
