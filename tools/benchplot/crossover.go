@@ -56,9 +56,9 @@ func renderCostTable(tm map[string][]benchfile.Sample, works []workPoint, parall
 	type col struct{ label, arm string }
 	cols := []col{{"cgo", "RawCgo"}, {"Gusset", "Gusset"}}
 	ratioHeader := "ratio"
-	if hasPure, hasSem, hasIPC := has("PureGo"), has("SemCgo"), has("IsolateIPC"); hasPure || hasSem || hasIPC {
-		// Five transports in one row: spell out which two the ratio is of, and
-		// use the names the prose defines.
+	if hasPure, hasSem, hasDirect, hasIPC := has("PureGo"), has("SemCgo"), has("DirectIPC"), has("IsolateIPC"); hasPure || hasSem || hasDirect || hasIPC {
+		// Multiple transports in one row: spell out which two the ratio is of,
+		// and use the names the prose defines.
 		ratioHeader = "Gusset/RawCgo"
 		cols = nil
 		if hasPure {
@@ -69,6 +69,9 @@ func renderCostTable(tm map[string][]benchfile.Sample, works []workPoint, parall
 			cols = append(cols, col{"SemCgo", "SemCgo"})
 		}
 		cols = append(cols, col{"Gusset", "Gusset"})
+		if hasDirect {
+			cols = append(cols, col{"DirectIPC", "DirectIPC"})
+		}
 		if hasIPC {
 			cols = append(cols, col{"IsolateIPC", "IsolateIPC"})
 		}
@@ -158,6 +161,7 @@ func repetitions(tm map[string][]benchfile.Sample, works []workPoint) (lo, hi in
 	for _, opt := range []string{
 		"BenchmarkCrossoverSerial/PureGo/", "BenchmarkCrossoverParallel/PureGo/",
 		"BenchmarkCrossoverSerial/SemCgo/", "BenchmarkCrossoverParallel/SemCgo/",
+		"BenchmarkCrossoverSerial/DirectIPC/", "BenchmarkCrossoverParallel/DirectIPC/",
 		"BenchmarkCrossoverSerial/IsolateIPC/", "BenchmarkCrossoverParallel/IsolateIPC/",
 	} {
 		if hasTransport(tm, opt, works) {
@@ -296,4 +300,71 @@ func joinAnd(items []string) string {
 		return items[0]
 	}
 	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
+}
+
+// renderPayloadTable renders the 64 B to 1 MiB payload scaling table comparing
+// in-process Gusset, ipc shared-memory Buffer calls, and pipe-copied
+// internal/isolate calls, with medians, 95% CIs, (min–max) spread, and a 1 MiB
+// Go-heap B/op summary line.
+func renderPayloadTable(shm, pipe map[string][]benchfile.Sample) string {
+	sizes := []struct{ label, frag string }{
+		{"64 B", "64B"},
+		{"4 KiB", "4KiB"},
+		{"64 KiB", "64KiB"},
+		{"256 KiB", "256KiB"},
+		{"1 MiB", "1MiB"},
+	}
+	type col struct {
+		label  string
+		prefix string
+		m      map[string][]benchfile.Sample
+	}
+	cols := []col{
+		{"Gusset (in-process)", "BenchmarkInProcPayloadScaling/", shm},
+		{"`ipc` SHM (`CallBuffer`, reuse)", "BenchmarkProcCallBufferPayloadScaling/", shm},
+		{"`ipc` SHM (`NewBuffer`+`CallBuffer`)", "BenchmarkProcAllocCallBufferPayloadScaling/", shm},
+		{"`ipc` SHM (`Submit`+`WaitBuffer`)", "BenchmarkProcSubmitWaitBufferPayloadScaling/", shm},
+	}
+	if pipe != nil {
+		cols = append(cols, col{"`internal/isolate` (pipe copy)", "BenchmarkProcCallPayloadScaling/", pipe})
+	}
+
+	var b strings.Builder
+	b.WriteString("| payload |")
+	for _, c := range cols {
+		fmt.Fprintf(&b, " %s |", c.label)
+	}
+	b.WriteString("\n| --- |" + strings.Repeat(" ---: |", len(cols)) + "\n")
+
+	var flagged []highSpreadNote
+	for _, sz := range sizes {
+		b.WriteString("| " + sz.label + " |")
+		for _, c := range cols {
+			name := c.prefix + sz.frag
+			st := mustStats(c.m, name, "ns/op")
+			if st.isHighSpread() {
+				flagged = append(flagged, highSpreadNote{name: name, stats: st})
+			}
+			b.WriteString(" " + fmtDurCISpread(st, mustSummarize(c.m, name, "ns/op")) + " |")
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString(renderHighSpreadNote(flagged))
+
+	var heapParts []string
+	if v, ok := median(shm["BenchmarkInProcPayloadScaling/1MiB"], "B/op"); ok {
+		heapParts = append(heapParts, fmt.Sprintf("**%.0f B/op** for in-process Gusset", v))
+	}
+	if v, ok := median(shm["BenchmarkProcCallBufferPayloadScaling/1MiB"], "B/op"); ok {
+		heapParts = append(heapParts, fmt.Sprintf("**%.0f B/op** for `ipc` SHM `CallBuffer`", v))
+	}
+	if pipe != nil {
+		if v, ok := median(pipe["BenchmarkProcCallPayloadScaling/1MiB"], "B/op"); ok {
+			heapParts = append(heapParts, fmt.Sprintf("**%.0f B/op** for pipe-copied `internal/isolate`", v))
+		}
+	}
+	if len(heapParts) > 0 {
+		fmt.Fprintf(&b, "\nAt 1 MiB, median host Go-heap allocation per call is %s.\n", andList(heapParts))
+	}
+	return b.String()
 }

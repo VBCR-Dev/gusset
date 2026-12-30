@@ -19,16 +19,20 @@ type platformData struct {
 	parallel    string // the parallel columns' label, "18 goroutines"
 	costCaption string
 
-	raw, sem, gus  map[string][]benchfile.Sample // sem is nil when not recorded
-	concs          []int
-	scalingCaption string
+	raw, sem, gus, oop map[string][]benchfile.Sample // sem and oop are nil when not recorded
+	concs              []int
+	scalingCaption     string
+
+	shmPayload     map[string][]benchfile.Sample // nil when not recorded
+	pipePayload    map[string][]benchfile.Sample // nil when not recorded
+	payloadCaption string
 
 	transportFile, scalingFile *benchfile.File
 }
 
 // baselines reports whether any transport beyond raw cgo and Gusset is present.
 func (p platformData) baselines() bool {
-	for _, arm := range []string{"PureGo", "SemCgo", "IsolateIPC"} {
+	for _, arm := range []string{"PureGo", "SemCgo", "DirectIPC", "IsolateIPC"} {
 		if hasTransport(p.tm, "BenchmarkCrossoverSerial/"+arm+"/", p.works) {
 			return true
 		}
@@ -84,9 +88,23 @@ func loadPlatform(dir, name string) platformData {
 		p.sem = f.ByName
 	}
 	scaling = append(scaling, gus)
+	if f := optionalFile(dir, "scaling-directipc-*.txt"); f != nil {
+		scaling = append(scaling, f)
+		p.oop = f.ByName
+	}
 	p.raw, p.gus = p.scalingFile.ByName, gus.ByName
 	p.concs = discoverConcurrencies(p.raw)
 	p.scalingCaption = mustCaption(name, scaling...)
+
+	if shmF := optionalFile(dir, "shm-payload-*.txt"); shmF != nil {
+		p.shmPayload = shmF.ByName
+		payloadFiles := []*benchfile.File{shmF}
+		if pipeF := optionalFile(dir, "pipe-payload-*.txt"); pipeF != nil {
+			p.pipePayload = pipeF.ByName
+			payloadFiles = append(payloadFiles, pipeF)
+		}
+		p.payloadCaption = mustCaption(name, payloadFiles...)
+	}
 	return p
 }
 

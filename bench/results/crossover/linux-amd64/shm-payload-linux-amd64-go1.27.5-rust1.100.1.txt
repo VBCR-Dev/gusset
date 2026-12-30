@@ -1,0 +1,159 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-30T03:32:23Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: . ./ipc
+# gusset-bench-commit: 8597d12e7714173d9c542b9e81ceefe4fec17828
+# gusset-bench-commit-modified: 13
+# gusset-bench-arms: BenchmarkProcCallBufferPayloadScaling BenchmarkProcAllocCallBufferPayloadScaling BenchmarkProcSubmitWaitBufferPayloadScaling BenchmarkInProcPayloadScaling
+# gusset-bench-benchtime: 200ms
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.01
+# gusset-bench-cpu-idle-after: 99.75
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/ipc
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkProcCallBufferPayloadScaling/64B-4         	     871	    310001 ns/op	   0.21 MB/s	    1384 B/op	      17 allocs/op
+BenchmarkProcCallBufferPayloadScaling/64B-4         	     884	    309966 ns/op	   0.21 MB/s	    1384 B/op	      17 allocs/op
+BenchmarkProcCallBufferPayloadScaling/64B-4         	     938	    327571 ns/op	   0.20 MB/s	    1384 B/op	      17 allocs/op
+BenchmarkProcCallBufferPayloadScaling/64B-4         	     877	    265018 ns/op	   0.24 MB/s	    1384 B/op	      17 allocs/op
+BenchmarkProcCallBufferPayloadScaling/64B-4         	     738	    277803 ns/op	   0.23 MB/s	    1386 B/op	      17 allocs/op
+BenchmarkProcCallBufferPayloadScaling/64B-4         	     901	    289537 ns/op	   0.22 MB/s	    1385 B/op	      17 allocs/op
+BenchmarkProcCallBufferPayloadScaling/4KiB-4        	     583	    357976 ns/op	  11.44 MB/s	   21363 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/4KiB-4        	     672	    341054 ns/op	  12.01 MB/s	   21361 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/4KiB-4        	     712	    398096 ns/op	  10.29 MB/s	   21360 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/4KiB-4        	     624	    331329 ns/op	  12.36 MB/s	   21364 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/4KiB-4        	     740	    363030 ns/op	  11.28 MB/s	   21363 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/4KiB-4        	     657	    355519 ns/op	  11.52 MB/s	   21364 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/64KiB-4       	     350	    825100 ns/op	  79.43 MB/s	    1897 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/64KiB-4       	     285	    711180 ns/op	  92.15 MB/s	    1884 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/64KiB-4       	     325	    726812 ns/op	  90.17 MB/s	    1864 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/64KiB-4       	     337	    769634 ns/op	  85.15 MB/s	    1864 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/64KiB-4       	     331	    761366 ns/op	  86.08 MB/s	    1899 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/64KiB-4       	     326	    649810 ns/op	 100.85 MB/s	    1864 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/256KiB-4      	     183	   1297188 ns/op	 202.09 MB/s	    1927 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/256KiB-4      	     178	   1347659 ns/op	 194.52 MB/s	    1929 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/256KiB-4      	     205	   1257403 ns/op	 208.48 MB/s	    1864 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/256KiB-4      	     198	   1163322 ns/op	 225.34 MB/s	    1864 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/256KiB-4      	     205	   1287871 ns/op	 203.55 MB/s	    1864 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/256KiB-4      	     208	   1169625 ns/op	 224.13 MB/s	    1864 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/1MiB-4        	      32	   6640684 ns/op	 157.90 MB/s	    2048 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/1MiB-4        	      70	   5331261 ns/op	 196.68 MB/s	    1948 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/1MiB-4        	      42	   4795598 ns/op	 218.65 MB/s	    2004 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/1MiB-4        	      55	   5269196 ns/op	 199.00 MB/s	    1981 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/1MiB-4        	      38	   6263752 ns/op	 167.40 MB/s	    2171 B/op	      25 allocs/op
+BenchmarkProcCallBufferPayloadScaling/1MiB-4        	      37	   5618842 ns/op	 186.62 MB/s	    2180 B/op	      25 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/ipc	10.850s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/ipc
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkProcAllocCallBufferPayloadScaling/64B-4         	     468	    516424 ns/op	   0.12 MB/s	    1895 B/op	      27 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/64B-4         	     444	    494541 ns/op	   0.13 MB/s	    1903 B/op	      28 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/64B-4         	     502	    467629 ns/op	   0.14 MB/s	    1905 B/op	      28 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/64B-4         	     578	    442940 ns/op	   0.14 MB/s	    1902 B/op	      28 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/64B-4         	     552	    458316 ns/op	   0.14 MB/s	    1903 B/op	      28 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/64B-4         	     526	    453469 ns/op	   0.14 MB/s	    1900 B/op	      28 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/4KiB-4        	     448	    497838 ns/op	   8.23 MB/s	   21880 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/4KiB-4        	     525	    506089 ns/op	   8.09 MB/s	   21884 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/4KiB-4        	     464	    517165 ns/op	   7.92 MB/s	   21880 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/4KiB-4        	     474	    510477 ns/op	   8.02 MB/s	   21887 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/4KiB-4        	     477	    538232 ns/op	   7.61 MB/s	   21888 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/4KiB-4        	     470	    502938 ns/op	   8.14 MB/s	   21899 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/64KiB-4       	     253	    931802 ns/op	  70.33 MB/s	    2450 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/64KiB-4       	     241	    915476 ns/op	  71.59 MB/s	    2407 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/64KiB-4       	     247	    945506 ns/op	  69.31 MB/s	    2382 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/64KiB-4       	     284	    929949 ns/op	  70.47 MB/s	    2437 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/64KiB-4       	     264	   1112268 ns/op	  58.92 MB/s	    2382 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/64KiB-4       	     237	    999503 ns/op	  65.57 MB/s	    2430 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/256KiB-4      	     130	   1775707 ns/op	 147.63 MB/s	    2388 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/256KiB-4      	     129	   1813754 ns/op	 144.53 MB/s	    2388 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/256KiB-4      	     130	   1876445 ns/op	 139.70 MB/s	    2480 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/256KiB-4      	     132	   1698403 ns/op	 154.35 MB/s	    2388 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/256KiB-4      	     133	   1596168 ns/op	 164.23 MB/s	    2388 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/256KiB-4      	     141	   1797218 ns/op	 145.86 MB/s	    2429 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/1MiB-4        	      28	   7588192 ns/op	 138.19 MB/s	    2432 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/1MiB-4        	      28	   8240989 ns/op	 127.24 MB/s	    2432 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/1MiB-4        	      34	   6344690 ns/op	 165.27 MB/s	    2602 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/1MiB-4        	      48	   7635651 ns/op	 137.33 MB/s	    2659 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/1MiB-4        	      36	   7474545 ns/op	 140.29 MB/s	    2586 B/op	      36 allocs/op
+BenchmarkProcAllocCallBufferPayloadScaling/1MiB-4        	      39	   6938184 ns/op	 151.13 MB/s	    2724 B/op	      36 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/ipc	10.003s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/ipc
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkProcSubmitWaitBufferPayloadScaling/64B-4         	     867	    309206 ns/op	   0.21 MB/s	    1387 B/op	      17 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/64B-4         	     897	    288564 ns/op	   0.22 MB/s	    1385 B/op	      17 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/64B-4         	     697	    307833 ns/op	   0.21 MB/s	    1387 B/op	      17 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/64B-4         	     862	    278260 ns/op	   0.23 MB/s	    1385 B/op	      17 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/64B-4         	     859	    296981 ns/op	   0.22 MB/s	    1385 B/op	      17 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/64B-4         	     721	    289192 ns/op	   0.22 MB/s	    1385 B/op	      17 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/4KiB-4        	     703	    330530 ns/op	  12.39 MB/s	   21364 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/4KiB-4        	     660	    353484 ns/op	  11.59 MB/s	   21365 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/4KiB-4        	     746	    350811 ns/op	  11.68 MB/s	   21366 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/4KiB-4        	     625	    386460 ns/op	  10.60 MB/s	   21363 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/4KiB-4        	     746	    358349 ns/op	  11.43 MB/s	   21364 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/4KiB-4        	     673	    329657 ns/op	  12.43 MB/s	   21369 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/64KiB-4       	     352	    761593 ns/op	  86.05 MB/s	    1916 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/64KiB-4       	     312	    665031 ns/op	  98.55 MB/s	    1904 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/64KiB-4       	     336	    662055 ns/op	  98.99 MB/s	    1867 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/64KiB-4       	     339	 163243322 ns/op	   0.40 MB/s	    1900 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/64KiB-4       	     382	    680183 ns/op	  96.35 MB/s	    1883 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/64KiB-4       	     334	    750247 ns/op	  87.35 MB/s	    1867 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/256KiB-4      	     211	   1272089 ns/op	 206.07 MB/s	    1952 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/256KiB-4      	     190	   1242577 ns/op	 210.97 MB/s	    1961 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/256KiB-4      	     201	   1282070 ns/op	 204.47 MB/s	    1869 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/256KiB-4      	     196	   1192965 ns/op	 219.74 MB/s	    1929 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/256KiB-4      	     205	   1139096 ns/op	 230.13 MB/s	    1869 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/256KiB-4      	     210	   1158227 ns/op	 226.33 MB/s	    1952 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/1MiB-4        	      43	   7231097 ns/op	 145.01 MB/s	    1891 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/1MiB-4        	      36	   6170420 ns/op	 169.94 MB/s	    2057 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/1MiB-4        	      55	   7368584 ns/op	 142.30 MB/s	    2096 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/1MiB-4        	      46	   6634384 ns/op	 158.05 MB/s	    2141 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/1MiB-4        	      36	   6587098 ns/op	 159.19 MB/s	    2073 B/op	      25 allocs/op
+BenchmarkProcSubmitWaitBufferPayloadScaling/1MiB-4        	      31	   6693711 ns/op	 156.65 MB/s	    2258 B/op	      25 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/ipc	65.303s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/ipc
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkInProcPayloadScaling/64B-4         	   48771	      4467 ns/op	  14.33 MB/s	     160 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/64B-4         	   55632	      5902 ns/op	  10.84 MB/s	     160 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/64B-4         	   57135	      5006 ns/op	  12.78 MB/s	     160 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/64B-4         	   48616	      4872 ns/op	  13.14 MB/s	     160 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/64B-4         	   48930	      5795 ns/op	  11.04 MB/s	     160 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/64B-4         	   57283	      5185 ns/op	  12.34 MB/s	     160 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/4KiB-4        	   21880	     10628 ns/op	 385.38 MB/s	    4192 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/4KiB-4        	   21129	     10474 ns/op	 391.06 MB/s	    4192 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/4KiB-4        	   20834	     10344 ns/op	 395.99 MB/s	    4192 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/4KiB-4        	   21055	     10829 ns/op	 378.23 MB/s	    4192 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/4KiB-4        	   20451	     10498 ns/op	 390.17 MB/s	    4192 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/4KiB-4        	   26806	     12929 ns/op	 316.81 MB/s	    4192 B/op	       2 allocs/op
+BenchmarkInProcPayloadScaling/64KiB-4       	   15552	     18200 ns/op	3600.96 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/64KiB-4       	   14672	     16323 ns/op	4015.03 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/64KiB-4       	   12139	     17509 ns/op	3743.05 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/64KiB-4       	   11428	     23423 ns/op	2797.94 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/64KiB-4       	   14868	     15065 ns/op	4350.10 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/64KiB-4       	   14557	     13775 ns/op	4757.52 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/256KiB-4      	    6276	     43372 ns/op	6044.13 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/256KiB-4      	    3045	     70130 ns/op	3737.97 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/256KiB-4      	    5604	     37888 ns/op	6918.90 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/256KiB-4      	    5557	     36250 ns/op	7231.55 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/256KiB-4      	    6614	     35000 ns/op	7489.83 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/256KiB-4      	    5233	     43570 ns/op	6016.62 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/1MiB-4        	     998	    285128 ns/op	3677.56 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/1MiB-4        	     890	    286672 ns/op	3657.76 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/1MiB-4        	    1146	    297748 ns/op	3521.69 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/1MiB-4        	    1006	    258324 ns/op	4059.15 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/1MiB-4        	     819	    335009 ns/op	3129.99 MB/s	     136 B/op	       3 allocs/op
+BenchmarkInProcPayloadScaling/1MiB-4        	     679	    317917 ns/op	3298.27 MB/s	     136 B/op	       3 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/ipc	12.718s
