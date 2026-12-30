@@ -295,7 +295,7 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 		fmt.Fprintln(stderr, "gussetvet: WARNING: CGO_ENABLED=0 narrows analysis coverage; files requiring the cgo build tag are excluded")
 	}
 
-	var violations []string
+	var violations []finding
 	var roots []string
 	seenRoots := make(map[string]bool)
 	rootExports := make(map[string]map[string]bool)
@@ -409,7 +409,7 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 			fmt.Fprintf(stderr, "gussetvet: %v\n", err)
 			return exitFailed
 		}
-		violations = append(violations, pkgViolations...)
+		violations = appendFindings(violations, "", pkgViolations)
 	}
 
 	// Module-wide checks:
@@ -458,7 +458,7 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 				fmt.Fprintf(stderr, "gussetvet: %v\n", err)
 				return exitFailed
 			}
-			violations = append(violations, modViolations...)
+			violations = appendFindings(violations, root, modViolations)
 		}
 
 		crossFree, err := checkAllocatorSymmetry(root)
@@ -466,14 +466,14 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 			fmt.Fprintf(stderr, "gussetvet: R4 scan failed: %v\n", err)
 			return exitFailed
 		}
-		violations = append(violations, crossFree...)
+		violations = appendFindings(violations, root, crossFree)
 
 		callbacks, err := checkNoCallbacks(root)
 		if err != nil {
 			fmt.Fprintf(stderr, "gussetvet: R5 callback scan failed: %v\n", err)
 			return exitFailed
 		}
-		violations = append(violations, callbacks...)
+		violations = appendFindings(violations, root, callbacks)
 	}
 
 	violations = dedupViolations(violations)
@@ -481,7 +481,7 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 	if len(violations) > 0 {
 		fmt.Fprintln(stderr, "gussetvet: violations found:")
 		for _, v := range violations {
-			fmt.Fprintf(stderr, "  - %s\n", v)
+			fmt.Fprintf(stderr, "  - %s\n", v.text)
 		}
 		return exitFindings
 	}
@@ -498,12 +498,27 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 	return exitClean
 }
 
-// dedupViolations removes duplicate findings when both a go/analysis pass on a
-// compiled target package and the module-wide uncompiled R4/R5 scan report the
-// same file:line violation.
-func dedupViolations(in []string) []string {
+// finding is one report line and the directory its file path is relative to;
+// an empty base means the current directory.
+type finding struct {
+	base string
+	text string
+}
+
+func appendFindings(dst []finding, base string, texts []string) []finding {
+	for _, text := range texts {
+		dst = append(dst, finding{base: base, text: text})
+	}
+	return dst
+}
+
+// dedupViolations removes a finding reported by both a go/analysis pass on a
+// target package and the module-wide scan. Findings match only when the
+// resolved file, the line and the message all agree, so files with the same
+// name in different packages stay apart.
+func dedupViolations(in []finding) []finding {
 	seen := make(map[string]bool, len(in))
-	out := make([]string, 0, len(in))
+	out := make([]finding, 0, len(in))
 	for _, v := range in {
 		key := violationDedupKey(v)
 		if seen[key] {
@@ -515,21 +530,18 @@ func dedupViolations(in []string) []string {
 	return out
 }
 
-func violationDedupKey(v string) string {
-	// Normalize `<path>:<line>: <msg>` to `<base>:<line>: <msg>` so absolute
-	// paths from go/analysis and relative paths from module scans match.
-	colon1 := strings.IndexByte(v, ':')
-	if colon1 <= 0 {
-		return v
+func violationDedupKey(v finding) string {
+	path, rest, ok := strings.Cut(v.text, ":")
+	if !ok {
+		return v.text
 	}
-	rest := v[colon1+1:]
-	colon2 := strings.IndexByte(rest, ':')
-	if colon2 <= 0 {
-		return v
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(v.base, path)
 	}
-	linePart := rest[:colon2]
-	msgPart := rest[colon2+1:]
-	return filepath.Base(v[:colon1]) + ":" + linePart + ":" + msgPart
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	return path + ":" + rest
 }
 
 func makeExportSet(exports []string) map[string]bool {
@@ -726,7 +738,7 @@ func checkAllocatorSymmetry(root string) ([]string, error) {
 		}
 		for _, ref := range unit.AllocRefs {
 			add(fmt.Sprintf(
-				"%s:%d: R4: %s in C file; Rust memory is released only by its own *_free export",
+				"%s:%d: R4: %s in C code; Rust memory is released only by its own *_free export",
 				rel, ref.Line, ref.Symbol))
 		}
 		return nil

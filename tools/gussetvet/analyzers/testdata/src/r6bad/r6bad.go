@@ -189,6 +189,21 @@ func BadCallbackDeferFreeDeadlock(b *FakeBuffer) {
 	})
 }
 
+func GoodCallbackOtherElement(bs []*FakeBuffer, i, j int) {
+	_ = bs[0].Read(func(p []byte) error {
+		return bs[1].Write(func(q []byte) error { copy(q, p); return nil })
+	})
+	_ = bs[i].Read(func(p []byte) error {
+		return bs[j].Write(func(q []byte) error { copy(q, p); return nil })
+	})
+}
+
+func BadCallbackSameElement(bs []*FakeBuffer) {
+	_ = bs[0].Read(func(p []byte) error {
+		return bs[0].Free() // want `R16: re-entrant bs\.Free\(\) inside Buffer\.Read callback will deadlock`
+	})
+}
+
 func CleanScopedCallbacks(b *FakeBuffer) ([]byte, string, byte) {
 	var copied []byte
 	var str string

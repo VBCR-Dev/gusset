@@ -78,6 +78,7 @@ func runR6(pass *analysis.Pass) (any, error) {
 
 type scopedCallbackCtx struct {
 	bufObj     types.Object
+	bufExpr    ast.Expr
 	methodName string
 	funcLit    *ast.FuncLit
 	paramObj   types.Object
@@ -667,9 +668,42 @@ func matchScopedBufferCallbackCall(pass *analysis.Pass, call *ast.CallExpr) *sco
 	}
 	return &scopedCallbackCtx{
 		bufObj:     rootIdentObject(pass, sel.X),
+		bufExpr:    sel.X,
 		methodName: sel.Sel.Name,
 		funcLit:    cbLit,
 		paramObj:   paramObj,
+	}
+}
+
+// sameBufferExpr reports whether two receivers with the same root variable name
+// the same buffer. Elements of a slice, array or map match only when both use
+// the same constant indexes: bs[0] and bs[1], or bs[i] and bs[j], may be
+// separate buffers that do not deadlock.
+func sameBufferExpr(pass *analysis.Pass, a, b ast.Expr) bool {
+	aIdx, bIdx := indexedReceiver(a), indexedReceiver(b)
+	if aIdx == nil || bIdx == nil {
+		return aIdx == bIdx
+	}
+	av, bv := pass.TypesInfo.Types[aIdx.Index].Value, pass.TypesInfo.Types[bIdx.Index].Value
+	return av != nil && bv != nil && av.ExactString() == bv.ExactString() && sameBufferExpr(pass, aIdx.X, bIdx.X)
+}
+
+// indexedReceiver returns the index expression behind &, * and parentheses, or
+// nil when expr is not an element.
+func indexedReceiver(expr ast.Expr) *ast.IndexExpr {
+	for {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.UnaryExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			return e
+		default:
+			return nil
+		}
 	}
 }
 
@@ -694,7 +728,7 @@ func checkReentrantCallbackCall(pass *analysis.Pass, call *ast.CallExpr, owners 
 				return
 			}
 			for _, cb := range slices.Backward(activeCallbacks) {
-				if cb.bufObj != nil && cb.bufObj == recvObj {
+				if cb.bufObj != nil && cb.bufObj == recvObj && sameBufferExpr(pass, cb.bufExpr, sel.X) {
 					pass.Reportf(call.Pos(), "R16: re-entrant %s.%s() inside Buffer.%s callback will deadlock", recvObj.Name(), method, cb.methodName)
 					return
 				}
