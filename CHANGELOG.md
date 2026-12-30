@@ -54,6 +54,7 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 
 ### Changed
 
+- **The Linux x86-64 crossover, concurrency, thread-pressure and spin-policy recordings are new, on Go 1.27.5 and a different host (`bench/results/crossover/linux-amd64/`, R15).** Do not compare them with the Go 1.27.0 set they replace. `benchplot` now refuses a Linux recording from a dirty tree, and gives no address-space cost per thread for a transport that added fewer than three.
 - **The bench job also fails on a CPU time regression over 10% (`cpu-ns/op`), and `make alloc-gate` bounds B/op as well as allocs/op on more benchmarks (`tools/ci/benchgate`, `Makefile`).** `make bench-spin-policy` writes to the platform's own directory, `bench/results/crossover/linux-amd64/` on Linux x86-64.
 - **`gussetseal` on Linux looks for objcopy as `$OBJCOPY`, `llvm-objcopy`, the `llvm-tools` `rust-objcopy`, then the system `objcopy`.** It used `$OBJCOPY` or `objcopy` only. Set `OBJCOPY` to keep using GNU objcopy.
 - **Miri now runs the `Handle`, worker pool and FFI export tests: 138 of the 150 lib tests, with a floor of 130 in `matrix.yml` and `nightly.yml` (`pool/sys.rs`, `miri-reusable.yml`).** The nightly TSan job also plants a data race and fails if it is not reported.
