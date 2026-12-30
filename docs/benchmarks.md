@@ -122,6 +122,7 @@ samples per level, is the better evidence for the before/after comparison.
 | `ThreadPressure` | `bench/seed/go/crossover_test.go` | peak threads at 512 |
 | `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: not charted |
 | `SumSquares` (Go scalar, Go SIMD, GussetCopy, GussetZeroCopy) | `bench/simd_crossover_test.go` | generated tables in `docs/choosing.md` and `bench/results/linux-amd64-vm/README.md` (`simd-sse2.txt`, `simd-native.txt`, `simd-ring-multiversion.txt`) |
+| `SumSquares`, `SumSquaresParallel` (adds `RawCgo`, `SemCgo` and `GussetCopyIn`) | `bench/seed/go/simd_crossover_test.go` | generated tables in `docs/choosing.md` (`simd-cgo-*.txt`) |
 | `CompletionTransport` (ring against pipe) | `ring_internal_test.go` | generated table in `bench/results/linux-amd64-vm/README.md` (`completion-transport.txt`) |
 | `CallNoopBare`, `CallNoopTraced` | `handle_internal_test.go` | none: no committed results file |
 | `Plain`, `NoEscape` | `bench/seed/esc/esc_test.go` | none: no committed results file |

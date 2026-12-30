@@ -550,8 +550,9 @@ tag `goexperiment.simd`) run one kernel, sum of squares over bytes, across pure
 Go scalar, Go portable SIMD, zero-copy `RawCgo` and `SemCgo`, and Gusset, and
 check that they agree.
 
-Measured on a 4-vCPU Linux VM (`Intel(R) Xeon(R) CPU @ 2.30GHz`, AVX2), taking
-6 repetitions per arm through `bench/record.sh`. The raw certified files
+Each file holds 6 repetitions per arm, taken through `bench/record.sh` on a
+4-vCPU Linux VM. The hosts differ: compare rows within one table, and read the
+CPU from the provenance line under it. The raw certified files
 (`simd-ring-multiversion.txt`, `simd-native.txt`, `simd-sse2.txt`,
 `simd-copyin-linux-amd64-go1.27.0-rust1.100.1.txt`, and
 `simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt`) live under
@@ -600,99 +601,77 @@ At 1 MiB on this host, median throughput is **1.74 GB/s** for Go scalar, **3.15 
 
 | Input | Go scalar | Go SIMD | RawCgo | SemCgo | Gusset (copy) | Gusset (zero-copy) | Gusset (copy-in) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 256 B | 153.70 ns ± 5% | 97.53 ns ± 3% | 323.40 ns ± 9% | 436.90 ns ± 34% | 4.09 µs ± 20% | — (inline) | — (inline) |
-| 4000 B | 2.28 µs ± 2% | 1.30 µs ± 2% | 2.50 µs ± 9% | 2.50 µs ± 3% | 8.05 µs ± 11% | — (inline) | — (inline) |
-| 64 KiB | 37.14 µs ± 1% | 22.24 µs ± 5% | 42.31 µs ± 2% | 41.95 µs ± 5% | 85.06 µs ± 8% | 84.27 µs ± 11% | 101.58 µs ± 10% |
-| 1 MiB | 598.70 µs ± 1% | 357.42 µs ± 4% | 698.54 µs ± 1% | 704.01 µs ± 7% | 1.3 ms ± 4% | 1.1 ms ± 2% | 1.4 ms ± 2% |
+| 256 B | 145.75 ns ± 1% | 29.63 ns ± 3% | 46.34 ns ± 1% | 92.25 ns ± 1% | 3.14 µs ± 6% | — (inline) | — (inline) |
+| 4000 B | 2.20 µs ± 1% | 246.40 ns ± 1% | 177.60 ns ± 1% | 223.55 ns ± 1% | 3.81 µs ± 4% | — (inline) | — (inline) |
+| 64 KiB | 35.81 µs ± 0% | 3.66 µs ± 1% | 2.30 µs ± 1% | 2.40 µs ± 11% | 12.57 µs ± 4% | 5.21 µs ± 4% | 14.24 µs ± 6% |
+| 1 MiB | 579.03 µs ± 0% | 59.62 µs ± 1% | 36.43 µs ± 1% | 36.88 µs ± 1% | 309.60 µs ± 7% | 42.18 µs ± 3% | 457.31 µs ± 2% |
 
-At 1 MiB (serial), median throughput is **1.75 GB/s** (Go scalar), **2.93 GB/s** (Go SIMD), **1.50 GB/s** (RawCgo), **1.49 GB/s** (SemCgo), **0.81 GB/s** (Gusset copy), **0.95 GB/s** (Gusset zero-copy), and **0.74 GB/s** (Gusset copy-in).
+At 1 MiB (serial), median throughput is **1.81 GB/s** (Go scalar), **17.59 GB/s** (Go SIMD), **28.79 GB/s** (RawCgo), **28.43 GB/s** (SemCgo), **3.39 GB/s** (Gusset copy), **24.86 GB/s** (Gusset zero-copy), and **2.29 GB/s** (Gusset copy-in).
 
 **Serial 1 MiB CPU time and allocations.**
 
 | Transport | Wall time (ns/op) | CPU time (cpu-ns/op) | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| Go scalar | 598.70 µs ± 1% | 602.61 µs ± 1% | 0 | 0 |
-| Go SIMD | 357.42 µs ± 4% | 358.19 µs ± 5% | 0 | 0 |
-| RawCgo | 698.54 µs ± 1% | 763.90 µs ± 3% | 0 | 0 |
-| SemCgo | 704.01 µs ± 7% | 784.74 µs ± 6% | 0 | 0 |
-| Gusset (copy) | 1.3 ms ± 4% | 1.5 ms ± 5% | 8 | 1 |
-| Gusset (zero-copy) | 1.1 ms ± 2% | 1.3 ms ± 2% | 8 | 1 |
-| Gusset (copy-in) | 1.4 ms ± 2% | 1.7 ms ± 3% | 144 | 4 |
+| Go scalar | 579.03 µs ± 0% | 581.56 µs ± 0% | 0 | 0 |
+| Go SIMD | 59.62 µs ± 1% | 59.86 µs ± 1% | 0 | 0 |
+| RawCgo | 36.43 µs ± 1% | 41.54 µs ± 5% | 0 | 0 |
+| SemCgo | 36.88 µs ± 1% | 40.30 µs ± 4% | 0 | 0 |
+| Gusset (copy) | 309.60 µs ± 7% | 491.88 µs ± 4% | 8 | 1 |
+| Gusset (zero-copy) | 42.18 µs ± 3% | 124.17 µs ± 2% | 8 | 1 |
+| Gusset (copy-in) | 457.31 µs ± 2% | 641.91 µs ± 2% | 144 | 4 |
 
 **Parallel SIMD with zero-copy cgo baselines (all cores busy).** Medians and 95% confidence intervals from `bench/results/linux-amd64-vm/simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt` (`BenchmarkSumSquaresParallel`).
 
 | Input | Go scalar | Go SIMD | RawCgo | SemCgo | Gusset (copy) | Gusset (zero-copy) | Gusset (copy-in) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 256 B | 39.13 ns ± 1% | 24.05 ns ± 6% | 72.66 ns ± 4% | 335.10 ns ± 3% | 3.34 µs ± 9% | — (inline) | — (inline) |
-| 4000 B | 566.35 ns ± 2% | 321.00 ns ± 2% | 787.20 ns ± 8% | 884.35 ns ± 7% | 4.33 µs ± 9% | — (inline) | — (inline) |
-| 64 KiB | 9.39 µs ± 2% | 5.55 µs ± 5% | 13.83 µs ± 7% | 13.35 µs ± 4% | 21.33 µs ± 14% | 20.54 µs ± 14% | 32.11 µs ± 27% |
-| 1 MiB | 150.05 µs ± 2% | 87.63 µs ± 4% | 180.15 µs ± 3% | 183.04 µs ± 5% | 343.61 µs ± 1% | 266.59 µs ± 4% | 726.65 µs ± 33% |
+| 256 B | 36.89 ns ± 1% | 7.45 ns ± 1% | 14.93 ns ± 8% | 150.45 ns ± 3% | 2.31 µs ± 3% | — (inline) | — (inline) |
+| 4000 B | 548.90 ns ± 0% | 61.97 ns ± 1% | 55.36 ns ± 6% | 218.35 ns ± 2% | 3.72 µs ± 4% | — (inline) | — (inline) |
+| 64 KiB | 8.99 µs ± 1% | 926.80 ns ± 0% | 723.30 ns ± 2% | 746.05 ns ± 3% | 6.08 µs ± 4% | 2.37 µs ± 6% | 8.03 µs ± 18% |
+| 1 MiB | 144.76 µs ± 1% | 16.31 µs ± 4% | 12.28 µs ± 6% | 12.60 µs ± 2% | 97.59 µs ± 3% | 15.69 µs ± 9% | 197.18 µs ± 9% |
 
 **Parallel 1 MiB CPU time and allocations.**
 
 | Transport | Wall time (ns/op) | CPU time (cpu-ns/op) | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| Go scalar | 150.05 µs ± 2% | 596.27 µs ± 1% | 0 | 0 |
-| Go SIMD | 87.63 µs ± 4% | 349.07 µs ± 3% | 0 | 0 |
-| RawCgo | 180.15 µs ± 3% | 698.82 µs ± 3% | 0 | 0 |
-| SemCgo | 183.04 µs ± 5% | 709.00 µs ± 5% | 0 | 0 |
-| Gusset (copy) | 343.61 µs ± 1% | 1.2 ms ± 1% | 10 | 1 |
-| Gusset (zero-copy) | 266.59 µs ± 4% | 1.0 ms ± 3% | 10 | 1 |
-| Gusset (copy-in) | 726.65 µs ± 33% | 2.3 ms ± 35% | 148 | 4 |
+| Go scalar | 144.76 µs ± 1% | 577.88 µs ± 1% | 0 | 0 |
+| Go SIMD | 16.31 µs ± 4% | 65.16 µs ± 4% | 0 | 0 |
+| RawCgo | 12.28 µs ± 6% | 41.46 µs ± 5% | 0 | 0 |
+| SemCgo | 12.60 µs ± 2% | 42.89 µs ± 1% | 0 | 0 |
+| Gusset (copy) | 97.59 µs ± 3% | 302.50 µs ± 2% | 8 | 1 |
+| Gusset (zero-copy) | 15.69 µs ± 9% | 61.40 µs ± 8% | 8 | 1 |
+| Gusset (copy-in) | 197.18 µs ± 9% | 588.13 µs ± 6% | 146 | 4 |
 
 **Fastest arm when the input is a Go slice.** The arm with the lowest median, then every arm whose 95% confidence interval overlaps its. `Gusset (zero-copy)` is left out because its input is already in a Rust `Buffer`.
 
 | Input | Serial | Parallel |
 | --- | --- | --- |
 | 256 B | Go SIMD | Go SIMD |
-| 4000 B | Go SIMD | Go SIMD |
-| 64 KiB | Go SIMD | Go SIMD |
-| 1 MiB | Go SIMD | Go SIMD |
+| 4000 B | RawCgo | RawCgo |
+| 64 KiB | RawCgo | RawCgo, SemCgo |
+| 1 MiB | RawCgo, SemCgo | RawCgo, SemCgo |
 
-*Provenance: `simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt` — host `devbox` (Intel(R) Xeon(R) CPU @ 2.30GHz, linux/amd64), Go 1.27.5, Rust 1.100.1, recorded 2026-12-30.*
+*Provenance: `simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt` — host `vm` (Intel(R) Xeon(R) Processor @ 2.60GHz, linux/amd64), Go 1.27.5, Rust 1.100.1, recorded 2026-12-30.*
 <!-- BENCHPLOT-SIMD:END -->
 
-- **Strongest baseline for Go-owned slices: try Go SIMD first, then zero-copy
-  `RawCgo` / `SemCgo`.** When input bytes start in Go memory, `GoSIMD`
-  (`GOEXPERIMENT=simd`) is the fastest baseline at every size in the certified
-  `simd-cgo` recording: at 1 MiB it measures **357.42 µs ± 4%** (**2.93 GB/s**,
-  **358.19 µs ± 5%** CPU, 0 B/op, 0 allocs/op) serially and **87.63 µs ± 4%**
-  (**349.07 µs ± 3%** CPU, 0 B/op, 0 allocs/op, 0 `Δthreads`) in parallel.
-  Among FFI transports on Go-owned slices, zero-copy `RawCgo`
-  (**698.54 µs ± 1%** serial, **180.15 µs ± 3%** parallel; 0 B/op, 0 allocs/op)
-  and `SemCgo` (**704.01 µs ± 7%** serial, **183.04 µs ± 5%** parallel; 0 B/op,
-  0 allocs/op) both beat Gusset because they pass `&in[0]` directly with
-  `#cgo noescape` and `#cgo nocallback` and pay neither a `Buffer` copy nor
-  worker-pool handoff.
-- **Gusset loses on Go-owned slices and on CPU/allocation overhead.** On the same
-  1 MiB input in `simd-cgo`, `Gusset (copy)` runs at **1.3 ms ± 4%** serial
-  (**1.5 ms ± 5%** CPU, 8 B/op, 1 alloc/op) and **343.61 µs ± 1%** parallel
-  (**1.2 ms ± 1%** CPU, 10 B/op, 1 alloc/op), roughly **1.8×–1.9× slower** than
-  `RawCgo`/`SemCgo` and **3.6×–3.9× slower** than `GoSIMD`; `Gusset (copy-in)`
-  is slower still at **1.4 ms ± 2%** serial and **726.65 µs ± 33%** parallel
-  (144–148 B/op, 4 allocs/op). Even `Gusset (zero-copy)` trails `RawCgo` and
-  `GoSIMD` in this build (**1.1 ms ± 2%** serial, **266.59 µs ± 4%** parallel)
-  because `[profile.release]` enables `overflow-checks = true`, which blocks
-  LLVM auto-vectorization of `.sum()` in both `rs_sum_squares` and Gusset
-  diagnostic mode 10 (compare the earlier `simd-ring-multiversion.txt` recording
-  where `Gusset (zero-copy)` vectorized to **97.63 µs ± 3%** / **10.74 GB/s**).
-- **Noise floor and parallel thread growth.** Across 6 repetitions, 95%
-  confidence intervals stay within **± 1%–9%** for most serial and parallel
-  arms, widening to **± 20%–34%** at 256 B (`SemCgo`, `Gusset`) and
-  **± 27%–35%** on parallel `Gusset (copy-in)` at 64 KiB–1 MiB where per-call
-  `Buffer` allocation contends across workers. Under `b.RunParallel` at
-  `GOMAXPROCS=4`, all transports record **0 `Δthreads`** at 1 MiB because
-  concurrency matches the 4 vCPUs; thread-pool growth under oversubscribed
-  concurrency (`32`–`2048` callers) is measured in the `BenchmarkThreadScaling`
-  tables above.
-- **Zero-copy `Buffer` ownership changes the crossover when Rust vectorizes.**
-  When input bytes already live in a Rust-owned `Buffer` (`Gusset (zero-copy)`)
-  and the inner loop vectorizes cleanly (checking `ctx.check()` once per 4 KiB
-  chunk rather than per byte, without overflow checks in the hot fold; see
-  [adoption](adoption.md#4-use-the-handle)), the multiversioned Rust kernel
-  pulls well ahead of Go SIMD from 64 KiB upward (**8.10 µs ± 3%** vs
-  **20.37 µs ± 1%** at 64 KiB, **97.63 µs ± 3%** vs **332.43 µs ± 1%** at
-  1 MiB in `simd-ring-multiversion.txt`).
+- **For a Go-owned slice, compare against Go SIMD and zero-copy raw cgo.** The
+  "Fastest arm" table above names the winner per input size on its host. Go SIMD
+  crosses no boundary, so it is strongest on small inputs. `RawCgo` and `SemCgo`
+  pay one cgo call, pass `&in[0]` directly (`#cgo noescape`, `#cgo nocallback`)
+  and then run the Rust kernel at the widest vector width the CPU has.
+- **Gusset costs more than raw cgo on the same Go-owned slice.** It adds a copy
+  into a Rust `Buffer` and a hand-off to a worker. `Gusset (copy-in)` also
+  allocates and frees the `Buffer` on every call. What that buys is the panic
+  firewall, deadlines and a bounded thread count, not speed.
+- **Zero-copy `Buffer` ownership removes the copy.** When the input already lives
+  in a Rust-owned `Buffer`, compare the `Gusset (zero-copy)` column: only the
+  hand-off is left, and it matters less as the input grows. See
+  [adoption](adoption.md#4-use-the-handle).
+- **An overflow check in the hot loop undoes all of this.** With
+  `overflow-checks = true` in the release profile, as here, `.sum()` keeps the
+  Rust loop scalar whatever the target features are. Where a bound rules
+  overflow out, fold with `wrapping_add`, and check cancellation once per chunk.
+- **Thread growth is not in these tables.** `b.RunParallel` runs `GOMAXPROCS`
+  callers, which cannot show it. `BenchmarkThreadScaling` above measures it.
 - **Runtime multiversioning matches `-C target-cpu=native` without giving up
   portability.** Compare the `Baseline x86-64 (SSE2)`, `-C target-cpu=native`,
   and `Multiversioned (default)` columns in the generated table above: all three
@@ -705,10 +684,8 @@ At 1 MiB (serial), median throughput is **1.75 GB/s** (Go scalar), **2.93 GB/s**
 Run it yourself (verify parity first, then record through `bench/record.sh`):
 
 ```sh
-make build
-CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p ffibench --target-dir bench/seed/rs/target
+make build test-simd-parity
 GOEXPERIMENT=simd go test ./bench -run '^TestSIMDSumSquaresMatchesScalarAndRust$' -count=1
-GOEXPERIMENT=simd go -C bench/seed/go test -run '^TestSIMDSumSquaresCgoParity$' -count=1 .
 GOEXPERIMENT=simd RECORD_DIR=bench/seed/go RECORD_PKG=. bench/record.sh bench/results/linux-amd64-vm/simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt 250ms 6 \
   '^BenchmarkSumSquares$/^256B$' '^BenchmarkSumSquares$/^4000B$' '^BenchmarkSumSquares$/^65536B$' '^BenchmarkSumSquares$/^1048576B$' \
   '^BenchmarkSumSquaresParallel$/^256B$/^GoScalar$' '^BenchmarkSumSquaresParallel$/^256B$/^GoSIMD$' '^BenchmarkSumSquaresParallel$/^256B$/^RawCgo$' '^BenchmarkSumSquaresParallel$/^256B$/^SemCgo$' '^BenchmarkSumSquaresParallel$/^256B$/^Gusset$' \
@@ -725,7 +702,7 @@ make docs
 | Situation | Use instead |
 | --- | --- |
 | Per-call work under ~10 µs | Pure Go, or raw cgo |
-| A data-parallel kernel whose input starts in Go memory and stays below the copy-included SIMD crossover (see the generated SIMD table above) | Pure Go with `simd` (Go 1.27, `GOEXPERIMENT=simd`); see above |
+| A data-parallel kernel whose input starts in Go memory and stays below the copy-included SIMD crossover (see the generated SIMD table above) | Pure Go with `simd` (Go 1.27, `GOEXPERIMENT=simd`), or zero-copy raw cgo; see above |
 | Concurrency at or below `GOMAXPROCS` | Raw cgo |
 | Engine can segfault (`unsafe`, C libs, GPU) | A separate process |
 | You need Windows | Not Gusset — it will not compile |
