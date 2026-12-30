@@ -4,7 +4,7 @@
 use static_assertions::{assert_eq_align, assert_eq_size, const_assert_eq};
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use std::alloc::{AllocError, Allocator, Global, System};
 use std::ptr::NonNull;
@@ -344,8 +344,10 @@ pub fn counting_is_active() -> bool {
 }
 
 /// Number of per-thread batching slots in the static registry.
-/// Threads beyond this count fall back directly to global [`COUNTERS`].
+/// Threads beyond this count fall back directly to global [`BATCHED`] counters.
 const MAX_THREAD_SLOTS: usize = 64;
+
+const _: () = assert!(MAX_THREAD_SLOTS <= u64::BITS as usize);
 
 /// Flush threshold for pending live-byte delta (positive or negative) in a
 /// thread-local slot.
@@ -358,18 +360,18 @@ const COUNT_FLUSH_THRESHOLD: usize = 64;
 const SLOT_UNCLAIMED: usize = usize::MAX;
 const SLOT_FALLBACK: usize = usize::MAX - 1;
 
-/// Per-OS-thread write-combining slot for [`COUNTERS`].
+/// Per-OS-thread write-combining slot for [`BatchedCounters`].
 ///
 /// The owning thread updates `live_delta` via atomic `fetch_add`/`fetch_sub` on
 /// its own cache line (no cross-core contention in the common case) and
 /// `count_delta` via relaxed load/store (single-writer, monotonic). When a
-/// negative flush hits zero on global [`COUNTERS`], the cold underflow path may
+/// negative flush hits zero on global `counters`, the cold underflow path may
 /// atomically drain positive bytes from active slots so cross-thread alloc/free
 /// pairs never lose pending allocations to premature zero-saturation.
-/// Readers (`host_live_bytes`, `get_alloc_stats`) fold all `in_use` slots into
-/// the global totals so small allocations remain immediately visible.
+/// Readers (`host_live_bytes`, `get_alloc_stats`) fold only the slots whose bit
+/// is set in [`BatchedCounters::active_mask`] so snapshots scale with active
+/// threads instead of scanning all 64 padded cache lines.
 struct ThreadSlot {
-    in_use: AtomicBool,
     live_delta: AtomicIsize,
     count_delta: AtomicUsize,
 }
@@ -377,7 +379,6 @@ struct ThreadSlot {
 impl ThreadSlot {
     const fn new() -> Self {
         Self {
-            in_use: AtomicBool::new(false),
             live_delta: AtomicIsize::new(0),
             count_delta: AtomicUsize::new(0),
         }
@@ -389,41 +390,50 @@ impl ThreadSlot {
 /// private registries without colliding with parallel crate tests.
 struct BatchedCounters {
     counters: Counters,
+    /// Bit `i` is set while `slots[i]` is claimed by a live thread.
+    /// Padded onto its own cache line so readers (`snapshot`, `host_live_bytes`)
+    /// stay read-only in L1 during steady state and only touch occupied slots.
+    active_mask: Padded<AtomicU64>,
     slots: [Padded<ThreadSlot>; MAX_THREAD_SLOTS],
-    next_slot_hint: AtomicUsize,
 }
 
 impl BatchedCounters {
     const fn new() -> Self {
         Self {
             counters: Counters::new(),
+            active_mask: Padded::new(AtomicU64::new(0)),
             slots: [const { Padded::new(ThreadSlot::new()) }; MAX_THREAD_SLOTS],
-            next_slot_hint: AtomicUsize::new(0),
         }
     }
 
     #[cold]
     #[inline(never)]
     fn claim_slot(&self) -> Option<usize> {
-        let start = self.next_slot_hint.fetch_add(1, Ordering::Relaxed) % MAX_THREAD_SLOTS;
-        for offset in 0..MAX_THREAD_SLOTS {
-            let idx = (start + offset) % MAX_THREAD_SLOTS;
-            let slot = &self.slots[idx];
-            if slot
-                .in_use
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Some(idx);
+        let mut mask = self.active_mask.load(Ordering::Relaxed);
+        loop {
+            let free = !mask;
+            if free == 0 {
+                return None;
+            }
+            let idx = free.trailing_zeros() as usize;
+            let bit = 1u64 << idx;
+            match self.active_mask.compare_exchange_weak(
+                mask,
+                mask | bit,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(idx),
+                Err(actual) => mask = actual,
             }
         }
-        None
     }
 
     fn release_slot(&self, idx: usize) {
         let slot = &self.slots[idx];
         self.flush_slot(slot);
-        slot.in_use.store(false, Ordering::Release);
+        self.active_mask
+            .fetch_and(!(1u64 << idx), Ordering::Release);
     }
 
     /// Subtracts `size` from `self.counters`. If global `live` hits zero with
@@ -447,13 +457,11 @@ impl BatchedCounters {
     #[cold]
     #[inline(never)]
     fn drain_slots_for_deficit(&self, mut remainder: usize) {
-        for slot in &self.slots {
-            if remainder == 0 {
-                return;
-            }
-            if !slot.in_use.load(Ordering::Acquire) {
-                continue;
-            }
+        let mut mask = self.active_mask.load(Ordering::Acquire);
+        while mask != 0 && remainder != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot = &self.slots[idx];
             let mut current = slot.live_delta.load(Ordering::Relaxed);
             while current > 0 && remainder > 0 {
                 let take = (current as usize).min(remainder);
@@ -527,13 +535,15 @@ impl BatchedCounters {
     /// thread slots.
     #[inline]
     fn fold_slot_deltas(&self) -> (i128, usize) {
+        let mut mask = self.active_mask.load(Ordering::Acquire);
         let mut live_delta: i128 = 0;
         let mut count_delta: usize = 0;
-        for slot in &self.slots {
-            if slot.in_use.load(Ordering::Acquire) {
-                live_delta += slot.live_delta.load(Ordering::Relaxed) as i128;
-                count_delta = count_delta.saturating_add(slot.count_delta.load(Ordering::Relaxed));
-            }
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot = &self.slots[idx];
+            live_delta += slot.live_delta.load(Ordering::Relaxed) as i128;
+            count_delta = count_delta.saturating_add(slot.count_delta.load(Ordering::Relaxed));
         }
         (live_delta, count_delta)
     }
@@ -1978,8 +1988,9 @@ mod tests {
             }
         });
 
-        assert!(
-            !reg.slots[slot_idx].in_use.load(Ordering::Acquire),
+        assert_eq!(
+            reg.active_mask.load(Ordering::Acquire) & (1u64 << slot_idx),
+            0,
             "exiting thread must release its slot"
         );
         assert_eq!(
