@@ -470,3 +470,28 @@ func TestInspectCgo_FailsClosedOnRewrittenGoFileErrors(t *testing.T) {
 		}
 	})
 }
+
+// TestInspectCgo_LineDirectiveInPlainGoFile: a generated file whose //line names
+// a template that is not there is checked as itself, //export included.
+func TestInspectCgo_LineDirectiveInPlainGoFile(t *testing.T) {
+	for _, tmpl := range []string{"sub/tmpl.go", "gram.y"} {
+		t.Run(tmpl, func(t *testing.T) {
+			dir := t.TempDir()
+			gen := filepath.Join(dir, "gen.go")
+			src := fmt.Sprintf("//line %s:1\npackage p\n\n//export F\nfunc F() {}\n", tmpl)
+			writeFile(t, dir, "gen.go", src)
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, gen, src, parser.ParseComments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := analyzers.InspectCgo(&analysis.Pass{Fset: fset, Files: []*ast.File{f}})
+			if err != nil {
+				t.Fatalf("InspectCgo: %v", err)
+			}
+			if info.PkgDir != dir || len(info.ExportComments) != 1 {
+				t.Fatalf("PkgDir = %q, export comments = %+v; want %q and one comment", info.PkgDir, info.ExportComments, dir)
+			}
+		})
+	}
+}

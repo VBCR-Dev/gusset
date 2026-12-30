@@ -161,9 +161,11 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 		rawPos := pass.Fset.PositionFor(f.Package, false)
 		cleanRaw := filepath.Clean(rawPos.Filename)
 
-		origPath := resolveOriginalGoFile(pass.Fset, f)
-		if origPath == "" {
-			origPath = cleanRaw
+		// Only cmd/cgo's output stands in for another file. In any other file a
+		// //line directive names a generator's input, which need not exist.
+		origPath := cleanRaw
+		if isCgoGeneratedName(cleanRaw) {
+			origPath = resolveOriginalGoFile(pass.Fset, f)
 		}
 		if origPath == "" {
 			continue
