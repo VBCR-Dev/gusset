@@ -100,6 +100,7 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/adversarial:BenchmarkAdversarialPanicFirewall":       "Tier 1 adversarial stress benchmark (concurrent Rust panic containment, poisoning, and fresh handle recovery); excluded from PR CI and recorded via `make bench-adversarial`.",
 	"bench/adversarial:BenchmarkAdversarialLargePayload":        "Tier 1 adversarial stress benchmark (1 MiB to 64 MiB round-trip, mode 16, and chunked streaming transfers); excluded from PR CI and recorded via `make bench-adversarial`.",
 	"bench/adversarial:BenchmarkAdversarialMemLimitGC":          "Tier 1 adversarial stress benchmark (GOMEMLIMIT and AdviseMemoryLimit pacing under concurrent Go+Rust churn); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"internal/loadharness:BenchmarkSubprocessHelperProbe":       "unit-test subprocess probe invoked only by TestRunIsolatedBenchmark_DistinctPIDAndMetrics via RunIsolatedBenchmark; not a performance benchmark.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a

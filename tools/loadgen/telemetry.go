@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/loadharness"
 )
 
 const reportSchemaVersion = 1
@@ -66,16 +67,7 @@ type RunConfig struct {
 }
 
 // LatencySummary summarizes a fixed-memory histogram in nanoseconds.
-type LatencySummary struct {
-	Count uint64  `json:"count"`
-	Min   int64   `json:"min"`
-	Mean  float64 `json:"mean"`
-	P50   int64   `json:"p50"`
-	P95   int64   `json:"p95"`
-	P99   int64   `json:"p99"`
-	P999  int64   `json:"p999"`
-	Max   int64   `json:"max"`
-}
+type LatencySummary = loadharness.LatencySummary
 
 // RustStatsSample mirrors gusset.AllocStats.
 type RustStatsSample struct {

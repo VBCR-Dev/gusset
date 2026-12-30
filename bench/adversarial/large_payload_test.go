@@ -8,12 +8,13 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/loadharness"
 )
 
 // BenchmarkAdversarialLargePayload measures 1 MiB to 64 MiB round-trip,
-// Rust-allocated (mode 16), and chunked streaming transfers via NewBuffer,
-// Submit, and WaitBuffer. Reports throughput (MB/s via b.SetBytes), allocations,
-// and per-transfer latency percentiles.
+// pre-allocated round-trip, Rust-allocated (mode 16), and chunked streaming
+// transfers via NewBuffer, Submit, and WaitBuffer. Reports throughput (MB/s via
+// b.SetBytes), allocations, cpu-ns/op, and per-transfer latency percentiles.
 func BenchmarkAdversarialLargePayload(b *testing.B) {
 	sizes := []struct {
 		name  string
@@ -36,11 +37,12 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 			defer h.Close()
 
 			ctx := context.Background()
-			samples := make([]int64, 0, b.N)
+			hist := loadharness.NewHistogram()
 
-			b.SetBytes(int64(sz.bytes))
+			b.SetBytes(int64(2 * sz.bytes))
 			b.ReportAllocs()
 			b.ResetTimer()
+			cpuStart := loadharness.CPUTimeNS()
 			for i := 0; i < b.N; i++ {
 				start := time.Now()
 				inBuf, err := h.NewBuffer(sz.bytes)
@@ -69,10 +71,57 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 				}
 				_ = outBuf.Free()
 				_ = inBuf.Free()
-				samples = append(samples, time.Since(start).Nanoseconds())
+				hist.Record(time.Since(start).Nanoseconds())
 			}
 			b.StopTimer()
-			reportLatencyPercentiles(b, samples)
+			reportHistogramPercentiles(b, hist)
+			reportCPUTime(b, cpuStart)
+		})
+
+		b.Run("RoundTripPrealloc/"+sz.name, func(b *testing.B) {
+			h, err := gusset.Open(gusset.WithPoolSize(ps), gusset.WithDiagnosticEngine())
+			if err != nil {
+				b.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+
+			const sentinel byte = 0x5A
+			inBuf, err := h.NewBuffer(sz.bytes)
+			if err != nil {
+				b.Fatalf("NewBuffer(%d) failed: %v", sz.bytes, err)
+			}
+			defer inBuf.Free()
+			if err := fillEcho(inBuf, sentinel); err != nil {
+				b.Fatalf("Buffer.Write failed: %v", err)
+			}
+
+			ctx := context.Background()
+			hist := loadharness.NewHistogram()
+
+			b.SetBytes(int64(2 * sz.bytes))
+			b.ReportAllocs()
+			b.ResetTimer()
+			cpuStart := loadharness.CPUTimeNS()
+			for i := 0; i < b.N; i++ {
+				start := time.Now()
+				ticket, err := h.Submit(ctx, inBuf)
+				if err != nil {
+					b.Fatalf("Submit failed: %v", err)
+				}
+				outBuf, err := h.WaitBuffer(ctx, ticket)
+				if err != nil {
+					b.Fatalf("WaitBuffer failed: %v", err)
+				}
+				if n, tail, err := lengthAndTail(outBuf); err != nil || n != sz.bytes || tail != sentinel {
+					_ = outBuf.Free()
+					b.Fatalf("echo mismatch: got len %d tail=%#x (err=%v)", n, tail, err)
+				}
+				_ = outBuf.Free()
+				hist.Record(time.Since(start).Nanoseconds())
+			}
+			b.StopTimer()
+			reportHistogramPercentiles(b, hist)
+			reportCPUTime(b, cpuStart)
 		})
 
 		b.Run("Mode16Allocated/"+sz.name, func(b *testing.B) {
@@ -88,11 +137,12 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 			binary.LittleEndian.PutUint32(req[1:5], uint32(sz.bytes))
 			req[5] = 0x5A
 
-			samples := make([]int64, 0, b.N)
+			hist := loadharness.NewHistogram()
 
 			b.SetBytes(int64(sz.bytes))
 			b.ReportAllocs()
 			b.ResetTimer()
+			cpuStart := loadharness.CPUTimeNS()
 			for i := 0; i < b.N; i++ {
 				start := time.Now()
 				ticket, err := h.Submit(ctx, req)
@@ -108,10 +158,11 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 					b.Fatalf("mode 16 output length = %d, want %d (err=%v)", n, sz.bytes, err)
 				}
 				_ = outBuf.Free()
-				samples = append(samples, time.Since(start).Nanoseconds())
+				hist.Record(time.Since(start).Nanoseconds())
 			}
 			b.StopTimer()
-			reportLatencyPercentiles(b, samples)
+			reportHistogramPercentiles(b, hist)
+			reportCPUTime(b, cpuStart)
 		})
 
 		b.Run(fmt.Sprintf("ChunkedStream/%s", sz.name), func(b *testing.B) {
@@ -125,11 +176,12 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 			defer h.Close()
 
 			ctx := context.Background()
-			samples := make([]int64, 0, b.N)
+			hist := loadharness.NewHistogram()
 
-			b.SetBytes(int64(sz.bytes))
+			b.SetBytes(int64(2 * sz.bytes))
 			b.ReportAllocs()
 			b.ResetTimer()
+			cpuStart := loadharness.CPUTimeNS()
 			for i := 0; i < b.N; i++ {
 				start := time.Now()
 				for c := range chunks {
@@ -160,10 +212,11 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 					_ = outBuf.Free()
 					_ = inBuf.Free()
 				}
-				samples = append(samples, time.Since(start).Nanoseconds())
+				hist.Record(time.Since(start).Nanoseconds())
 			}
 			b.StopTimer()
-			reportLatencyPercentiles(b, samples)
+			reportHistogramPercentiles(b, hist)
+			reportCPUTime(b, cpuStart)
 		})
 	}
 }
