@@ -935,7 +935,8 @@ func walkC(root string, visit func(rel, absPath string) error) error {
 			}
 			return nil
 		}
-		if !analyzers.IsCSource(path) {
+		// go build ignores these names, and editors use them for lock files.
+		if !analyzers.IsCSource(path) || strings.HasPrefix(d.Name(), ".") || strings.HasPrefix(d.Name(), "_") {
 			return nil
 		}
 		rel, rerr := filepath.Rel(root, path)

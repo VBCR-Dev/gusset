@@ -1317,3 +1317,18 @@ func A() { C.gusset_a() }
 			code, stdout.String(), stderr.String())
 	}
 }
+
+// go build ignores files whose name starts with "." or "_". An Emacs lock file
+// is a dangling symlink of that kind and must not fail the R4 scan.
+func TestModuleScanIgnoresHiddenCFiles(t *testing.T) {
+	mod := t.TempDir()
+	write(t, mod, "go.mod", "module example.com/hiddenc\n\ngo 1.27\n")
+	write(t, mod, "a.go", "package hiddenc\n")
+	write(t, mod, "_draft.c", "#include <stdlib.h>\nvoid f(void *p) { free(p); }\n")
+	if err := os.Symlink("user@host.123:456", filepath.Join(mod, ".#shim.c")); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := checkAllocatorSymmetry(mod); err != nil || len(v) != 0 {
+		t.Fatalf("R4 scan = %v, %v; want no findings and no error", v, err)
+	}
+}
