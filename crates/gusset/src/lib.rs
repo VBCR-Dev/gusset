@@ -13,6 +13,11 @@
 //! Gusset is unix-only by construction (linux-gnu, linux-musl, macos darwin).
 
 #![cfg_attr(kani, feature(allocator_api))]
+// Clippy 1.100 evaluates `clippy::disallowed_macros` for `std::thread_local!`
+// at the crate root, ignoring module-level allows. Only `pool::engine`'s
+// read-through generation-stamped `EngineTable` cache uses `thread_local!`;
+// `ffi` and all other modules remain R7-free of thread-local state.
+#![allow(clippy::disallowed_macros)]
 #![deny(
     unsafe_code,
     unsafe_op_in_unsafe_fn,

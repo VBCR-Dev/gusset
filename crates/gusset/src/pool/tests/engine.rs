@@ -339,3 +339,247 @@ fn register_typed_engine_preserves_domain_code_and_rejects_duplicates() {
         libc::close(r);
     }
 }
+
+/// Steady-state `default_dispatch` calls must serve both opcode 0 and nonzero
+/// opcodes from the thread-local snapshot without reacquiring the global lock.
+#[test]
+fn default_dispatch_acquires_no_lock_after_warmup() {
+    use crate::header::JobContext;
+    use crate::pool::engine::dispatch_lock_acquisitions;
+    use crate::pool::{JobOutput, default_dispatch, set_engine_handler};
+
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    const OPCODE: u32 = 9320;
+    clear_engine_handlers();
+    set_engine_handler(|_ctx, input: &[u8]| Ok(input.to_vec()));
+    register_engine(OPCODE, |_ctx, input: &[u8]| Ok(input.to_vec())).must("register");
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let global_ctx = JobContext::new(CallHeader::default(), Arc::clone(&cancel));
+    let opcode_ctx = JobContext::new(
+        CallHeader {
+            reserved: OPCODE,
+            ..Default::default()
+        },
+        cancel,
+    );
+
+    // Warm up this thread's TLS cache once.
+    match default_dispatch(&global_ctx, b"warm").must("warm global") {
+        JobOutput::Bytes(b) => assert_eq!(b, b"warm"),
+        other => panic!("unexpected warm output: {other:?}"),
+    }
+
+    let before = dispatch_lock_acquisitions();
+    for _ in 0..256 {
+        match default_dispatch(&global_ctx, b"g").must("steady global") {
+            JobOutput::Bytes(b) => assert_eq!(b, b"g"),
+            other => panic!("unexpected global output: {other:?}"),
+        }
+        match default_dispatch(&opcode_ctx, b"o").must("steady opcode") {
+            JobOutput::Bytes(b) => assert_eq!(b, b"o"),
+            other => panic!("unexpected opcode output: {other:?}"),
+        }
+    }
+    let after = dispatch_lock_acquisitions();
+    assert_eq!(
+        after,
+        before,
+        "steady-state default_dispatch must not reacquire the global engine lock \
+         (saw {} acquisitions across 512 calls)",
+        after - before
+    );
+
+    // Also verify zero lock acquisitions on a real pool worker thread after warm-up.
+    clear_engine_handlers();
+    const WORKER_OPCODE: u32 = 9321;
+    register_engine(WORKER_OPCODE, |_ctx, _input: &[u8]| {
+        Ok(dispatch_lock_acquisitions().to_le_bytes().to_vec())
+    })
+    .must("register worker probe");
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    let header = CallHeader {
+        reserved: WORKER_OPCODE,
+        ..Default::default()
+    };
+
+    let read_acquisitions = |h: &Handle| -> u64 {
+        let ticket = h.submit(header, b"", 0).must("submit");
+        assert_eq!(read_ticket(r), ticket);
+        match h.take(ticket).must("take") {
+            JobResult::Ok(bytes) => {
+                assert_eq!(bytes.len(), 8);
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&bytes);
+                u64::from_le_bytes(arr)
+            }
+            other => panic!("unexpected worker result: {other:?}"),
+        }
+    };
+
+    let worker_warm = read_acquisitions(&handle);
+    for _ in 0..32 {
+        assert_eq!(
+            read_acquisitions(&handle),
+            worker_warm,
+            "worker thread reacquired the global engine lock after warm-up"
+        );
+    }
+
+    handle.close().must("close");
+    clear_engine_handlers();
+    // SAFETY: `r` is the read end of the pipe owned by this test.
+    unsafe {
+        libc::close(r);
+    }
+}
+
+/// Re-entrant calls to `default_dispatch` from inside a handler must not panic
+/// with a `RefCell` borrow error, even if the outer handler mutates the engine
+/// table before dispatching again.
+#[test]
+fn default_dispatch_reentrant_call_does_not_panic() {
+    use crate::header::JobContext;
+    use crate::pool::{JobOutput, default_dispatch, set_engine_handler};
+
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    const OUTER_OPCODE: u32 = 9322;
+    const INNER_OPCODE: u32 = 9323;
+    const MUTATING_OPCODE: u32 = 9324;
+    clear_engine_handlers();
+
+    register_engine(INNER_OPCODE, |_ctx, input: &[u8]| {
+        let mut out = b"inner:".to_vec();
+        out.extend_from_slice(input);
+        Ok(out)
+    })
+    .must("register inner");
+
+    register_engine(OUTER_OPCODE, |_ctx, input: &[u8]| {
+        let inner_ctx = JobContext::new(
+            CallHeader {
+                reserved: INNER_OPCODE,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        match default_dispatch(&inner_ctx, input) {
+            Ok(JobOutput::Bytes(bytes)) => Ok(bytes),
+            Ok(other) => Err(format!("unexpected inner output: {other:?}")),
+            Err(err) => Err(err.message),
+        }
+    })
+    .must("register outer");
+
+    register_engine(MUTATING_OPCODE, |_ctx, input: &[u8]| {
+        // Trigger a generation bump and TLS cache refresh while an outer
+        // dispatch is active on the same thread.
+        set_engine_handler(|_c, inp: &[u8]| {
+            let mut out = b"replaced:".to_vec();
+            out.extend_from_slice(inp);
+            Ok(out)
+        });
+        let global_ctx = JobContext::new(CallHeader::default(), Arc::new(AtomicBool::new(false)));
+        match default_dispatch(&global_ctx, input) {
+            Ok(JobOutput::Bytes(bytes)) => Ok(bytes),
+            Ok(other) => Err(format!("unexpected global output: {other:?}")),
+            Err(err) => Err(err.message),
+        }
+    })
+    .must("register mutating");
+
+    let outer_ctx = JobContext::new(
+        CallHeader {
+            reserved: OUTER_OPCODE,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    match default_dispatch(&outer_ctx, b"ping").must("reentrant steady") {
+        JobOutput::Bytes(b) => assert_eq!(b, b"inner:ping"),
+        other => panic!("unexpected outer output: {other:?}"),
+    }
+
+    let mutating_ctx = JobContext::new(
+        CallHeader {
+            reserved: MUTATING_OPCODE,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    match default_dispatch(&mutating_ctx, b"pong").must("reentrant mutating") {
+        JobOutput::Bytes(b) => assert_eq!(b, b"replaced:pong"),
+        other => panic!("unexpected mutating output: {other:?}"),
+    }
+
+    clear_engine_handlers();
+}
+
+/// `clear_engine_handlers` must invalidate the thread-local snapshot so the
+/// very next `default_dispatch` refuses both opcode 0 and nonzero opcodes.
+#[test]
+fn clear_engine_handlers_invalidates_tls_cached_handlers() {
+    use crate::header::JobContext;
+    use crate::pool::engine::dispatch_lock_acquisitions;
+    use crate::pool::{JobOutput, default_dispatch, set_engine_handler};
+
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    const OPCODE: u32 = 9325;
+    clear_engine_handlers();
+    set_engine_handler(|_ctx, input: &[u8]| Ok(input.to_vec()));
+    register_engine(OPCODE, |_ctx, input: &[u8]| Ok(input.to_vec())).must("register");
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let global_ctx = JobContext::new(CallHeader::default(), Arc::clone(&cancel));
+    let opcode_ctx = JobContext::new(
+        CallHeader {
+            reserved: OPCODE,
+            ..Default::default()
+        },
+        cancel,
+    );
+
+    // Populate the current thread's TLS cache with both handlers.
+    assert!(matches!(
+        default_dispatch(&global_ctx, b"ok").must("global before clear"),
+        JobOutput::Bytes(ref b) if b == b"ok"
+    ));
+    assert!(matches!(
+        default_dispatch(&opcode_ctx, b"ok").must("opcode before clear"),
+        JobOutput::Bytes(ref b) if b == b"ok"
+    ));
+
+    let before_clear = dispatch_lock_acquisitions();
+    clear_engine_handlers();
+
+    // The very next call must see the bumped generation, refresh once, and fail closed.
+    match default_dispatch(&global_ctx, b"gone") {
+        Err(err) => assert!(
+            err.message.contains("no engine handler registered"),
+            "expected refusal for cleared global handler, got: {err}"
+        ),
+        Ok(other) => panic!("cleared global handler still ran from TLS cache: {other:?}"),
+    }
+    let after_first = dispatch_lock_acquisitions();
+    assert_eq!(
+        after_first,
+        before_clear + 1,
+        "clearing handlers must trigger exactly one TLS cache refresh"
+    );
+
+    // Subsequent call for the cleared nonzero opcode uses the refreshed empty snapshot.
+    match default_dispatch(&opcode_ctx, b"gone") {
+        Err(err) => assert!(
+            err.message.contains("no engine handler registered"),
+            "expected refusal for cleared opcode handler, got: {err}"
+        ),
+        Ok(other) => panic!("cleared opcode handler still ran from TLS cache: {other:?}"),
+    }
+    assert_eq!(
+        dispatch_lock_acquisitions(),
+        after_first,
+        "second call after clear must reuse the refreshed empty snapshot"
+    );
+}

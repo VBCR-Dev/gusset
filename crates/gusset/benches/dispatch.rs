@@ -47,6 +47,8 @@ use gusset::header::{
 };
 use gusset::pool::{Handle, INLINE_RECORD_FLAG};
 use gusset::{clear_engine_handlers, register_engine, set_engine_handler};
+use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Round-trips timed per sample, unless `--iters` overrides it.
@@ -54,6 +56,14 @@ const DEFAULT_ITERS: u32 = 5000;
 
 /// The nonzero opcode the registry arms install.
 const NONZERO_OPCODE: u32 = 7;
+
+/// Concurrent worker counts, matching `benches/alloc_counters.rs`.
+const WORKER_COUNTS: [usize; 4] = [1, 2, 4, 8];
+
+struct Lane {
+    handle: Arc<Handle>,
+    read_fd: i32,
+}
 
 fn fail(msg: &str) -> ! {
     common::fail("dispatch", msg)
@@ -171,6 +181,46 @@ fn time_roundtrips(h: &Handle, fd: i32, header: CallHeader, iters: u32) -> Durat
     started.elapsed()
 }
 
+/// Wall time for `lanes.len()` concurrent workers to each complete `iters`
+/// round-trips, from the moment every lane has warmed up until the last one
+/// finishes. Matches the barrier pattern in `benches/alloc_counters.rs`.
+fn time_concurrent_roundtrips(lanes: &[Lane], header: CallHeader, iters: u32) -> Duration {
+    let payload = [0u8];
+    let start = Barrier::new(lanes.len() + 1);
+    thread::scope(|scope| {
+        let callers: Vec<_> = lanes
+            .iter()
+            .map(|lane| {
+                scope.spawn(|| {
+                    for _ in 0..32 {
+                        let ticket = match lane.handle.submit(header, &payload, 0) {
+                            Ok(ticket) => ticket,
+                            Err(err) => fail(&err),
+                        };
+                        drain_one(&lane.handle, lane.read_fd, ticket);
+                    }
+                    start.wait();
+                    for _ in 0..iters {
+                        let ticket = match lane.handle.submit(header, &payload, 0) {
+                            Ok(ticket) => ticket,
+                            Err(err) => fail(&err),
+                        };
+                        drain_one(&lane.handle, lane.read_fd, ticket);
+                    }
+                })
+            })
+            .collect();
+        start.wait();
+        let started = Instant::now();
+        for caller in callers {
+            if caller.join().is_err() {
+                fail("a dispatch caller thread panicked");
+            }
+        }
+        started.elapsed()
+    })
+}
+
 /// One measured configuration. Each arm installs the engine state it needs from
 /// scratch (the registries are process-global and dispatch prefers a registered
 /// engine to the diagnostic flag), so an arm cannot inherit what the arm before
@@ -181,22 +231,35 @@ enum Arm {
     RegisteredOpcode0,
     DiagnosticOpcode0RegistryLoaded,
     RegisteredNonzero,
+    RegisteredOpcode0Workers(usize),
+    RegisteredNonzeroWorkers(usize),
 }
 
-const ARMS: [Arm; 4] = [
-    Arm::DiagnosticOpcode0,
-    Arm::RegisteredOpcode0,
-    Arm::DiagnosticOpcode0RegistryLoaded,
-    Arm::RegisteredNonzero,
-];
+fn build_arms() -> Vec<Arm> {
+    let mut arms = vec![
+        Arm::DiagnosticOpcode0,
+        Arm::RegisteredOpcode0,
+        Arm::DiagnosticOpcode0RegistryLoaded,
+        Arm::RegisteredNonzero,
+    ];
+    for workers in WORKER_COUNTS {
+        arms.push(Arm::RegisteredOpcode0Workers(workers));
+    }
+    for workers in WORKER_COUNTS {
+        arms.push(Arm::RegisteredNonzeroWorkers(workers));
+    }
+    arms
+}
 
 impl Arm {
-    fn name(self) -> &'static str {
+    fn name(self) -> String {
         match self {
-            Arm::DiagnosticOpcode0 => "diagnostic_opcode0",
-            Arm::RegisteredOpcode0 => "registered_opcode0",
-            Arm::DiagnosticOpcode0RegistryLoaded => "diagnostic_opcode0_registry_loaded",
-            Arm::RegisteredNonzero => "registered_nonzero",
+            Arm::DiagnosticOpcode0 => "diagnostic_opcode0".to_owned(),
+            Arm::RegisteredOpcode0 => "registered_opcode0".to_owned(),
+            Arm::DiagnosticOpcode0RegistryLoaded => "diagnostic_opcode0_registry_loaded".to_owned(),
+            Arm::RegisteredNonzero => "registered_nonzero".to_owned(),
+            Arm::RegisteredOpcode0Workers(n) => format!("registered_opcode0_workers_{n}"),
+            Arm::RegisteredNonzeroWorkers(n) => format!("registered_nonzero_workers_{n}"),
         }
     }
 
@@ -205,8 +268,10 @@ impl Arm {
         clear_engine_handlers();
         match self {
             Arm::DiagnosticOpcode0 => {}
-            Arm::RegisteredOpcode0 => set_engine_handler(echo),
-            Arm::DiagnosticOpcode0RegistryLoaded | Arm::RegisteredNonzero => {
+            Arm::RegisteredOpcode0 | Arm::RegisteredOpcode0Workers(_) => set_engine_handler(echo),
+            Arm::DiagnosticOpcode0RegistryLoaded
+            | Arm::RegisteredNonzero
+            | Arm::RegisteredNonzeroWorkers(_) => {
                 if let Err(err) = register_engine(NONZERO_OPCODE, echo) {
                     fail(&err);
                 }
@@ -224,44 +289,66 @@ impl Arm {
                 flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | inline,
                 ..CallHeader::default()
             },
-            Arm::RegisteredOpcode0 => CallHeader {
+            Arm::RegisteredOpcode0 | Arm::RegisteredOpcode0Workers(_) => CallHeader {
                 flags: inline,
                 ..CallHeader::default()
             },
-            Arm::RegisteredNonzero => CallHeader {
+            Arm::RegisteredNonzero | Arm::RegisteredNonzeroWorkers(_) => CallHeader {
                 flags: inline,
                 reserved: NONZERO_OPCODE,
                 ..CallHeader::default()
             },
         }
     }
+
+    fn concurrent_workers(self) -> Option<usize> {
+        match self {
+            Arm::RegisteredOpcode0Workers(n) | Arm::RegisteredNonzeroWorkers(n) => Some(n),
+            Arm::DiagnosticOpcode0
+            | Arm::RegisteredOpcode0
+            | Arm::DiagnosticOpcode0RegistryLoaded
+            | Arm::RegisteredNonzero => None,
+        }
+    }
 }
 
 fn main() {
     let cfg = parse_args("dispatch", DEFAULT_ITERS);
-    let (read_fd, write_fd) = open_pipe();
-    let handle = match Handle::open(1, write_fd) {
-        Ok(handle) => handle,
-        Err(err) => fail(&err),
-    };
+    let max_workers = WORKER_COUNTS.iter().copied().max().unwrap_or(1);
+    let mut lanes = Vec::with_capacity(max_workers);
+    for _ in 0..max_workers {
+        let (read_fd, write_fd) = open_pipe();
+        let handle = match Handle::open(1, write_fd) {
+            Ok(handle) => handle,
+            Err(err) => fail(&err),
+        };
+        lanes.push(Lane { handle, read_fd });
+    }
 
+    let arms = build_arms();
     let output = common::run_interleaved(
         &cfg,
-        &ARMS,
+        &arms,
         |arm| arm.name(),
         |arm, iters| {
             arm.install();
-            time_roundtrips(&handle, read_fd, arm.header(), iters)
+            let header = arm.header();
+            match arm.concurrent_workers() {
+                Some(workers) => time_concurrent_roundtrips(&lanes[..workers], header, iters),
+                None => time_roundtrips(&lanes[0].handle, lanes[0].read_fd, header, iters),
+            }
         },
     );
     clear_engine_handlers();
 
-    if let Err(err) = handle.close() {
-        fail(&err);
-    }
-    // SAFETY: read_fd is the pipe read end from open_pipe, still open.
-    unsafe {
-        libc::close(read_fd);
+    for lane in lanes {
+        if let Err(err) = lane.handle.close() {
+            fail(&err);
+        }
+        // SAFETY: lane.read_fd is the pipe read end from open_pipe, still open.
+        unsafe {
+            libc::close(lane.read_fd);
+        }
     }
 
     output.print_results("BenchmarkDispatch");

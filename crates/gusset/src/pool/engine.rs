@@ -6,14 +6,105 @@ use super::diagnostic::{
 };
 use super::{IdMap, JobError, JobOutput};
 use crate::header::{GUSSET_FLAG_DIAGNOSTIC_ENGINE, JobContext};
-use std::sync::{Arc, RwLock};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
 
 /// Engine handler function type.
 pub type EngineFn =
     Arc<dyn Fn(&JobContext, &[u8]) -> Result<JobOutput, JobError> + Send + Sync + 'static>;
 
-static GLOBAL_ENGINE: RwLock<Option<EngineFn>> = RwLock::new(None);
-static ENGINE_REGISTRY: RwLock<Option<IdMap<u32, EngineFn>>> = RwLock::new(None);
+/// Copy-on-write snapshot of all registered engine handlers.
+#[derive(Clone, Default)]
+struct EngineTable {
+    global: Option<EngineFn>,
+    registry: IdMap<u32, EngineFn>,
+}
+
+static ENGINE_TABLE: LazyLock<RwLock<Arc<EngineTable>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(EngineTable::default())));
+
+/// Monotonic generation bumped with `Ordering::Release` under the write lock on
+/// every mutation of [`ENGINE_TABLE`]. Starts at 1 so a fresh thread-local
+/// cache (generation 0) always refreshes on its first dispatch.
+static ENGINE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+struct CachedEngineTable {
+    generation: u64,
+    // `Rc` around `Arc` is deliberate: the `Arc` is owned by the thread-local
+    // cache once per generation, while each `default_dispatch` call clones and
+    // drops the `Rc` with non-atomic refcount operations instead of atomic RMWs
+    // on the shared `Arc` cache line.
+    #[allow(clippy::redundant_allocation)]
+    table: Option<Rc<Arc<EngineTable>>>,
+    #[cfg(test)]
+    lock_acquisitions: u64,
+}
+
+// R7 forbids `thread_local!` for Go-caller or per-job state that would vanish
+// or cross-contaminate across goroutine migrations. This cache holds only a
+// read-through snapshot of the process-global `EngineTable` stamped by
+// `ENGINE_GENERATION`: no Go pointers or per-call state are stored, and any
+// thread refreshes on generation mismatch so dispatch semantics are identical
+// regardless of OS thread.
+fn with_tls_cache<R>(f: impl FnOnce(&RefCell<CachedEngineTable>) -> R) -> R {
+    thread_local! {
+        static TLS_ENGINE_CACHE: RefCell<CachedEngineTable> = const {
+            RefCell::new(CachedEngineTable {
+                generation: 0,
+                table: None,
+                #[cfg(test)]
+                lock_acquisitions: 0,
+            })
+        };
+    }
+    TLS_ENGINE_CACHE.with(f)
+}
+
+/// Returns the current thread's cached [`EngineTable`] snapshot, refreshing
+/// from [`ENGINE_TABLE`] only when [`ENGINE_GENERATION`] has advanced.
+///
+/// Releases the `RefCell` borrow before returning so re-entrant calls to
+/// [`default_dispatch`] from inside an engine handler never trigger a borrow
+/// panic.
+#[allow(clippy::redundant_allocation)]
+fn cached_engine_table() -> Rc<Arc<EngineTable>> {
+    let current_gen = ENGINE_GENERATION.load(Ordering::Acquire);
+    with_tls_cache(|cell| {
+        {
+            let cache = cell.borrow();
+            if cache.generation == current_gen
+                && let Some(ref table) = cache.table
+            {
+                return Rc::clone(table);
+            }
+        }
+        // Slow path: acquire the global read lock outside any RefCell borrow.
+        // Reading ENGINE_GENERATION while holding the read lock guarantees the
+        // generation and Arc<EngineTable> form an atomic snapshot.
+        let (snapshot_gen, snapshot) = {
+            let guard = ENGINE_TABLE.read().unwrap_or_else(|e| e.into_inner());
+            let generation = ENGINE_GENERATION.load(Ordering::Acquire);
+            (generation, Rc::new(Arc::clone(&guard)))
+        };
+        let mut cache = cell.borrow_mut();
+        cache.generation = snapshot_gen;
+        cache.table = Some(Rc::clone(&snapshot));
+        #[cfg(test)]
+        {
+            cache.lock_acquisitions += 1;
+        }
+        snapshot
+    })
+}
+
+/// Returns the number of global lock acquisitions performed by
+/// [`default_dispatch`] on the current thread.
+#[cfg(test)]
+pub(super) fn dispatch_lock_acquisitions() -> u64 {
+    with_tls_cache(|cell| cell.borrow().lock_acquisitions)
+}
 
 /// Sets the global engine execution handler: the one engine opcode 0 runs.
 ///
@@ -57,10 +148,13 @@ where
     R: Into<JobOutput> + 'static,
     E: Into<JobError> + 'static,
 {
-    let mut w = GLOBAL_ENGINE.write().unwrap_or_else(|e| e.into_inner());
-    *w = Some(Arc::new(move |ctx, input| {
+    let mut guard = ENGINE_TABLE.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = (**guard).clone();
+    next.global = Some(Arc::new(move |ctx, input| {
         f(ctx, input).map(Into::into).map_err(Into::into)
     }));
+    *guard = Arc::new(next);
+    ENGINE_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// Registers an engine execution handler for a specific opcode (R9).
@@ -106,18 +200,20 @@ where
                 .to_string(),
         );
     }
-    let mut w = ENGINE_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
-    let map = w.get_or_insert_with(IdMap::default);
-    if map.contains_key(&opcode) {
+    let mut guard = ENGINE_TABLE.write().unwrap_or_else(|e| e.into_inner());
+    if guard.registry.contains_key(&opcode) {
         return Err(format!(
             "opcode {opcode} is already registered; call clear_engine_handlers before \
              installing a replacement (the existing handler was left in place)"
         ));
     }
-    map.insert(
+    let mut next = (**guard).clone();
+    next.registry.insert(
         opcode,
         Arc::new(move |ctx, input| f(ctx, input).map(Into::into).map_err(Into::into)),
     );
+    *guard = Arc::new(next);
+    ENGINE_GENERATION.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
@@ -130,26 +226,15 @@ where
 /// not the one that panicked, so the adopter reinstalls all of them. Tests use
 /// it too.
 pub fn clear_engine_handlers() {
-    let mut g = GLOBAL_ENGINE.write().unwrap_or_else(|e| e.into_inner());
-    *g = None;
-    let mut reg = ENGINE_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
-    *reg = None;
+    let mut guard = ENGINE_TABLE.write().unwrap_or_else(|e| e.into_inner());
+    *guard = Arc::new(EngineTable::default());
+    ENGINE_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// Reports whether an adopter engine handler is currently registered.
 pub fn has_engine_handler() -> bool {
-    let global_has = GLOBAL_ENGINE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
-    if global_has {
-        return true;
-    }
-    let reg = ENGINE_REGISTRY.read().unwrap_or_else(|e| e.into_inner());
-    match *reg {
-        Some(ref m) => !m.is_empty(),
-        None => false,
-    }
+    let guard = ENGINE_TABLE.read().unwrap_or_else(|e| e.into_inner());
+    guard.global.is_some() || !guard.registry.is_empty()
 }
 
 /// Dispatches one work unit (R9).
@@ -176,13 +261,10 @@ pub fn has_engine_handler() -> bool {
 ///    registration was forgotten, or lost a startup race, is how a payload's
 ///    first byte comes to select `panic!` in a production process.
 pub fn default_dispatch(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, JobError> {
+    let table = cached_engine_table();
     let opcode = ctx.opcode();
     if opcode != 0 {
-        let engine = {
-            let reg = ENGINE_REGISTRY.read().unwrap_or_else(|e| e.into_inner());
-            reg.as_ref().and_then(|map| map.get(&opcode).cloned())
-        };
-        if let Some(engine) = engine {
+        if let Some(engine) = table.registry.get(&opcode) {
             return engine(ctx, input);
         }
         return Err(JobError::from(format!(
@@ -192,11 +274,7 @@ pub fn default_dispatch(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, Job
     }
 
     // 2. Opcode 0: Check global registration
-    let global_engine = {
-        let r = GLOBAL_ENGINE.read().unwrap_or_else(|e| e.into_inner());
-        r.clone()
-    };
-    if let Some(engine) = global_engine {
+    if let Some(ref engine) = table.global {
         return engine(ctx, input);
     }
 
