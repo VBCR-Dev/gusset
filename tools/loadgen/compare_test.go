@@ -320,15 +320,57 @@ func TestLoadPolicyAndEvaluate_AllScenarios(t *testing.T) {
 		if err := os.WriteFile(badPath, []byte(`{"max_p99_ms": 100, "max_p999_ms_typo": 200}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := LoadComparePolicy(badPath); err == nil {
-			t.Fatalf("expected LoadComparePolicy to reject unknown JSON field, got nil error")
+		if _, err := LoadComparePolicy(badPath); err == nil || !strings.Contains(err.Error(), "max_p999_ms_typo") {
+			t.Fatalf("LoadComparePolicy error = %v, want one naming the unknown field", err)
+		}
+	})
+
+	t.Run("rejects a policy that omits or nulls a field", func(t *testing.T) {
+		full, err := json.Marshal(DefaultComparePolicy())
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "partial.json")
+		load := func(edit func(map[string]any)) error {
+			t.Helper()
+			var fields map[string]any
+			if err := json.Unmarshal(full, &fields); err != nil {
+				t.Fatal(err)
+			}
+			edit(fields)
+			raw, err := json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err = LoadComparePolicy(path)
+			return err
+		}
+		if err := load(func(map[string]any) {}); err != nil {
+			t.Fatalf("complete policy rejected: %v", err)
+		}
+		for name, edit := range map[string]func(map[string]any){
+			"omitted": func(f map[string]any) { delete(f, "max_peak_threads") },
+			"null":    func(f map[string]any) { f["max_peak_threads"] = nil },
+		} {
+			if err := load(edit); err == nil || !strings.Contains(err.Error(), "max_peak_threads") {
+				t.Errorf("%s max_peak_threads: err = %v, want an error naming the field", name, err)
+			}
 		}
 	})
 
 	t.Run("CLI flags override policy file values", func(t *testing.T) {
 		dir := t.TempDir()
 		policyPath := filepath.Join(dir, "strict.json")
-		if err := os.WriteFile(policyPath, []byte(`{"max_p99_ms": 1.0, "max_p999_ms": 2.0}`), 0o644); err != nil {
+		strict := DefaultComparePolicy()
+		strict.MaxP99MS, strict.MaxP999MS = 1, 2
+		rawPolicy, err := json.Marshal(strict)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(policyPath, rawPolicy, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		candPath := filepath.Join(dir, "cand.json")

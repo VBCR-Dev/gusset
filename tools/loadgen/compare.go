@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
+	"strings"
 )
 
 // ComparePolicy defines regression and absolute threshold limits for `compare`.
@@ -45,14 +47,15 @@ func DefaultComparePolicy() ComparePolicy {
 	}
 }
 
-// LoadComparePolicy reads a JSON policy file from disk, starting from
-// DefaultComparePolicy and rejecting unknown fields so typos fail loudly.
+// LoadComparePolicy reads a JSON policy file from disk. The file must set every
+// ComparePolicy field and no other: several limits read 0 as "off", so an
+// omitted field would drop a check without anyone saying so.
 func LoadComparePolicy(path string) (ComparePolicy, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return ComparePolicy{}, err
 	}
-	policy := DefaultComparePolicy()
+	var policy ComparePolicy
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&policy); err != nil {
@@ -60,6 +63,20 @@ func LoadComparePolicy(path string) (ComparePolicy, error) {
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return ComparePolicy{}, fmt.Errorf("parse policy %s: unexpected trailing data", path)
+	}
+
+	var set map[string]any
+	if err := json.Unmarshal(b, &set); err != nil {
+		return ComparePolicy{}, fmt.Errorf("parse policy %s: %w", path, err)
+	}
+	var missing []string
+	for field := range reflect.TypeFor[ComparePolicy]().Fields() {
+		if name := field.Tag.Get("json"); set[name] == nil {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return ComparePolicy{}, fmt.Errorf("policy %s does not set %s", path, strings.Join(missing, ", "))
 	}
 	return policy, nil
 }
