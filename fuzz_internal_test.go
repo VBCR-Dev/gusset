@@ -1031,6 +1031,14 @@ func runHandleOpSequence(t testing.TB, cfg uint8, ops []byte) handleOpStats {
 		order = slices.DeleteFunc(order, func(x uint64) bool { return x == tk })
 		spent = append(spent, tk)
 	}
+	// refused holds tickets answered ErrClosed while teardown was still
+	// running. That answer does not claim the ticket: its completion can still
+	// land, and one later Wait may then collect that ticket's own result.
+	refused := map[uint64]modelTicket{}
+	retireRefused := func(tk uint64) {
+		refused[tk] = live[tk]
+		retire(tk)
+	}
 	bounded := func() (context.Context, context.CancelFunc) {
 		return context.WithTimeout(context.Background(), opBound)
 	}
@@ -1196,7 +1204,7 @@ func runHandleOpSequence(t testing.TB, cfg uint8, ops []byte) handleOpStats {
 				t.Fatalf("Wait on ticket %d did not return within %v", tk, opBound)
 			}
 			if closed && isClosedErr(err) {
-				retire(tk)
+				retireRefused(tk)
 				continue
 			}
 			checkResult("Wait", tk, live[tk], got, err)
@@ -1211,6 +1219,8 @@ func runHandleOpSequence(t testing.TB, cfg uint8, ops []byte) handleOpStats {
 				closedErr("cancel", err)
 			} else if closed && isClosedErr(err) {
 				// CloseContext teardown raced with Wait(done).
+				retireRefused(tk)
+				continue
 			} else if errors.Is(err, context.Canceled) {
 				abandoned++
 			} else {
@@ -1221,15 +1231,22 @@ func runHandleOpSequence(t testing.TB, cfg uint8, ops []byte) handleOpStats {
 		case 5: // Wait on a spent or never-issued ticket
 			tk := pickStale(arg)
 			ctx, cancel := bounded()
-			_, err := h.Wait(ctx, tk)
+			got, err := h.Wait(ctx, tk)
 			cancel()
 			if closeDone {
 				closedErr("stale Wait", err)
 			} else if closed {
 				// While CloseContext teardown is still in flight, a spent ticket
 				// may still be in s.abandoned (ErrUnknownTicket) or already
-				// cleared (ErrClosed).
-				if !isClosedErr(err) && !errors.Is(err, ErrUnknownTicket) {
+				// cleared (ErrClosed). A refused one may have landed since: the
+				// result must be its own, and is handed out once.
+				if isClosedErr(err) || errors.Is(err, ErrUnknownTicket) {
+					continue
+				}
+				if mt, ok := refused[tk]; ok {
+					checkResult("Wait after a refusal", tk, mt, got, err)
+					delete(refused, tk)
+				} else {
 					t.Fatalf("stale Wait during CloseContext %d: %v, want ErrClosed or ErrUnknownTicket", tk, err)
 				}
 			} else if !errors.Is(err, ErrUnknownTicket) {
@@ -1281,6 +1298,8 @@ func runHandleOpSequence(t testing.TB, cfg uint8, ops []byte) handleOpStats {
 				err := h.Discard(tk)
 				if closed {
 					closedErr("Discard", err)
+					retireRefused(tk)
+					continue
 				} else if err != nil {
 					t.Fatalf("Discard live ticket %d: %v", tk, err)
 				} else {
