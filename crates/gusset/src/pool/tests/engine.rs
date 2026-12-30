@@ -339,3 +339,111 @@ fn register_typed_engine_preserves_domain_code_and_rejects_duplicates() {
         libc::close(r);
     }
 }
+
+/// A panicking turn poisons its handle and clears handle-scoped continuations
+/// (I2). Even when multiple stored continuations panic in `Drop`, the worker
+/// must survive, deliver the `JobResult::Panic` completion so Go's waiter
+/// permit never strands (I4), and preserve the original engine panic location
+/// rather than a swallowed continuation destructor's location.
+#[test]
+fn engine_panic_poisons_handle_with_panicking_continuations_preserving_i2_i4_and_location() {
+    use crate::continuation::{Continuation, TurnOutput};
+    use crate::header::JobContext;
+    use std::sync::atomic::AtomicUsize;
+
+    struct PanicDropContinuation {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for PanicDropContinuation {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            panic!("stored continuation destructor exploded");
+        }
+    }
+
+    impl Continuation for PanicDropContinuation {
+        fn resume(self: Box<Self>, _ctx: &JobContext, _input: &[u8]) -> Result<TurnOutput, String> {
+            Ok(TurnOutput::Final(crate::pool::JobOutput::Bytes(Vec::new())))
+        }
+    }
+
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    const OPCODE: u32 = 9305;
+    clear_engine_handlers();
+
+    let expected_line = Arc::new(AtomicUsize::new(0));
+    let expected_line_c = Arc::clone(&expected_line);
+    register_engine(
+        OPCODE,
+        move |_ctx, _input: &[u8]| -> Result<Vec<u8>, String> {
+            expected_line_c.store((line!() + 1) as usize, Ordering::Release);
+            panic!("engine turn exploded");
+        },
+    )
+    .must("register");
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    for _ in 0..2 {
+        handle
+            .continuations()
+            .insert(
+                Box::new(PanicDropContinuation {
+                    drops: Arc::clone(&drops),
+                }),
+                None,
+            )
+            .must("insert continuation");
+    }
+    assert_eq!(handle.continuations().len(), 2);
+
+    let header = CallHeader {
+        reserved: OPCODE,
+        ..Default::default()
+    };
+    let ticket = handle.submit(header, b"boom", 0).must("submit");
+
+    // I4: Worker survived panicking continuation drops and delivered the ticket.
+    assert_eq!(read_ticket(r), ticket);
+    match handle.take(ticket).must("take") {
+        JobResult::Panic { msg, file, line } => {
+            assert!(
+                msg.contains("engine turn exploded"),
+                "unexpected panic message: {msg}"
+            );
+            let want_line = expected_line.load(Ordering::Acquire) as u32;
+            assert_eq!(
+                line, want_line,
+                "original engine panic line was clobbered by continuation drop panic"
+            );
+            assert!(
+                file.is_some_and(|f| f.ends_with("engine.rs")),
+                "unexpected panic file: {file:?}"
+            );
+        }
+        other => panic!("expected JobResult::Panic, got: {other:?}"),
+    }
+
+    // I2: Handle is poisoned and every stored continuation was dropped.
+    assert!(handle.is_poisoned(), "handle must be poisoned after panic");
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        2,
+        "all stored continuations must be dropped on poison"
+    );
+    assert!(handle.continuations().is_empty());
+    assert!(
+        handle.submit(header, b"after-poison", 0).is_err(),
+        "poisoned handle must refuse subsequent submissions"
+    );
+
+    handle.close().must("close");
+    clear_engine_handlers();
+    // SAFETY: `r` is the read end of the pipe owned by this test.
+    unsafe {
+        libc::close(r);
+    }
+}
