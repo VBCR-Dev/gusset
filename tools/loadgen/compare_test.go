@@ -164,6 +164,36 @@ func TestComputeRSSSlopeBytesPerMin(t *testing.T) {
 	}
 }
 
+// noRSSSlopeLimit names the scenarios whose policy must leave the RSS slope
+// check off. A large-transfer stress run is too short for a fitted slope to mean
+// anything: it moves by hundreds of MiB/min either way on unchanged code.
+var noRSSSlopeLimit = map[string]bool{"large-transfer": true}
+
+// TestLargeTransferPolicy_ToleratesNoisyRSSSlope replays the largest slope seen
+// in a successful nightly large-transfer run (768.87 MiB/min).
+func TestLargeTransferPolicy_ToleratesNoisyRSSSlope(t *testing.T) {
+	policy, err := LoadComparePolicy(filepath.Join("policies", "large-transfer.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const mib = 1024 * 1024
+	good := Report{
+		Config: RunConfig{Scenario: "large-transfer", Mode: "open"},
+		Summary: Summary{
+			TotalRequests:       100,
+			Succeeded:           100,
+			RSSSlopeBytesPerMin: 768.87 * mib,
+		},
+	}
+	if res := EvaluateReport(nil, good, policy); !res.Passed {
+		t.Fatalf("good run rejected: %v", res.Failures)
+	}
+	good.Summary.RustLiveBytesEnd = 512 * mib
+	if res := EvaluateReport(nil, good, policy); res.Passed {
+		t.Fatal("run that ends with 512 MiB of Rust live bytes passed")
+	}
+}
+
 func TestLoadPolicyAndEvaluate_AllScenarios(t *testing.T) {
 	policyDir := "policies"
 	entries, err := os.ReadDir(policyDir)
@@ -190,8 +220,8 @@ func TestLoadPolicyAndEvaluate_AllScenarios(t *testing.T) {
 			if policy.MaxP99MS <= 0 || policy.MaxP999MS <= 0 {
 				t.Errorf("policy %s has non-positive latency ceilings: p99=%v p999=%v", path, policy.MaxP99MS, policy.MaxP999MS)
 			}
-			if policy.MaxRSSSlopeMiBPerMin <= 0 {
-				t.Errorf("policy %s has non-positive max_rss_slope_mib_per_min: %v", path, policy.MaxRSSSlopeMiBPerMin)
+			if off := policy.MaxRSSSlopeMiBPerMin == 0; policy.MaxRSSSlopeMiBPerMin < 0 || off != noRSSSlopeLimit[scenario] {
+				t.Errorf("policy %s max_rss_slope_mib_per_min = %v, want off (0): %v", path, policy.MaxRSSSlopeMiBPerMin, noRSSSlopeLimit[scenario])
 			}
 			if policy.MaxRustLiveBytesEndMiB <= 0 {
 				t.Errorf("policy %s has non-positive max_rust_live_bytes_end_mib: %v", path, policy.MaxRustLiveBytesEndMiB)
@@ -246,15 +276,18 @@ func TestLoadPolicyAndEvaluate_AllScenarios(t *testing.T) {
 				t.Fatalf("expected synthetic degraded report to FAIL under policy %s, got PASS", path)
 			}
 			joined := strings.Join(res.Failures, "; ")
-			for _, want := range []string{
+			wants := []string{
 				"success rate",
 				"drop rate",
-				"RSS slope",
 				"rust_live_bytes_end",
 				"peak threads",
 				"p99 latency",
 				"p99.9 latency",
-			} {
+			}
+			if !noRSSSlopeLimit[scenario] {
+				wants = append(wants, "RSS slope")
+			}
+			for _, want := range wants {
 				if !strings.Contains(joined, want) {
 					t.Errorf("failures %q missing expected violation %q", joined, want)
 				}

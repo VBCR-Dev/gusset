@@ -378,6 +378,10 @@ soak: linked-target-dir
 LOADGEN_DIR ?= target/loadgen
 LOADGEN_STRESS_DURATION ?= 5s
 
+# Thresholds live in tools/loadgen/policies/<scenario>.json; 0 turns a check off
+# for latency, slope, rate, live-byte and thread limits. large-transfer has no RSS
+# slope limit: over a few seconds the fitted slope is mostly noise, and good runs
+# have exceeded 700 MiB/min. Its end-of-run Rust live-byte limit still applies.
 loadgen-stress: linked-target-dir
 	cargo build --locked --release
 	go generate ./internal/ffi
