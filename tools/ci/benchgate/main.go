@@ -11,8 +11,9 @@
 // did not run is a failure, not a pass.
 //
 // regress reads `benchstat -format csv old new` and fails on a sec/op or
-// cpu-ns/op row that is slower by more than the threshold AND whose confidence
-// intervals do not overlap. benchstat's own significance test (the "~" it
+// cpu-sec/op row (benchstat's name for the benchmarks' cpu-ns/op metric) that
+// is slower by more than the threshold AND whose confidence intervals do not
+// overlap. benchstat's own significance test (the "~" it
 // prints for a row it cannot distinguish from noise) is honoured first. The
 // interval test is on top of it: a +14.55% row with ±9% and ±7% dispersion was
 // significant by p-value alone and failed a commit that only touched tools/.
@@ -30,7 +31,7 @@
 // header says the side, placed against the first header that names both files.
 // A table that cannot be placed fails as base-only. Allow-list names match with
 // or without the runner's -N GOMAXPROCS suffix. A one-sided row does not end
-// the sec/op or cpu-ns/op table: a later comparison is still gated. A renamed
+// the sec/op or cpu-sec/op table: a later comparison is still gated. A renamed
 // benchmark used to clear the table and a later regression passed. -min-samples
 // (default 6, the least benchstat can give an interval for) fails any compared
 // row whose smaller side has fewer samples: at n=1 every row is "~" and the
@@ -304,6 +305,13 @@ func parsePercent(s string) (float64, bool) {
 	return v, err == nil
 }
 
+// The gated units as benchstat's CSV spells them. It rewrites a ns unit to
+// sec, so the cpu-ns/op the benchmarks report arrives as cpu-sec/op.
+const (
+	wallUnit = "sec/op"
+	cpuUnit  = "cpu-sec/op"
+)
+
 func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided map[string]struct{}, stdout io.Writer) error {
 	if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold < 0 {
 		return fmt.Errorf("threshold %v: must be a finite non-negative number", threshold)
@@ -321,7 +329,7 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 	// a package that only one file has rows for as a table of its own, whose
 	// rows have 3 fields on either side. It says which side that table is on.
 	tableSide := sideUnknown
-	rows := 0
+	rows, wallRows := 0, 0
 	var failures []string
 	for _, rec := range records {
 		if len(rec) == 0 {
@@ -329,7 +337,7 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 		}
 		if rec[0] == "" {
 			// A header row: the first column is blank. Only the sec/op and
-			// cpu-ns/op tables are gated; B/op and allocs/op follow them in the
+			// cpu-sec/op tables are gated; B/op and allocs/op follow them in the
 			// same file and are enforced deterministically by `benchgate allocs`.
 			// A short header is still a header, not a one-sided benchmark.
 			if names, ok := fileHeader(rec); ok {
@@ -343,7 +351,7 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 					}
 				}
 			}
-			if len(rec) > 1 && (rec[1] == "sec/op" || rec[1] == "cpu-ns/op") {
+			if len(rec) > 1 && (rec[1] == wallUnit || rec[1] == cpuUnit) {
 				tableUnit = rec[1]
 			} else {
 				tableUnit = ""
@@ -375,6 +383,9 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 			continue
 		}
 		rows++
+		if tableUnit == wallUnit {
+			wallRows++
+		}
 		// Checked before the "~" skip: with one sample per side benchstat
 		// calls every row "~", which is exactly the case this guards.
 		if lo, ok := minSampleCount(rec[6]); !ok {
@@ -419,15 +430,15 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 		}
 		failures = append(failures, fmt.Sprintf("%s (%s): %s slower with non-overlapping intervals (old %v ± %v%%, new %v ± %v%%), beyond %v%%", rec[0], tableUnit, delta, oldC, oldCI, newC, newCI, threshold))
 	}
-	// One-sided rows first. A file whose only sec/op or cpu-ns/op data is
-	// one-sided still names that benchmark; "no sec/op or cpu-ns/op rows" stays
-	// the result when nothing was classified as a failure and nothing was
-	// compared.
+	// One-sided rows first. A file whose only sec/op data is one-sided still
+	// names that benchmark; "no sec/op rows" stays the result when nothing
+	// was classified as a failure and no wall time was compared. CPU rows do
+	// not stand in for it: every benchmark reports ns/op.
 	if len(failures) > 0 {
 		return cliexit.Findingsf("%s", strings.Join(sorted(failures), "\n"))
 	}
-	if rows == 0 {
-		return errors.New("no sec/op or cpu-ns/op rows in the benchstat output; the comparison did not happen")
+	if wallRows == 0 {
+		return errors.New("no sec/op rows in the benchstat output; the comparison did not happen")
 	}
 	fmt.Fprintf(stdout, "no regression beyond %v%% across %d benchmark rows\n", threshold, rows)
 	return nil

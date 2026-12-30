@@ -215,32 +215,37 @@ A-18,1.000,1600%,9.000,0%,+800.00%,p=0.000 n=10
 	}
 }
 
-func TestRegressGatesCPUNsPerOp(t *testing.T) {
-	regressed := csvHeader + `GussetCallNoop-18,5e-05,2%,5.05e-05,2%,~,p=0.5 n=10
-geomean,5e-05,,5.05e-05,,+1.00%,
-
-,old.txt,,new.txt,,,
-,cpu-ns/op,CI,cpu-ns/op,CI,vs base,P
-GussetCallNoop-18,12000,2%,18000,2%,+50.00%,p=0.000 n=10
-geomean,12000,,18000,,+50.00%,
-`
-	err := checkRegress(strings.NewReader(regressed), 10, 6, nil, &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), "GussetCallNoop-18 (cpu-ns/op)") || !strings.Contains(err.Error(), "+50.00%") {
-		t.Fatalf("a +50%% cpu-ns/op regression passed or had wrong error: %v", err)
+// cpu_regressed.csv is `benchstat -format csv` output, at the version pinned in
+// tools/ci/versions.env, for two synthetic ten-sample files that report
+// cpu-ns/op. benchstat prints that unit as cpu-sec/op, which is why the fixture
+// is its output and not typed by hand. Wall time is the same on both sides.
+func TestRegressGatesCPUTime(t *testing.T) {
+	in, err := os.ReadFile("testdata/cpu_regressed.csv")
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	noisy := csvHeader + `GussetCallNoop-18,5e-05,2%,5.05e-05,2%,~,p=0.5 n=10
-
-,old.txt,,new.txt,,,
-,cpu-ns/op,CI,cpu-ns/op,CI,vs base,P
-GussetCallNoop-18,10000,10%,11500,10%,+15.00%,p=0.004 n=10
-`
 	var out bytes.Buffer
-	if err := checkRegress(strings.NewReader(noisy), 10, 6, nil, &out); err != nil {
-		t.Fatalf("overlapping cpu-ns/op intervals failed: %v", err)
+	err = checkRegress(bytes.NewReader(in), 10, 10, nil, &out)
+	if err == nil || !strings.Contains(err.Error(), "Regressed-4 (cpu-sec/op): +50.00% slower") {
+		t.Fatalf("a +50%% CPU regression passed or had the wrong error: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "noise GussetCallNoop-18 (cpu-ns/op)") {
-		t.Errorf("expected cpu-ns/op noise line, got %q", out.String())
+	if strings.Contains(err.Error(), "Noisy-4") {
+		t.Errorf("a CPU row with overlapping intervals failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "noise Noisy-4 (cpu-sec/op): +15.00%") {
+		t.Errorf("no noise line for the overlapping CPU row:\n%s", out.String())
+	}
+}
+
+// CPU rows alone do not show that wall time was compared.
+func TestRegressCPURowsDoNotStandInForWallTime(t *testing.T) {
+	in := `,old.txt,,new.txt,,,
+,cpu-sec/op,CI,cpu-sec/op,CI,vs base,P
+A-18,1.0,2%,1.0,2%,~,p=0.5 n=10
+`
+	err := checkRegress(strings.NewReader(in), 10, 6, nil, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "no sec/op rows") {
+		t.Fatalf("a comparison without a sec/op table passed: %v", err)
 	}
 }
 
