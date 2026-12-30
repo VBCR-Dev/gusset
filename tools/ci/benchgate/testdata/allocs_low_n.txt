@@ -1,0 +1,67 @@
+# Real `go test -bench -benchtime=100ms -benchmem` lines from a contended 4-vCPU
+# linux/amd64 host. For each row in ALLOC_BOUNDS, the sample with the highest
+# B/op among those with b.N >= 70, or the highest-N sample if there is none.
+BenchmarkChannelHop-4                              	 1787184	        71.46 ns/op	        59.76 cpu-ns/op	       0 B/op	       0 allocs/op
+BenchmarkDeadlineExpiry-4                          	 3281734	        57.11 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDiscard-4                                 	     342	    466877 ns/op	      16 B/op	       0 allocs/op
+BenchmarkStats-4                                   	 1843090	        66.17 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGussetCallNoop-4                          	     100	   1168764 ns/op	    235020 cpu-ns/op	      59 B/op	       1 allocs/op
+BenchmarkGussetCallParallel-4                      	     984	    230179 ns/op	     25595 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkGussetSubmitWait-4                        	      98	   1081752 ns/op	    237551 cpu-ns/op	      57 B/op	       1 allocs/op
+BenchmarkCallNoopBare-4     	     100	   1192640 ns/op	      62 B/op	       1 allocs/op
+BenchmarkCallNoopTraced-4   	      82	   1666451 ns/op	      74 B/op	       1 allocs/op
+BenchmarkBufferAllocParallel-4          	  162010	       738.1 ns/op	     136 B/op	       3 allocs/op
+BenchmarkGussetBufferLarge-4                       	     166	   1108225 ns/op	    267470 cpu-ns/op	   65540 B/op	       1 allocs/op
+BenchmarkGussetBufferLargeZeroCopy-4               	     100	   1242132 ns/op	    247960 cpu-ns/op	     140 B/op	       3 allocs/op
+BenchmarkArea1/Inline4096B-4            	      88	   1425808 ns/op	    4163 B/op	       1 allocs/op
+BenchmarkArea1/GoSreeRoundTrip/4097B-4  	      75	   1627288 ns/op	    5218 B/op	       7 allocs/op
+BenchmarkArea1/AutoSpillCall/4097B-4    	      74	   1704893 ns/op	    4945 B/op	       1 allocs/op
+BenchmarkArea1/CallBytes/4097B-4        	     100	   1103026 ns/op	    4926 B/op	       1 allocs/op
+BenchmarkArea1/GoSreeRoundTrip/64KiB-4  	      76	   2609438 ns/op	   65890 B/op	       7 allocs/op
+BenchmarkArea1/AutoSpillCall/64KiB-4    	      80	   1912406 ns/op	   65609 B/op	       1 allocs/op
+BenchmarkArea1/CallBytes/64KiB-4        	      87	   2232488 ns/op	   65603 B/op	       1 allocs/op
+BenchmarkArea1/ReusedBufCallBuffer/64KiB-4         	     100	   1945578 ns/op	     204 B/op	       3 allocs/op
+BenchmarkArea1_ErrorPath/FfiErrString-4            	     100	   1022231 ns/op	     164 B/op	       3 allocs/op
+BenchmarkArea1_ErrorPath/FfiTypedErrStatus-4       	     100	   1060717 ns/op	     160 B/op	       3 allocs/op
+BenchmarkArea1_ErrorPath/InlineOkEnvelope32B-4     	      90	   1648990 ns/op	      94 B/op	       1 allocs/op
+BenchmarkGussetCallResult/0B-4                     	     100	   1961271 ns/op	       4 B/op	       0 allocs/op
+BenchmarkGussetCallResult/48B-4                    	     100	   1031765 ns/op	      51 B/op	       1 allocs/op
+BenchmarkGussetCallResult/49B-4                    	     100	   2014342 ns/op	      68 B/op	       1 allocs/op
+BenchmarkGussetCallResult/256B-4                   	     190	    843039 ns/op	     258 B/op	       1 allocs/op
+BenchmarkGussetCallResult/1024B-4                  	     315	    660753 ns/op	    1025 B/op	       1 allocs/op
+BenchmarkGussetCallResult/4096B-4                  	     253	    768618 ns/op	    4097 B/op	       1 allocs/op
+BenchmarkGussetSubmitWaitResult/0B-4               	     254	    571734 ns/op	       1 B/op	       0 allocs/op
+BenchmarkGussetSubmitWaitResult/48B-4              	     414	    251570 ns/op	      49 B/op	       1 allocs/op
+BenchmarkGussetSubmitWaitResult/49B-4              	     229	    549839 ns/op	      65 B/op	       1 allocs/op
+BenchmarkGussetSubmitWaitResult/256B-4             	     188	   1197450 ns/op	     258 B/op	       1 allocs/op
+BenchmarkGussetSubmitWaitResult/1024B-4            	     486	    243943 ns/op	    1024 B/op	       1 allocs/op
+BenchmarkGussetSubmitWaitResult/4096B-4            	     208	    752499 ns/op	    4098 B/op	       1 allocs/op
+BenchmarkGussetSubmitWaitResult/4097B-4            	     100	   1053454 ns/op	    4870 B/op	       1 allocs/op
+BenchmarkGussetWaitBuffer/0B-4                     	     100	   1153506 ns/op	         0 rustbacked/op	     153 B/op	       1 allocs/op
+BenchmarkGussetWaitBuffer/48B-4                    	     100	   1069637 ns/op	         0 rustbacked/op	     288 B/op	       2 allocs/op
+BenchmarkGussetWaitBuffer/256B-4                   	     100	   1341915 ns/op	         0 rustbacked/op	     409 B/op	       2 allocs/op
+BenchmarkGussetWaitBuffer/1024B-4                  	     100	   1433125 ns/op	         0 rustbacked/op	    1177 B/op	       2 allocs/op
+BenchmarkGussetWaitBuffer/4096B-4                  	     100	   1688490 ns/op	         0 rustbacked/op	    4247 B/op	       2 allocs/op
+BenchmarkGussetWaitBufferResultSize/0B-4           	     160	   1269679 ns/op	      98 B/op	       1 allocs/op
+BenchmarkGussetWaitBufferResultSize/48B-4          	     349	    607189 ns/op	     229 B/op	       2 allocs/op
+BenchmarkGussetWaitBufferResultSize/49B-4          	     100	   1121510 ns/op	     161 B/op	       2 allocs/op
+BenchmarkGussetWaitBufferResultSize/256B-4         	     181	   1038001 ns/op	     354 B/op	       2 allocs/op
+BenchmarkGussetWaitBufferResultSize/1024B-4        	     100	   1497040 ns/op	    1124 B/op	       2 allocs/op
+BenchmarkGussetWaitBufferResultSize/4096B-4        	     100	   1432951 ns/op	    4193 B/op	       2 allocs/op
+BenchmarkGussetWaitBufferResultSize/4097B-4        	     170	    724488 ns/op	     138 B/op	       3 allocs/op
+BenchmarkSumSquares/256B/GoScalar-4                	  800091	       192.4 ns/op	1330.31 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/GoSIMD-4                  	 2506201	        41.02 ns/op	6240.63 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/256B/Gusset-4                  	     100	   1055805 ns/op	   0.24 MB/s	      14 B/op	       1 allocs/op
+BenchmarkSumSquares/4000B/GoScalar-4               	   49419	      4138 ns/op	 966.59 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/GoSIMD-4                 	  465978	       295.6 ns/op	13533.06 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/4000B/Gusset-4                 	     124	    952614 ns/op	   4.20 MB/s	      11 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GoScalar-4              	    2505	     60786 ns/op	1078.14 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GoSIMD-4                	   16104	      8149 ns/op	8041.87 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/65536B/GussetCopy-4            	     211	   1090298 ns/op	  60.11 MB/s	       9 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetZeroCopy-4        	     211	    510645 ns/op	 128.34 MB/s	       9 B/op	       1 allocs/op
+BenchmarkSumSquares/65536B/GussetCopyIn-4          	     259	    645743 ns/op	 101.49 MB/s	     145 B/op	       4 allocs/op
+BenchmarkSumSquares/1048576B/GoScalar-4            	     162	    967459 ns/op	1083.85 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GoSIMD-4              	    1614	     75977 ns/op	13801.17 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopy-4          	     104	   1297393 ns/op	 808.22 MB/s	      11 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetZeroCopy-4      	      99	   1401140 ns/op	 748.37 MB/s	      10 B/op	       1 allocs/op
+BenchmarkSumSquares/1048576B/GussetCopyIn-4        	     100	   1239247 ns/op	 846.14 MB/s	     146 B/op	       4 allocs/op

@@ -1,39 +1,41 @@
 // Command benchgate holds the two CI benchmark gates that used to be a grep.
 //
-//	benchgate allocs -max Name=N [-max Name=N ...] results.txt
+//	benchgate allocs -max Name=N [-max-bytes Name=N ...] results.txt
 //	benchgate regress -threshold PCT [-min-samples N] [-allow-one-sided Name]... benchstat.csv
 //
 // allocs reads raw `go test -bench` output and fails when any sample of a named
-// benchmark reports more allocs/op than its bound, or when a named benchmark has
-// no sample at all. The step it replaced ran `benchstat | grep ChannelHop`, which
-// matched the benchmark's name and never looked at a number, so it passed at any
-// allocation count. A benchmark that did not run is a failure, not a pass.
+// benchmark reports more allocs/op (-max) or B/op (-max-bytes) than its bound,
+// or when a named benchmark has no sample at all. The step it replaced ran
+// `benchstat | grep ChannelHop`, which matched the benchmark's name and never
+// looked at a number, so it passed at any allocation count. A benchmark that
+// did not run is a failure, not a pass.
 //
-// regress reads `benchstat -format csv old new` and fails on a sec/op row that
+// regress reads `benchstat -format csv old new` and fails on a sec/op or
+// cpu-sec/op row (benchstat's name for the benchmarks' cpu-ns/op metric) that
 // is slower by more than the threshold AND whose confidence intervals do not
-// overlap. benchstat's own significance test (the "~" it prints for a row it
-// cannot distinguish from noise) is honoured first. The interval test is on top
-// of it: a +14.55% row with ±9% and ±7% dispersion was significant by p-value
-// alone and failed a commit that only touched tools/. The geomean summary row is
-// not a benchmark and is never gated. A row present on only one side (benchstat
-// emits 3 fields for base-only and 5 for new-only, against 7 for a comparison)
-// is judged by which side it is on. Base-only means a benchmark was dropped or
-// renamed, so its replacement is not guarded: it fails unless its name was
-// passed to -allow-one-sided (the default list is empty). New-only is a
-// benchmark the change adds, which the base cannot have: it is reported as a
-// ::notice and not compared. Failing it turned every push that added a
-// benchmark red, with no allow path a push could use (Matrix 39270656716). A
-// rename is a base-only row plus a new-only one, so it still fails. A package
-// only one file has rows for gets a table of its own that names just that
-// file, and its rows have 3 fields on either side; the table's header says the
-// side, placed against the first header that names both files. A table that
-// cannot be placed fails as base-only. Allow-list
-// names match with or without the runner's -N GOMAXPROCS suffix. A one-sided
-// row does not end the sec/op table: a later comparison is still gated. A
-// renamed benchmark used to clear the table and a later regression passed.
-// -min-samples (default 6, the least benchstat can give an interval for) fails
-// any compared row whose smaller side has fewer samples: at n=1 every row is
-// "~" and the gate used to print "no regression" having compared nothing.
+// overlap. benchstat's own significance test (the "~" it
+// prints for a row it cannot distinguish from noise) is honoured first. The
+// interval test is on top of it: a +14.55% row with ±9% and ±7% dispersion was
+// significant by p-value alone and failed a commit that only touched tools/.
+// The geomean summary row is not a benchmark and is never gated. A row present
+// on only one side (benchstat emits 3 fields for base-only and 5 for new-only,
+// against 7 for a comparison) is judged by which side it is on. Base-only
+// means a benchmark was dropped or renamed, so its replacement is not guarded:
+// it fails unless its name was passed to -allow-one-sided (the default list is
+// empty). New-only is a benchmark the change adds, which the base cannot have:
+// it is reported as a ::notice and not compared. Failing it turned every push
+// that added a benchmark red, with no allow path a push could use (Matrix
+// 39270656716). A rename is a base-only row plus a new-only one, so it still
+// fails. A package only one file has rows for gets a table of its own that
+// names just that file, and its rows have 3 fields on either side; the table's
+// header says the side, placed against the first header that names both files.
+// A table that cannot be placed fails as base-only. Allow-list names match with
+// or without the runner's -N GOMAXPROCS suffix. A one-sided row does not end
+// the sec/op or cpu-sec/op table: a later comparison is still gated. A renamed
+// benchmark used to clear the table and a later regression passed. -min-samples
+// (default 6, the least benchstat can give an interval for) fails any compared
+// row whose smaller side has fewer samples: at n=1 every row is "~" and the
+// gate used to print "no regression" having compared nothing.
 package main
 
 import (
@@ -88,20 +90,32 @@ type bounds map[string]float64
 func (b bounds) String() string { return fmt.Sprint(map[string]float64(b)) }
 
 func (b bounds) Set(v string) error {
+	return b.setFor("-max", v)
+}
+
+func (b bounds) setFor(flagName, v string) error {
 	name, num, ok := strings.Cut(v, "=")
 	if !ok || name == "" {
-		return fmt.Errorf("-max %q: want Name=N", v)
+		return fmt.Errorf("%s %q: want Name=N", flagName, v)
 	}
 	n, err := parseFiniteFloat(num)
 	if err != nil || n < 0 {
-		return fmt.Errorf("-max %q: bound must be a finite non-negative number", v)
+		return fmt.Errorf("%s %q: bound must be a finite non-negative number", flagName, v)
 	}
 	if _, dup := b[name]; dup {
-		return fmt.Errorf("-max %q: duplicate bound for %q", v, name)
+		return fmt.Errorf("%s %q: duplicate bound for %q", flagName, v, name)
 	}
 	b[name] = n
 	return nil
 }
+
+type boundFlag struct {
+	flagName string
+	values   bounds
+}
+
+func (f *boundFlag) String() string     { return f.values.String() }
+func (f *boundFlag) Set(v string) error { return f.values.setFor(f.flagName, v) }
 
 func parseFiniteFloat(s string) (float64, error) {
 	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
@@ -116,11 +130,13 @@ func parseFiniteFloat(s string) (float64, error) {
 
 func runAllocs(args []string, stdout io.Writer) error {
 	fs := cliexit.NewFlagSet("allocs")
-	limits := bounds{}
-	fs.Var(limits, "max", "Name=N: the most allocs/op any sample of Name may report (repeatable)")
+	allocLimits := bounds{}
+	byteLimits := bounds{}
+	fs.Var(&boundFlag{flagName: "-max", values: allocLimits}, "max", "Name=N: the most allocs/op any sample of Name may report (repeatable)")
+	fs.Var(&boundFlag{flagName: "-max-bytes", values: byteLimits}, "max-bytes", "Name=N: the most B/op any sample of Name may report (repeatable)")
 	usage := func(w io.Writer) {
 		fs.SetOutput(w)
-		fmt.Fprintln(w, "usage: benchgate allocs -max Name=N [...] results.txt")
+		fmt.Fprintln(w, "usage: benchgate allocs [-max Name=N] [-max-bytes Name=N] [...] results.txt")
 		fs.PrintDefaults()
 	}
 	help, err := cliexit.ParseFlags(fs, args, stdout, usage)
@@ -130,28 +146,39 @@ func runAllocs(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if fs.NArg() != 1 || len(limits) == 0 {
-		return cliexit.Usagef("usage: benchgate allocs -max Name=N [...] results.txt")
+	if fs.NArg() != 1 || (len(allocLimits) == 0 && len(byteLimits) == 0) {
+		return cliexit.Usagef("usage: benchgate allocs [-max Name=N] [-max-bytes Name=N] [...] results.txt")
 	}
 	f, err := os.Open(fs.Arg(0))
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return checkAllocs(f, limits, stdout)
+	return checkAllocs(f, allocLimits, byteLimits, stdout)
 }
 
 // benchLine matches one result row. The trailing -N is GOMAXPROCS.
-var benchLine = regexp.MustCompile(`^(Benchmark\S+?)(?:-\d+)?\s+\d+\s+.*?(\S+)\s+allocs/op`)
+var (
+	benchLine = regexp.MustCompile(`^(Benchmark\S+?)(?:-\d+)?\s+\d+\s+(.*)$`)
+	allocsRe  = regexp.MustCompile(`(?:^|\s)(\S+)\s+allocs/op(?:\s|$)`)
+	bytesRe   = regexp.MustCompile(`(?:^|\s)(\S+)\s+B/op(?:\s|$)`)
+)
 
-func checkAllocs(r io.Reader, limits bounds, stdout io.Writer) error {
+func checkAllocs(r io.Reader, limits bounds, byteLimits bounds, stdout io.Writer) error {
 	for name, bound := range limits {
 		if math.IsNaN(bound) || math.IsInf(bound, 0) || bound < 0 {
 			return fmt.Errorf("%s: invalid allocs/op bound %v", name, bound)
 		}
 	}
-	worst := map[string]float64{}
-	samples := map[string]int{}
+	for name, bound := range byteLimits {
+		if math.IsNaN(bound) || math.IsInf(bound, 0) || bound < 0 {
+			return fmt.Errorf("%s: invalid B/op bound %v", name, bound)
+		}
+	}
+	worstAllocs := map[string]float64{}
+	allocSamples := map[string]int{}
+	worstBytes := map[string]float64{}
+	byteSamples := map[string]int{}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	for sc.Scan() {
@@ -160,16 +187,30 @@ func checkAllocs(r io.Reader, limits bounds, stdout io.Writer) error {
 			continue
 		}
 		name := strings.TrimPrefix(m[1], "Benchmark")
-		if _, tracked := limits[name]; !tracked {
-			continue
+		metrics := m[2]
+		if _, tracked := limits[name]; tracked {
+			if am := allocsRe.FindStringSubmatch(metrics); am != nil {
+				v, err := parseFiniteFloat(am[1])
+				if err != nil {
+					return fmt.Errorf("%s: unreadable allocs/op %q", name, am[1])
+				}
+				allocSamples[name]++
+				if v > worstAllocs[name] {
+					worstAllocs[name] = v
+				}
+			}
 		}
-		v, err := parseFiniteFloat(m[2])
-		if err != nil {
-			return fmt.Errorf("%s: unreadable allocs/op %q", name, m[2])
-		}
-		samples[name]++
-		if v > worst[name] {
-			worst[name] = v
+		if _, tracked := byteLimits[name]; tracked {
+			if bm := bytesRe.FindStringSubmatch(metrics); bm != nil {
+				v, err := parseFiniteFloat(bm[1])
+				if err != nil {
+					return fmt.Errorf("%s: unreadable B/op %q", name, bm[1])
+				}
+				byteSamples[name]++
+				if v > worstBytes[name] {
+					worstBytes[name] = v
+				}
+			}
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -178,12 +219,22 @@ func checkAllocs(r io.Reader, limits bounds, stdout io.Writer) error {
 	var failures []string
 	for name, bound := range limits {
 		switch {
-		case samples[name] == 0:
+		case allocSamples[name] == 0:
 			failures = append(failures, fmt.Sprintf("%s: no allocs/op sample (not run, or run without -benchmem/ReportAllocs); a gate that did not run is not a pass", name))
-		case worst[name] > bound:
-			failures = append(failures, fmt.Sprintf("%s: %v allocs/op exceeds the bound of %v", name, worst[name], bound))
+		case worstAllocs[name] > bound:
+			failures = append(failures, fmt.Sprintf("%s: %v allocs/op exceeds the bound of %v", name, worstAllocs[name], bound))
 		default:
-			fmt.Fprintf(stdout, "ok   %s: worst %v allocs/op over %d samples (bound %v)\n", name, worst[name], samples[name], bound)
+			fmt.Fprintf(stdout, "ok   %s: worst %v allocs/op over %d samples (bound %v)\n", name, worstAllocs[name], allocSamples[name], bound)
+		}
+	}
+	for name, bound := range byteLimits {
+		switch {
+		case byteSamples[name] == 0:
+			failures = append(failures, fmt.Sprintf("%s: no B/op sample (not run, or run without -benchmem/ReportAllocs); a gate that did not run is not a pass", name))
+		case worstBytes[name] > bound:
+			failures = append(failures, fmt.Sprintf("%s: %v B/op exceeds the bound of %v", name, worstBytes[name], bound))
+		default:
+			fmt.Fprintf(stdout, "ok   %s: worst %v B/op over %d samples (bound %v)\n", name, worstBytes[name], byteSamples[name], bound)
 		}
 	}
 	if len(failures) > 0 {
@@ -254,6 +305,13 @@ func parsePercent(s string) (float64, bool) {
 	return v, err == nil
 }
 
+// The gated units as benchstat's CSV spells them. It rewrites a ns unit to
+// sec, so the cpu-ns/op the benchmarks report arrives as cpu-sec/op.
+const (
+	wallUnit = "sec/op"
+	cpuUnit  = "cpu-sec/op"
+)
+
 func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided map[string]struct{}, stdout io.Writer) error {
 	if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold < 0 {
 		return fmt.Errorf("threshold %v: must be a finite non-negative number", threshold)
@@ -266,21 +324,22 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 		return fmt.Errorf("benchstat csv: %w", err)
 	}
 	base, head, placed := fileSides(records)
-	inTable := false
+	tableUnit := ""
 	// tableSide is set by a table header that names one file: benchstat prints
 	// a package that only one file has rows for as a table of its own, whose
 	// rows have 3 fields on either side. It says which side that table is on.
 	tableSide := sideUnknown
-	rows := 0
+	rows, wallRows := 0, 0
 	var failures []string
 	for _, rec := range records {
 		if len(rec) == 0 {
 			continue
 		}
 		if rec[0] == "" {
-			// A header row: the first column is blank. Only the sec/op table
-			// is gated; B/op and allocs/op follow it in the same file. A short
-			// header is still a header, not a one-sided benchmark.
+			// A header row: the first column is blank. Only the sec/op and
+			// cpu-sec/op tables are gated; B/op and allocs/op follow them in the
+			// same file and are enforced deterministically by `benchgate allocs`.
+			// A short header is still a header, not a one-sided benchmark.
 			if names, ok := fileHeader(rec); ok {
 				tableSide = sideUnknown
 				if len(names) == 1 && placed {
@@ -292,7 +351,11 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 					}
 				}
 			}
-			inTable = len(rec) > 1 && rec[1] == "sec/op"
+			if len(rec) > 1 && (rec[1] == wallUnit || rec[1] == cpuUnit) {
+				tableUnit = rec[1]
+			} else {
+				tableUnit = ""
+			}
 			continue
 		}
 		if len(rec) == 1 && strings.Contains(rec[0], ": ") {
@@ -300,26 +363,29 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 			// not a benchmark row: one of those has at least 3 fields. Without
 			// -benchmem the next package's pkg: line follows a sec/op table
 			// directly and was read as a base-only benchmark.
-			inTable = false
+			tableUnit = ""
 			continue
 		}
-		if !inTable || rec[0] == "geomean" {
+		if tableUnit == "" || rec[0] == "geomean" {
 			continue
 		}
 		// A comparison row has 7 fields. Fewer is a benchmark on only one
-		// side. It must not clear inTable: that used to end the sec/op table
-		// so a later regression was never read, while rows > 0 still passed.
+		// side. It must not clear tableUnit: that used to end the table so a
+		// later regression was never read, while rows > 0 still passed.
 		if len(rec) < 7 {
 			switch {
 			case allowed(allowOneSided, rec[0]):
 			case tableSide == sideHead || (tableSide != sideBase && newOnly(rec)):
 				fmt.Fprintf(stdout, "::notice title=New benchmark::%s has no base sample, so it was not compared\n", rec[0])
 			default:
-				failures = append(failures, fmt.Sprintf("%s: base-only sec/op row (%d fields); a renamed or dropped benchmark is not a pass (allow it with -allow-one-sided)", rec[0], len(rec)))
+				failures = append(failures, fmt.Sprintf("%s: base-only %s row (%d fields); a renamed or dropped benchmark is not a pass (allow it with -allow-one-sided)", rec[0], tableUnit, len(rec)))
 			}
 			continue
 		}
 		rows++
+		if tableUnit == wallUnit {
+			wallRows++
+		}
 		// Checked before the "~" skip: with one sample per side benchstat
 		// calls every row "~", which is exactly the case this guards.
 		if lo, ok := minSampleCount(rec[6]); !ok {
@@ -334,7 +400,7 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 			continue
 		}
 		if delta == "" {
-			return fmt.Errorf("%s: empty delta cell in 7-field sec/op row", rec[0])
+			return fmt.Errorf("%s: empty delta cell in 7-field %s row", rec[0], tableUnit)
 		}
 		pct, ok := parsePercent(delta)
 		if !ok {
@@ -346,7 +412,7 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 		oldC, e1 := parseFiniteFloat(rec[1])
 		newC, e2 := parseFiniteFloat(rec[3])
 		if e1 != nil || e2 != nil {
-			return fmt.Errorf("%s: slower by %s but its sec/op value is unreadable (%q, %q)", rec[0], delta, rec[1], rec[3])
+			return fmt.Errorf("%s: slower by %s but its %s value is unreadable (%q, %q)", rec[0], delta, tableUnit, rec[1], rec[3])
 		}
 		oldCI, ok1 := parsePercent(rec[2])
 		newCI, ok2 := parsePercent(rec[4])
@@ -359,21 +425,22 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 			return fmt.Errorf("%s: slower by %s but its confidence interval is non-finite (%q, %q)", rec[0], delta, rec[2], rec[4])
 		}
 		if newLow <= oldHigh {
-			fmt.Fprintf(stdout, "noise %s: %s but intervals overlap (old %v ± %v%%, new %v ± %v%%)\n", rec[0], delta, oldC, oldCI, newC, newCI)
+			fmt.Fprintf(stdout, "noise %s (%s): %s but intervals overlap (old %v ± %v%%, new %v ± %v%%)\n", rec[0], tableUnit, delta, oldC, oldCI, newC, newCI)
 			continue
 		}
-		failures = append(failures, fmt.Sprintf("%s: %s slower with non-overlapping intervals (old %v ± %v%%, new %v ± %v%%), beyond %v%%", rec[0], delta, oldC, oldCI, newC, newCI, threshold))
+		failures = append(failures, fmt.Sprintf("%s (%s): %s slower with non-overlapping intervals (old %v ± %v%%, new %v ± %v%%), beyond %v%%", rec[0], tableUnit, delta, oldC, oldCI, newC, newCI, threshold))
 	}
 	// One-sided rows first. A file whose only sec/op data is one-sided still
 	// names that benchmark; "no sec/op rows" stays the result when nothing
-	// was classified as a failure and nothing was compared.
+	// was classified as a failure and no wall time was compared. CPU rows do
+	// not stand in for it: every benchmark reports ns/op.
 	if len(failures) > 0 {
 		return cliexit.Findingsf("%s", strings.Join(sorted(failures), "\n"))
 	}
-	if rows == 0 {
+	if wallRows == 0 {
 		return errors.New("no sec/op rows in the benchstat output; the comparison did not happen")
 	}
-	fmt.Fprintf(stdout, "no regression beyond %v%% across %d benchmarks\n", threshold, rows)
+	fmt.Fprintf(stdout, "no regression beyond %v%% across %d benchmark rows\n", threshold, rows)
 	return nil
 }
 
