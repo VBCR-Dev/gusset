@@ -385,7 +385,7 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 			}
 		}
 
-		pkg, err := loadPackageForAnalysis(ctx, t.dir, tags)
+		pkg, err := loadPackageForAnalysis(ctx, t.dir, tags, stderr)
 		if err != nil {
 			fmt.Fprintf(stderr, "gussetvet: %v\n", err)
 			return exitFailed
@@ -435,7 +435,7 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 				fmt.Fprintf(stderr, "gussetvet: %v; R5 was not checked\n", err)
 				return exitFailed
 			}
-			pkg, err := loadPackageForAnalysis(ctx, pkgDir, tags)
+			pkg, err := loadPackageForAnalysis(ctx, pkgDir, tags, stderr)
 			if err != nil {
 				fmt.Fprintf(stderr, "gussetvet: %v\n", err)
 				return exitFailed
@@ -563,7 +563,7 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 	if !sawCgo {
 		return nil, fmt.Errorf("no cgo preamble with #cgo lines in %s", dir)
 	}
-	pkg, err := loadPackageForAnalysis(ctx, dir, ctxExtraTags(ctx))
+	pkg, err := loadPackageForAnalysis(ctx, dir, ctxExtraTags(ctx), io.Discard)
 	if err != nil {
 		return nil, err
 	}
@@ -755,7 +755,7 @@ func checkNoCallbacks(root string) ([]string, error) {
 // checkWrappers requires a Go reference to every export in exports from the
 // ffi package using R1Analyzer.
 func checkWrappers(ctx *build.Context, dir string, exports []string) ([]string, error) {
-	pkg, err := loadPackageForAnalysis(ctx, dir, ctxExtraTags(ctx))
+	pkg, err := loadPackageForAnalysis(ctx, dir, ctxExtraTags(ctx), io.Discard)
 	if err != nil {
 		return nil, err
 	}

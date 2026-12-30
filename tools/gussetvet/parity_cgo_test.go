@@ -70,3 +70,17 @@ func missingDirectives(out string) []string {
 	slices.Sort(got)
 	return got
 }
+
+// TestCLIWarnsOnTypeErrors: a package that does not type-check is still
+// checked, but the CLI says that the typed checks had partial information.
+func TestCLIWarnsOnTypeErrors(t *testing.T) {
+	mod := makeVetModule(t, map[string]string{
+		"go.mod":      "module example.com/broken\n\ngo 1.27\n",
+		"p/broken.go": "package p\n\nimport \"example.com/broken/missing\"\n\nvar X = missing.Y\n",
+		"q/ok.go":     "package q\n\nvar X = 1\n",
+	})
+	_, stderr, _ := runGussetvet(t, mod+"/...")
+	if n := strings.Count(stderr, "load or type error"); n != 1 || !strings.Contains(stderr, "/p has ") {
+		t.Fatalf("want one type-error warning, for p only; stderr:\n%s", stderr)
+	}
+}

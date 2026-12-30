@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,8 +26,10 @@ import (
 // example, in isolated fixtures with missing pkg-config or stub C declarations)
 // while the Go files themselves are syntactically valid, it falls back to
 // parsing and type-checking the build-matched files directly so the exact same
-// go/analysis passes still execute.
-func loadPackageForAnalysis(ctx *build.Context, dir string, tags []string) (*packages.Package, error) {
+// go/analysis passes still execute. Load and type errors do not stop the run,
+// but they leave typed checks with partial information, so warn gets a line
+// naming the first one.
+func loadPackageForAnalysis(ctx *build.Context, dir string, tags []string, warn io.Writer) (*packages.Package, error) {
 	filenames, err := packageFiles(ctx, dir)
 	if err != nil {
 		return nil, err
@@ -65,7 +68,7 @@ func loadPackageForAnalysis(ctx *build.Context, dir string, tags []string) (*pac
 			buildFlags = append(buildFlags, "-tags="+strings.Join(tags, ","))
 		}
 		cfg := &packages.Config{
-			Mode:       packages.LoadAllSyntax,
+			Mode:       packages.LoadSyntax,
 			Dir:        absDir,
 			Env:        env,
 			BuildFlags: buildFlags,
@@ -82,6 +85,9 @@ func loadPackageForAnalysis(ctx *build.Context, dir string, tags []string) (*pac
 				// Syntax errors were already rejected above; clear non-parse type/import
 				// errors (e.g. unresolved external modules in isolated test fixtures) so
 				// checker.Analyze still runs all passes on the parsed AST and TypesInfo.
+				if len(pkg.Errors) > 0 {
+					warnPartialTypes(warn, dir, len(pkg.Errors), pkg.Errors[0])
+				}
 				pkg.Errors = nil
 				pkg.IllTyped = false
 				return pkg, nil
@@ -102,12 +108,17 @@ func loadPackageForAnalysis(ctx *build.Context, dir string, tags []string) (*pac
 		Instances:  make(map[*ast.Ident]types.Instance),
 	}
 	sizes := types.SizesFor("gc", build.Default.GOARCH)
+	var typeErrs []error
 	tcfg := types.Config{
 		Importer: importer.Default(),
 		Sizes:    sizes,
-		Error:    func(error) {}, // ignore unresolved C or external imports in isolated fixtures
+		// Unresolved C or external imports are expected in isolated fixtures.
+		Error: func(err error) { typeErrs = append(typeErrs, err) },
 	}
 	tpkg, _ := tcfg.Check(pkgName, rawFset, rawFiles, info)
+	if len(typeErrs) > 0 {
+		warnPartialTypes(warn, dir, len(typeErrs), typeErrs[0])
+	}
 	if tpkg == nil {
 		tpkg = types.NewPackage(pkgName, pkgName)
 	}
@@ -123,6 +134,11 @@ func loadPackageForAnalysis(ctx *build.Context, dir string, tags []string) (*pac
 		TypesInfo:       info,
 		TypesSizes:      sizes,
 	}, nil
+}
+
+func warnPartialTypes(w io.Writer, dir string, n int, first error) {
+	msg, _, _ := strings.Cut(first.Error(), "\n")
+	fmt.Fprintf(w, "gussetvet: WARNING: %s has %d load or type error(s), so R6/R16 and buffer checks may miss findings there; first: %s\n", dir, n, msg)
 }
 
 // analyzePackage executes the given go/analysis analyzers on pkg via
@@ -213,7 +229,7 @@ func runBufferTicketAnalyzer(ctx *build.Context, dirs []string) ([]string, error
 	tags := ctxExtraTags(ctx)
 	var violations []string
 	for _, dir := range dirs {
-		pkg, err := loadPackageForAnalysis(ctx, dir, tags)
+		pkg, err := loadPackageForAnalysis(ctx, dir, tags, io.Discard)
 		if err != nil {
 			return nil, err
 		}
