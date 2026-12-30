@@ -1,6 +1,7 @@
 package analyzers
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -220,11 +221,11 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 		if file == nil {
 			wasRewritten = true
 			if _, err := os.Stat(origPath); err != nil {
-				continue
+				return nil, fmt.Errorf("stat rewritten Go file %s: %w", origPath, err)
 			}
 			parsed, err := parser.ParseFile(rawFset, origPath, nil, parser.ParseComments)
 			if err != nil {
-				continue
+				return nil, fmt.Errorf("parse rewritten Go file %s: %w", origPath, err)
 			}
 			file = parsed
 			fset = rawFset
@@ -276,26 +277,30 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 	// Discover and parse sibling C sources and headers in PkgDir.
 	if info.PkgDir != "" {
 		entries, err := os.ReadDir(info.PkgDir)
-		if err == nil {
-			var cPaths []string
-			for _, e := range entries {
-				if e.IsDir() {
-					continue
-				}
-				name := e.Name()
-				if IsCSource(name) && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_") {
-					cPaths = append(cPaths, filepath.Join(info.PkgDir, name))
-				}
+		if err != nil {
+			return nil, fmt.Errorf("read package dir %s: %w", info.PkgDir, err)
+		}
+		var cPaths []string
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
 			}
-			sort.Strings(cPaths)
-			info.CFiles = cPaths
-			for _, cp := range cPaths {
-				unit, err := cparse.ParseFile(cp, cparse.ParseOptions{
-					IncludeDirs: includeDirs,
-				})
-				if err == nil && unit != nil {
-					cUnits = append(cUnits, unit)
-				}
+			name := e.Name()
+			if IsCSource(name) && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_") {
+				cPaths = append(cPaths, filepath.Join(info.PkgDir, name))
+			}
+		}
+		sort.Strings(cPaths)
+		info.CFiles = cPaths
+		for _, cp := range cPaths {
+			unit, err := cparse.ParseFile(cp, cparse.ParseOptions{
+				IncludeDirs: includeDirs,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("parse %s: %w", cp, err)
+			}
+			if unit != nil {
+				cUnits = append(cUnits, unit)
 			}
 		}
 	}

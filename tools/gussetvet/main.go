@@ -711,21 +711,25 @@ func checkAllocatorSymmetry(root string) ([]string, error) {
 	}
 
 	// Also scan the C sources and headers in every module package directory.
-	cErr := walkC(root, func(rel, absPath string) {
+	cErr := walkC(root, func(rel, absPath string) error {
 		if crossFreeAllowed[rel] || analyzers.CrossFreeAllowed(rel) {
-			return
+			return nil
 		}
 		unit, err := cparse.ParseFile(absPath, cparse.ParseOptions{
 			IncludeDirs: []string{filepath.Dir(absPath)},
 		})
-		if err != nil || unit == nil {
-			return
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", absPath, err)
+		}
+		if unit == nil {
+			return nil
 		}
 		for _, ref := range unit.AllocRefs {
 			add(fmt.Sprintf(
 				"%s:%d: R4: %s in C file; Rust memory is released only by its own *_free export",
 				rel, ref.Line, ref.Symbol))
 		}
+		return nil
 	})
 	if cErr != nil {
 		return nil, cErr
@@ -916,7 +920,7 @@ func walkGo(root string, visit func(rel string, fset *token.FileSet, file *ast.F
 }
 
 // walkC visits every C source and header of the module at root.
-func walkC(root string, visit func(rel, absPath string)) error {
+func walkC(root string, visit func(rel, absPath string) error) error {
 	replaced, err := replacedDirs(root)
 	if err != nil {
 		return err
@@ -938,8 +942,7 @@ func walkC(root string, visit func(rel, absPath string)) error {
 		if rerr != nil {
 			rel = path
 		}
-		visit(rel, path)
-		return nil
+		return visit(rel, path)
 	})
 }
 

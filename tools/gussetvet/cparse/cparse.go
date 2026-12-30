@@ -370,8 +370,7 @@ func extractFromCC(u *Unit, ast *cc.AST, filename string, lineOffset int) {
 				Line:     fnPos.Line + lineOffset,
 				Column:   fnPos.Column,
 			}
-			locals := collectLocalNames(fn)
-			walkFunctionBody(u, fnName, fn.CompoundStatement, locals, filename, lineOffset)
+			walkFunctionBody(u, fnName, fn, filename, lineOffset)
 
 		case cc.ExternalDeclarationDecl:
 			decl := ed.Declaration
@@ -383,32 +382,149 @@ func extractFromCC(u *Unit, ast *cc.AST, filename string, lineOffset int) {
 	}
 }
 
-// collectLocalNames gathers parameter names and local variable names declared
-// inside fn so local shadowing (e.g. `int free = 0;`) does not false-positive.
-func collectLocalNames(fn *cc.FunctionDefinition) map[string]bool {
-	locals := make(map[string]bool)
-	// Parameter names from fn.Declarator
-	walkReflect(fn.Declarator, func(n any) bool {
-		if pd, ok := n.(*cc.ParameterDeclaration); ok && pd.Declarator != nil {
-			if name := pd.Declarator.Name(); name != "" {
-				locals[name] = true
-			}
-		}
-		return true
-	})
-	// Local variable declarations inside body
-	walkReflect(fn.CompoundStatement, func(n any) bool {
-		if id, ok := n.(*cc.InitDeclarator); ok && id.Declarator != nil {
-			if name := id.Declarator.Name(); name != "" {
-				locals[name] = true
-			}
-		}
-		return true
-	})
-	return locals
+type scopeStack []map[string]bool
+
+func (s *scopeStack) push() {
+	*s = append(*s, nil)
 }
 
-func walkFunctionBody(u *Unit, fnName string, body *cc.CompoundStatement, locals map[string]bool, filename string, lineOffset int) {
+func (s *scopeStack) pop() {
+	if len(*s) > 0 {
+		*s = (*s)[:len(*s)-1]
+	}
+}
+
+func (s *scopeStack) declare(name string) {
+	if name == "" || len(*s) == 0 {
+		return
+	}
+	top := &(*s)[len(*s)-1]
+	if *top == nil {
+		*top = make(map[string]bool)
+	}
+	(*top)[name] = true
+}
+
+func (s scopeStack) isShadowed(name string) bool {
+	for _, scope := range slices.Backward(s) {
+		if scope[name] {
+			return true
+		}
+	}
+	return false
+}
+
+// collectParamNames extracts the parameter names of the function declared by d
+// without descending into nested parameter lists of function-pointer parameters.
+func collectParamNames(d *cc.Declarator) []string {
+	if d == nil {
+		return nil
+	}
+	dd := findFuncDirectDeclarator(d.DirectDeclarator)
+	if dd == nil {
+		return nil
+	}
+	var names []string
+	switch dd.Case {
+	case cc.DirectDeclaratorFuncParam:
+		if dd.ParameterTypeList != nil {
+			for pl := dd.ParameterTypeList.ParameterList; pl != nil; pl = pl.ParameterList {
+				if pl.ParameterDeclaration != nil && pl.ParameterDeclaration.Declarator != nil {
+					if name := pl.ParameterDeclaration.Declarator.Name(); name != "" {
+						names = append(names, name)
+					}
+				}
+			}
+		}
+	case cc.DirectDeclaratorFuncIdent:
+		for il := dd.IdentifierList; il != nil; il = il.IdentifierList {
+			if name := il.Token.SrcStr(); name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
+}
+
+func findFuncDirectDeclarator(dd *cc.DirectDeclarator) *cc.DirectDeclarator {
+	if dd == nil {
+		return nil
+	}
+	switch dd.Case {
+	case cc.DirectDeclaratorFuncParam, cc.DirectDeclaratorFuncIdent:
+		if isParenPointer(dd.DirectDeclarator) {
+			return findFuncDirectDeclarator(dd.DirectDeclarator)
+		}
+		return dd
+	case cc.DirectDeclaratorDecl:
+		if dd.Declarator != nil {
+			return findFuncDirectDeclarator(dd.Declarator.DirectDeclarator)
+		}
+	}
+	return nil
+}
+
+// isParenPointer reports whether dd is a parenthesized pointer declarator such
+// as `(*free)` or `((**free))`, distinguishing function-pointer variables from
+// function prototypes.
+func isParenPointer(dd *cc.DirectDeclarator) bool {
+	for dd != nil && dd.Case == cc.DirectDeclaratorDecl && dd.Declarator != nil {
+		if dd.Declarator.Pointer != nil {
+			return true
+		}
+		dd = dd.Declarator.DirectDeclarator
+	}
+	return false
+}
+
+// isFuncPrototype reports whether d syntactically declares a function prototype
+// (e.g. `void free(void *)`, `void *realloc(void *, size_t)`) rather than a
+// local variable or function pointer (e.g. `void (*free)(void *)`).
+func isFuncPrototype(d *cc.Declarator) bool {
+	if d == nil {
+		return false
+	}
+	return directDeclIsFunc(d.DirectDeclarator)
+}
+
+func directDeclIsFunc(dd *cc.DirectDeclarator) bool {
+	if dd == nil {
+		return false
+	}
+	switch dd.Case {
+	case cc.DirectDeclaratorIdent:
+		return false
+	case cc.DirectDeclaratorDecl:
+		if dd.Declarator == nil {
+			return false
+		}
+		return directDeclIsFunc(dd.Declarator.DirectDeclarator)
+	case cc.DirectDeclaratorFuncParam, cc.DirectDeclaratorFuncIdent:
+		if isParenPointer(dd.DirectDeclarator) {
+			return directDeclIsFunc(dd.DirectDeclarator)
+		}
+		return true
+	case cc.DirectDeclaratorArr, cc.DirectDeclaratorStaticArr, cc.DirectDeclaratorArrStatic, cc.DirectDeclaratorStar:
+		return directDeclIsFunc(dd.DirectDeclarator)
+	default:
+		return false
+	}
+}
+
+func isExternOrTypedef(ds *cc.DeclarationSpecifiers) bool {
+	for ; ds != nil; ds = ds.DeclarationSpecifiers {
+		if ds.Case == cc.DeclarationSpecifiersStorage && ds.StorageClassSpecifier != nil {
+			switch ds.StorageClassSpecifier.Case {
+			case cc.StorageClassSpecifierExtern, cc.StorageClassSpecifierTypedef:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func walkFunctionBody(u *Unit, fnName string, fn *cc.FunctionDefinition, filename string, lineOffset int) {
+	body := fn.CompoundStatement
 	if body == nil {
 		return
 	}
@@ -426,39 +542,142 @@ func walkFunctionBody(u *Unit, fnName string, body *cc.CompoundStatement, locals
 		return true
 	})
 
-	walkReflect(body, func(n any) bool {
-		pe, ok := n.(*cc.PrimaryExpression)
-		if !ok || pe.Case != cc.PrimaryExpressionIdent {
-			return true
+	var scopes scopeStack
+	scopes.push()
+	for _, param := range collectParamNames(fn.Declarator) {
+		scopes.declare(param)
+	}
+	defer scopes.pop()
+
+	visited := make(map[uintptr]bool)
+	var visit func(v reflect.Value)
+	visitFields := func(elem reflect.Value) {
+		if elem.Kind() != reflect.Struct {
+			return
 		}
-		sym := pe.Token.SrcStr()
-		if sym == "" || locals[sym] {
-			return true
+		for i := range elem.NumField() {
+			f := elem.Field(i)
+			if !f.CanInterface() {
+				continue
+			}
+			ft := f.Type()
+			if ft == tokenType || ft == scopePtrType {
+				continue
+			}
+			visit(f)
 		}
-		pos := pe.Position()
-		if pos.Filename != filename {
-			// If expanded from a macro in filename, cc.Token.Position() is the
-			// expansion site in filename; skip symbols purely inside included headers.
-			return true
+	}
+	visit = func(v reflect.Value) {
+		if !v.IsValid() {
+			return
 		}
-		kind := RefValue
-		if callIdents[pe] {
-			kind = RefCall
+		switch v.Kind() {
+		case reflect.Interface:
+			if !v.IsNil() {
+				visit(v.Elem())
+			}
+		case reflect.Pointer:
+			if v.IsNil() {
+				return
+			}
+			ptr := v.Pointer()
+			if visited[ptr] {
+				return
+			}
+			visited[ptr] = true
+			switch n := v.Interface().(type) {
+			case *cc.CompoundStatement:
+				scopes.push()
+				for bl := n.BlockItemList; bl != nil; bl = bl.BlockItemList {
+					visit(reflect.ValueOf(bl.BlockItem))
+				}
+				scopes.pop()
+				return
+			case *cc.IterationStatement:
+				if n.Case == cc.IterationStatementForDecl {
+					scopes.push()
+					visit(reflect.ValueOf(n.Declaration))
+					visit(reflect.ValueOf(n.ExpressionList))
+					visit(reflect.ValueOf(n.ExpressionList2))
+					visit(reflect.ValueOf(n.ExpressionList3))
+					visit(reflect.ValueOf(n.Statement))
+					scopes.pop()
+					return
+				}
+			case *cc.Declaration:
+				switch n.Case {
+				case cc.DeclarationDecl:
+					skipBind := isExternOrTypedef(n.DeclarationSpecifiers)
+					visit(reflect.ValueOf(n.DeclarationSpecifiers))
+					for il := n.InitDeclaratorList; il != nil; il = il.InitDeclaratorList {
+						id := il.InitDeclarator
+						if id == nil {
+							continue
+						}
+						visit(reflect.ValueOf(id.Declarator))
+						visit(reflect.ValueOf(id.Initializer))
+						if !skipBind && id.Declarator != nil && !isFuncPrototype(id.Declarator) {
+							scopes.declare(id.Declarator.Name())
+						}
+					}
+					return
+				case cc.DeclarationAuto:
+					visit(reflect.ValueOf(n.Declarator))
+					visit(reflect.ValueOf(n.Initializer))
+					if n.Declarator != nil && !isFuncPrototype(n.Declarator) {
+						scopes.declare(n.Declarator.Name())
+					}
+					return
+				}
+			case *cc.BlockItem:
+				if n.Case == cc.BlockItemFuncDef {
+					scopes.push()
+					for _, param := range collectParamNames(n.Declarator) {
+						scopes.declare(param)
+					}
+					visit(reflect.ValueOf(n.CompoundStatement))
+					scopes.pop()
+					return
+				}
+			case *cc.PrimaryExpression:
+				if n.Case == cc.PrimaryExpressionIdent {
+					sym := n.Token.SrcStr()
+					if sym == "" || scopes.isShadowed(sym) {
+						return
+					}
+					pos := n.Position()
+					if pos.Filename != filename {
+						// If expanded from a macro in filename, cc.Token.Position() is the
+						// expansion site in filename; skip symbols purely inside included headers.
+						return
+					}
+					kind := RefValue
+					if callIdents[n] {
+						kind = RefCall
+					}
+					ref := Ref{
+						Symbol:   sym,
+						Caller:   fnName,
+						Filename: filename,
+						Line:     pos.Line + lineOffset,
+						Column:   pos.Column,
+						Kind:     kind,
+					}
+					u.Edges[fnName] = append(u.Edges[fnName], ref)
+					if isAllocForbidden(sym) {
+						u.AllocRefs = append(u.AllocRefs, ref)
+					}
+					return
+				}
+			}
+			visitFields(v.Elem())
+		case reflect.Slice:
+			for i := range v.Len() {
+				visit(v.Index(i))
+			}
 		}
-		ref := Ref{
-			Symbol:   sym,
-			Caller:   fnName,
-			Filename: filename,
-			Line:     pos.Line + lineOffset,
-			Column:   pos.Column,
-			Kind:     kind,
-		}
-		u.Edges[fnName] = append(u.Edges[fnName], ref)
-		if isAllocForbidden(sym) {
-			u.AllocRefs = append(u.AllocRefs, ref)
-		}
-		return true
-	})
+	}
+	visit(reflect.ValueOf(body))
 }
 
 func walkFileScopeDecl(u *Unit, decl *cc.Declaration, filename string, lineOffset int) {
