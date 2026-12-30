@@ -414,7 +414,8 @@ cross:
 
 # Native Go fuzzing over the FFI boundary. FUZZTIME is short by default so this is
 # usable locally; CI runs it longer. Pass FUZZ_RACE=1 or run `make fuzz-race` to
-# enable the Go race detector on the fuzz targets.
+# enable the Go race detector on the fuzz targets. That is a local tool: no
+# workflow runs it.
 FUZZTIME ?= 30s
 FUZZ_RACE ?=
 FUZZ_RACE_FLAG := $(if $(filter 1 true yes,$(FUZZ_RACE)),-race,)

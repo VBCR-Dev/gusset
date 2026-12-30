@@ -1404,8 +1404,11 @@ func TestHandleOpSequence_SaturatedSubmitAndLifecycleOps(t *testing.T) {
 	// cfg=0 => pool=1 (ring transport), cfg=4 => pool=1 (pipe-only transport).
 	// Sequence:
 	//   op 0 (x3): submit 3 echo jobs -> 2nd and 3rd hit len(live) >= pool (saturated Submit)
+	//   op 3, 0:   WaitBuffer + Buffer.Read on the first ticket. Before any
+	//              Cancel: a cancel that beats the echo leaves nothing to read
+	//   op 0, 3:   submit again, so a ticket is live whatever the two
+	//              saturated submits did
 	//   op 8, 0:   Handle.Cancel on a live ticket
-	//   op 3, 0:   WaitBuffer + Buffer.Read on a live ticket
 	//   op 9, 0:   Handle.Discard on a live ticket
 	//   op 8, 1:   Handle.Cancel on a spent/unknown ticket
 	//   op 9, 1:   Handle.Discard on a spent/unknown ticket
@@ -1415,8 +1418,9 @@ func TestHandleOpSequence_SaturatedSubmitAndLifecycleOps(t *testing.T) {
 		0, 2,
 		0, 3,
 		0, 4,
-		8, 0,
 		3, 0,
+		0, 3,
+		8, 0,
 		9, 0,
 		8, 1,
 		9, 1,
