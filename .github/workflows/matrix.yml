@@ -1399,8 +1399,9 @@ jobs:
           done
 
       # benchstat exits non-zero only on error, so the threshold is applied by
-      # tools/ci/benchgate: a sec/op row fails the job when it is more than 10%
-      # slower AND its confidence interval does not overlap the base's. A raw
+      # tools/ci/benchgate: a sec/op or cpu-sec/op row (benchstat's name for
+      # cpu-ns/op) fails the job when it is more than 10% slower AND its
+      # confidence interval does not overlap the base's. A raw
       # percentage grep failed run 37855657375 on GussetBufferLarge +14.55%
       # with +-9% and +-7% dispersion, on a commit that only touched tools/.
       - name: Compare and enforce the 10% threshold
@@ -1425,7 +1426,8 @@ jobs:
       # ChannelHop`, which matched the benchmark's name and never read a
       # number. The bounds live in the Makefile (ALLOC_BOUNDS) so `make
       # ci-local` enforces the same ones: ChannelHop (pure Go control) at 0, the
-      # cgo call path at its measured 1. A benchmark absent from new.txt fails.
+      # cgo call path at its measured 1, each with a B/op ceiling. A benchmark
+      # absent from new.txt fails.
       # It reads new.txt only, so a failed regression comparison must not skip
       # it: on 320c56c it never ran because the compare step failed. If new.txt
       # was never written, the gate fails ("a gate that did not run is not a

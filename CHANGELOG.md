@@ -43,10 +43,12 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 - **`gussetseal -stage` no longer deletes its input when a symlink leads to it inside the staging directory (`tools/gussetseal/strip.go`).** It refuses, as it already did for a plain path.
 - **`gussetseal` on Linux keeps common symbols global when it seals with `llvm-objcopy` (`tools/gussetseal/main.go`).** They became local before, and a program linked against the sealed archive could crash. A symbol that is both a COMDAT group name and a common no longer fails the seal with "multiple redefinition".
 - **`cigate lint` runs the tool binary whose version it checked, not another build earlier on `PATH` (`tools/ci/cigate/lint.go`).** `make lint` and CI were not affected.
+- **`gussetseal` and the archive staging step refuse an archive whose symbol table or long-name table is misplaced or repeated, or whose long-name table holds an object (`internal/ltostrip`).**
 - **Rust buffers are freed when `Take` or `BufAlloc` refuses the pointer or length it was given (`internal/ffi/ffi.go`).**
 
 ### Changed
 
+- **The bench job also fails on a CPU time regression over 10% (`cpu-ns/op`), and `make alloc-gate` bounds B/op as well as allocs/op on more benchmarks (`tools/ci/benchgate`, `Makefile`).** `make bench-spin-policy` writes to the platform's own directory, `bench/results/crossover/linux-amd64/` on Linux x86-64.
 - **`gussetseal` on Linux looks for objcopy as `$OBJCOPY`, `llvm-objcopy`, the `llvm-tools` `rust-objcopy`, then the system `objcopy`.** It used `$OBJCOPY` or `objcopy` only. Set `OBJCOPY` to keep using GNU objcopy.
 - **Miri now runs the `Handle`, worker pool and FFI export tests: 138 of the 150 lib tests, with a floor of 130 in `matrix.yml` and `nightly.yml` (`pool/sys.rs`, `miri-reusable.yml`).** The nightly TSan job also plants a data race and fails if it is not reported.
 - **A CI step whose `-run` filter names several tests fails unless each one passes (`-require-pass`, `tests/ci/filtered_tests_guard_test.go`), and `abi-exports.md` is checked against the ABI version and export list.**
