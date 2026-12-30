@@ -470,8 +470,11 @@ func calibratedFromName(name string) (iters int, c calibration, ok bool) {
 }
 
 func humanNanos(ns float64) string {
-	if ns >= 1000 {
+	if ns >= 10000 {
 		return fmt.Sprintf("%.0fµs", ns/1000)
+	}
+	if ns >= 1000 {
+		return fmt.Sprintf("%.1fµs", ns/1000)
 	}
 	return fmt.Sprintf("%.0fns", ns)
 }
@@ -872,9 +875,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// measured 33/90/224/368 and a wall-clock ordering that had since reversed.
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
-	spinPolicy := mustOne(resultsDir, "spin-policy-*.txt")
-	sm := mustLoad(spinPolicy)
-	stale := writeDocTables(sm, *check, darwin, linux)
+	spinFile, spinCaption := loadSpinPolicy(resultsDir)
+	stale := writeDocTables(spinFile.ByName, spinCaption, *check, darwin, linux)
 
 	simdBody := renderSIMDBlock(simdMulti, simdNative, simdSSE2)
 	choosingSIMDBody := simdBody + renderSIMDTable(
@@ -968,10 +970,14 @@ func discoverWorks(m map[string][]benchfile.Sample) []workPoint {
 	return out
 }
 
-// humanDuration turns the benchmark name's "708ns" / "70us" into a label.
+// humanDuration turns the benchmark name's "708ns" / "1290ns" / "70us" into a label.
 func humanDuration(s string) string {
 	switch {
 	case strings.HasSuffix(s, "ns"):
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "ns"))
+		if err == nil && n >= 1000 {
+			return fmt.Sprintf("%.1f µs", float64(n)/1000)
+		}
 		return strings.TrimSuffix(s, "ns") + " ns"
 	case strings.HasSuffix(s, "us"):
 		n, err := strconv.Atoi(strings.TrimSuffix(s, "us"))
@@ -1040,7 +1046,7 @@ func resolveOne(dir, glob string) (string, error) {
 
 // writeDocTables regenerates the measured tables in docs/choosing.md, or in
 // -check mode reports whether they are stale. It returns true when stale.
-func writeDocTables(sm map[string][]benchfile.Sample, check bool, platforms ...platformData) bool {
+func writeDocTables(sm map[string][]benchfile.Sample, spinCaption string, check bool, platforms ...platformData) bool {
 	doc, err := os.ReadFile(docPath)
 	if err != nil {
 		fatal(err)
@@ -1052,7 +1058,7 @@ func writeDocTables(sm map[string][]benchfile.Sample, check bool, platforms ...p
 	}
 	body := renderDocTables(platforms...)
 	if sm != nil {
-		body += renderSpinPolicyTables(sm)
+		body += renderSpinPolicyTables(sm, spinCaption)
 	}
 	return writeDocBlock(docPath, docBlockName, body, check)
 }

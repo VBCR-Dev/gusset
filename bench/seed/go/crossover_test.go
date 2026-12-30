@@ -282,18 +282,54 @@ func calibrate(iters uint32) time.Duration {
 	return best
 }
 
+func formatLabel(iters uint32, d time.Duration) string {
+	if iters == 0 {
+		return "noop"
+	}
+	if d < 10*time.Microsecond {
+		return fmt.Sprintf("%dit-%dns", iters, d.Nanoseconds())
+	}
+	return fmt.Sprintf("%dit-%dus", iters, d.Microseconds())
+}
+
 func label(iters uint32) string {
 	if iters == 0 {
 		return "noop"
 	}
-	d := calibrate(iters)
-	switch {
-	case d < time.Microsecond:
-		return fmt.Sprintf("%dit-%dns", iters, d.Nanoseconds())
-	case d < time.Millisecond:
-		return fmt.Sprintf("%dit-%dus", iters, d.Microseconds())
-	default:
-		return fmt.Sprintf("%dit-%dus", iters, d.Microseconds())
+	return formatLabel(iters, calibrate(iters))
+}
+
+func TestLabelDistinguishesSub10usWorkSizes(t *testing.T) {
+	if got := formatLabel(0, 0); got != "noop" {
+		t.Fatalf("formatLabel(0, 0) = %q, want %q", got, "noop")
+	}
+
+	got1000 := formatLabel(1_000, 1300*time.Nanosecond)
+	got1450 := formatLabel(1_450, 1900*time.Nanosecond)
+	if got1000 != "1000it-1300ns" {
+		t.Errorf("formatLabel(1000, 1.3µs) = %q, want %q", got1000, "1000it-1300ns")
+	}
+	if got1450 != "1450it-1900ns" {
+		t.Errorf("formatLabel(1450, 1.9µs) = %q, want %q", got1450, "1450it-1900ns")
+	}
+	if got1000 == got1450 {
+		t.Errorf("1000it and 1450it collapsed to the same label %q", got1000)
+	}
+
+	for _, tc := range []struct {
+		iters uint32
+		d     time.Duration
+		want  string
+	}{
+		{1_000, 708 * time.Nanosecond, "1000it-708ns"},
+		{1_450, 9999 * time.Nanosecond, "1450it-9999ns"},
+		{10_000, 10 * time.Microsecond, "10000it-10us"},
+		{10_000, 12_500 * time.Nanosecond, "10000it-12us"},
+		{1_000_000, 1300 * time.Microsecond, "1000000it-1300us"},
+	} {
+		if got := formatLabel(tc.iters, tc.d); got != tc.want {
+			t.Errorf("formatLabel(%d, %v) = %q, want %q", tc.iters, tc.d, got, tc.want)
+		}
 	}
 }
 
