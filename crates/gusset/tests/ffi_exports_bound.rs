@@ -57,6 +57,29 @@ pub fn buf_alloc_len(selector: u8, raw: u64) -> usize {
     }
 }
 
+/// Joins scoped concurrent burst handles and propagates any thread panic with
+/// [`std::panic::resume_unwind`] instead of silently dropping it.
+pub fn join_burst_handles<'a, T>(
+    handles: impl IntoIterator<Item = std::thread::ScopedJoinHandle<'a, T>>,
+) -> Vec<T> {
+    let mut results = Vec::new();
+    let mut first_panic = None;
+    for jh in handles {
+        match jh.join() {
+            Ok(val) => results.push(val),
+            Err(payload) => {
+                if first_panic.is_none() {
+                    first_panic = Some(payload);
+                }
+            }
+        }
+    }
+    if let Some(payload) = first_panic {
+        std::panic::resume_unwind(payload);
+    }
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +172,47 @@ mod tests {
                 "export `{sym}` from internal/ffi/exports.txt is missing from fuzz/fuzz_targets/ffi_exports.rs"
             );
         }
+    }
+
+    /// A panic on any concurrent burst worker must propagate out of the burst
+    /// join helper rather than being silently dropped via `if let Ok`.
+    #[test]
+    fn burst_join_propagates_worker_panic() {
+        let outcome = std::panic::catch_unwind(|| {
+            std::thread::scope(|scope| {
+                let handles = vec![
+                    scope.spawn(|| -> usize { 42 }),
+                    scope.spawn(|| -> usize {
+                        panic!("planted burst worker panic");
+                    }),
+                ];
+                join_burst_handles(handles)
+            })
+        });
+
+        let Err(payload) = outcome else {
+            panic!("join_burst_handles silently dropped a worker thread panic");
+        };
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        assert_eq!(msg, Some("planted burst worker panic"));
+    }
+
+    /// Clean burst workers return all results in handle order.
+    #[test]
+    fn burst_join_returns_all_results_when_clean() {
+        let results = std::thread::scope(|scope| {
+            let handles = vec![
+                scope.spawn(|| (vec![1u64, 2], vec![10u64])),
+                scope.spawn(|| (vec![3u64], vec![20u64, 30])),
+            ];
+            join_burst_handles(handles)
+        });
+        assert_eq!(
+            results,
+            vec![(vec![1, 2], vec![10]), (vec![3], vec![20, 30])]
+        );
     }
 }
