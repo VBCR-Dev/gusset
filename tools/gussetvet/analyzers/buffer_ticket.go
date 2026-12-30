@@ -297,21 +297,22 @@ func checkFuncBodyBufferTicket(
 			default:
 				checkExprForBytesAfterFree(stmt, freedNow)
 			}
-
-			// Independently check any nested function literals inside this statement.
-			ast.Inspect(stmt, func(n ast.Node) bool {
-				lit, ok := n.(*ast.FuncLit)
-				if !ok || lit.Body == nil {
-					return true
-				}
-				litBufs := typedBufferParams(pass, lit.Type, hasGussetImport)
-				checkFuncBodyBufferTicket(pass, lit.Body, litBufs, importedPkgs, hasGussetImport)
-				return false
-			})
 		}
 	}
 
 	walkStmts(body.List, copyBufs(knownBufs), make(map[types.Object]int))
+
+	// Check each nested function literal once, in its own scope. Its own nested
+	// literals are reached by the recursive call.
+	ast.Inspect(body, func(n ast.Node) bool {
+		lit, ok := n.(*ast.FuncLit)
+		if !ok {
+			return true
+		}
+		litBufs := typedBufferParams(pass, lit.Type, hasGussetImport)
+		checkFuncBodyBufferTicket(pass, lit.Body, litBufs, importedPkgs, hasGussetImport)
+		return false
+	})
 }
 
 func methodCallObjOnIdent(pass *analysis.Pass, expr ast.Expr, method string, wantArgs int) (types.Object, bool) {

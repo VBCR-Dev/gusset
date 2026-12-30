@@ -92,3 +92,23 @@ func CleanPatterns(ctx context.Context, h *FakeHandle, in *FakeBuffer) (*FakeBuf
 	}
 	return out, nil
 }
+
+type workerPool struct{}
+
+func (p *workerPool) Submit(ctx context.Context, job func()) error { return nil }
+func (p *workerPool) Close() error                                 { return nil }
+
+// A worker pool with Submit and Close is not a Gusset Handle.
+func CleanWorkerPool(ctx context.Context, p *workerPool) {
+	p.Submit(ctx, func() {})
+	_ = p.Submit(ctx, func() {})
+}
+
+// A finding inside a nested literal is reported once.
+func BadNestedLiteral(ctx context.Context, h *FakeHandle, in []byte, ok bool) {
+	if ok {
+		func() {
+			h.Submit(ctx, in) // want `Submit ticket ignored; collect with Wait, WaitBuffer, or Discard`
+		}()
+	}
+}
