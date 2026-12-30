@@ -792,6 +792,43 @@ func TaggedEscape(b *Buffer) []byte {
 		}
 	})
 
+	t.Run("vets a file gated on two custom tags", func(t *testing.T) {
+		root := initRepo(t, map[string]string{
+			"go.mod": "module example.com/r6compound\n\ngo 1.27\n",
+			"caller/base.go": `package caller
+
+type Buffer struct{}
+
+func (*Buffer) Bytes() []byte { return nil }
+func (*Buffer) Free() error   { return nil }
+`,
+			"caller/tagged.go": `//go:build custom_a && custom_b
+
+package caller
+
+func TaggedEscape(b *Buffer) []byte {
+	defer b.Free()
+	view := b.Bytes()
+	return view
+}
+`,
+			"caller/race.go": `//go:build custom_a && race
+
+package caller
+`,
+		})
+		out, err := runGoVet(t, root)
+		if err == nil {
+			t.Fatalf("stepGoVet passed despite R16 violation under -tags custom_a,custom_b:\n%s", out)
+		}
+		if !strings.Contains(out, "R16:") {
+			t.Errorf("expected R16 diagnostic under the tag pair in:\n%s", out)
+		}
+		if strings.Contains(out, "race)") {
+			t.Errorf("race was passed with -tags:\n%s", out)
+		}
+	})
+
 	t.Run("clean non-shim module passes without exports.txt", func(t *testing.T) {
 		root := initRepo(t, map[string]string{
 			"go.mod": "module example.com/r6clean\n\ngo 1.27\n",

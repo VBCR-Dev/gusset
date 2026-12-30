@@ -467,7 +467,13 @@ func discoverModuleBuildTags(root, modDir string, allModules []string) (moduleTa
 				customSet[tag] = true
 			}
 		}
-
+		// A file gated on `a && b` is in neither the -tags a nor the -tags b
+		// build, so the combination needs a run of its own.
+		for _, set := range constraintTagSets(expr, false) {
+			if len(set) > 1 && !slices.ContainsFunc(set, isToolchainTag) {
+				customSet[strings.Join(set, ",")] = true
+			}
+		}
 	}
 
 	return moduleTags{
@@ -1066,6 +1072,12 @@ func goFileImportsC(filename string, data []byte) (bool, error) {
 // so a run never has to pass it with -tags.
 func isStandardBuildTag(tag string) bool {
 	return tag == "cgo" || tag == "unix" || knownGOOS[tag] || knownGOARCH[tag] || goReleaseTagRe.MatchString(tag)
+}
+
+// isToolchainTag reports a tag that only a go command flag or GOEXPERIMENT may
+// set. gussetvet, which only reads files, can still select on one with -tags.
+func isToolchainTag(tag string) bool {
+	return tag == "race" || tag == "msan" || tag == "asan" || strings.HasPrefix(tag, "goexperiment.")
 }
 
 // constraintTagSets returns the sets of custom tags that satisfy expr, or its
