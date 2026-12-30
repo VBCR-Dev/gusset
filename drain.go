@@ -342,6 +342,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 		return s.parkedWaiters.Load() > 0
 	}
 	s.completed[ticket] = res
+	s.uncollectedCount.Store(int32(len(s.completed)))
 	// The worker is done and no waiter is registered. The result stays until
 	// Wait or Close. The permit does not: leaving it in semTickets wedged the
 	// handle after pool_size Submits that nobody waited on.
