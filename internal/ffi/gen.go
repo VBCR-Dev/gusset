@@ -92,12 +92,9 @@ const ArchiveHash = %q
 	return writeAtomic(output, []byte(content))
 }
 
-// builtArchive returns the first archive cargo may have left, release before
-// debug: a path that does not exist is skipped, and any other failure is an
-// error rather than a reason to look further, because staging would read that
-// file too. When CARGO_BUILD_TARGET is set, only the target-qualified output
-// directories are searched so a host archive is never staged for another
-// architecture.
+// searchPaths is searched, or the same two directories under
+// target/$CARGO_BUILD_TARGET when that is set: cargo writes there, and a host
+// archive must never be staged for another architecture.
 func searchPaths() []string {
 	if target := strings.TrimSpace(os.Getenv("CARGO_BUILD_TARGET")); target != "" {
 		return []string{
@@ -108,6 +105,10 @@ func searchPaths() []string {
 	return searched
 }
 
+// builtArchive returns the first archive cargo may have left, release before
+// debug: a path that does not exist is skipped, and any other failure is an
+// error rather than a reason to look further, because staging would read that
+// file too.
 func builtArchive() (string, error) {
 	paths := searchPaths()
 	for _, p := range paths {
