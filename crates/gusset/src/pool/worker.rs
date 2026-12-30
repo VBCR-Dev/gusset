@@ -8,7 +8,7 @@ use super::{
     Handle, JobError, JobOutput, JobResult, TaskPayload, WorkUnit, join_ignoring_panic,
     lock_recover, sys,
 };
-use crate::ffi::guard::{extract_panic_payload, take_panic_location};
+use crate::ffi::guard::{clear_panic_location, extract_panic_payload, take_panic_location};
 use crate::ffi::{LogContext, LogLevel, log_structured};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -86,7 +86,7 @@ fn run_unit(weak: &Weak<Handle>, unit: &WorkUnit) -> JobResult {
     // thread. Entries are keyed by thread id only, and a panic propagated with
     // `resume_unwind` (rayon, cross-thread joins) never runs the hook, so the
     // stale entry was reported as this job's panic site.
-    let _ = take_panic_location();
+    clear_panic_location();
     let dispatch_res = catch_unwind(AssertUnwindSafe(|| {
         #[cfg(feature = "tracing")]
         let _span = {

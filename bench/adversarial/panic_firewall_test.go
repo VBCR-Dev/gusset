@@ -114,3 +114,94 @@ func BenchmarkAdversarialPanicFirewall(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkAdversarialPostPanicSteadyState drives PANIC_LOCATIONS toward high
+// water with a concurrent burst of delayed panics on a 256-worker handle, closes
+// that poisoned handle, and then measures steady-state healthy Call latency on
+// a fresh handle.
+func BenchmarkAdversarialPostPanicSteadyState(b *testing.B) {
+	ctx := context.Background()
+	const highWaterWorkers = 256
+
+	// Use diagnostic mode 9 (20ms sleep) prefixed to mode 1 (panic) so all 256
+	// submissions land before the first worker panics and poisons the handle,
+	// driving PANIC_LOCATIONS.used toward MAX_PANIC_LOCATIONS (256).
+	saturate, err := gusset.Open(gusset.WithPoolSize(highWaterWorkers), gusset.WithDiagnosticEngine())
+	if err != nil {
+		b.Fatalf("saturation Open failed: %v", err)
+	}
+	delayedPanic := []byte{9, 2, 1}
+	tickets := make([]uint64, 0, highWaterWorkers)
+	for range highWaterWorkers {
+		ticket, err := saturate.Submit(ctx, delayedPanic)
+		if err != nil {
+			if errors.Is(err, gusset.ErrPoisoned) {
+				break
+			}
+			_ = saturate.Close()
+			b.Fatalf("saturation Submit unexpected error: %v", err)
+		}
+		tickets = append(tickets, ticket)
+	}
+	for _, ticket := range tickets {
+		_, err := saturate.Wait(ctx, ticket)
+		if err != nil && !errors.Is(err, gusset.ErrPanic) && !errors.Is(err, gusset.ErrPoisoned) {
+			_ = saturate.Close()
+			b.Fatalf("saturation Wait unexpected error: %v", err)
+		}
+	}
+	if err := saturate.Close(); err != nil {
+		b.Fatalf("saturation Close failed: %v", err)
+	}
+
+	ps := poolSize()
+	healthyPayload := []byte{0, 1, 2, 3}
+
+	b.Run("Serial", func(b *testing.B) {
+		h, err := gusset.Open(gusset.WithPoolSize(ps), gusset.WithDiagnosticEngine())
+		if err != nil {
+			b.Fatalf("Open failed: %v", err)
+		}
+		defer h.Close()
+
+		if _, err := h.Call(ctx, healthyPayload); err != nil {
+			b.Fatalf("warm-up Call failed: %v", err)
+		}
+
+		samples := make([]int64, 0, b.N)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			start := time.Now()
+			if _, err := h.Call(ctx, healthyPayload); err != nil {
+				b.Fatalf("Call failed: %v", err)
+			}
+			samples = append(samples, time.Since(start).Nanoseconds())
+		}
+		b.StopTimer()
+		reportLatencyPercentiles(b, samples)
+	})
+
+	b.Run("Parallel", func(b *testing.B) {
+		h, err := gusset.Open(gusset.WithPoolSize(ps), gusset.WithDiagnosticEngine())
+		if err != nil {
+			b.Fatalf("Open failed: %v", err)
+		}
+		defer h.Close()
+
+		if _, err := h.Call(ctx, healthyPayload); err != nil {
+			b.Fatalf("warm-up Call failed: %v", err)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if _, err := h.Call(ctx, healthyPayload); err != nil {
+					b.Errorf("Call failed: %v", err)
+					return
+				}
+			}
+		})
+	})
+}
