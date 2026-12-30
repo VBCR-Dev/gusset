@@ -41,21 +41,6 @@ type pendingObservation struct {
 	completedAt time.Time
 }
 
-// handleMutex wraps sync.Mutex with an optional test-only lock hook.
-// In production onLock is nil, costing one predicted-not-taken atomic pointer
-// load and zero allocations.
-type handleMutex struct {
-	sync.Mutex
-	onLock atomic.Pointer[func()]
-}
-
-func (m *handleMutex) Lock() {
-	if fn := m.onLock.Load(); fn != nil {
-		(*fn)()
-	}
-	m.Mutex.Lock()
-}
-
 // handleState owns the active Gusset runtime session resources (I4).
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
@@ -96,7 +81,7 @@ type handleState struct {
 	// drainErr is why drainPipe stopped, when it stopped with the handle
 	// still open. Stored before drainExited; see closedErr.
 	drainErr atomic.Pointer[drainExitError]
-	mu       handleMutex
+	mu       sync.Mutex
 	cgoMu    sync.RWMutex
 	// pending maps a ticket to its waiter's channel. deliver, and drainPipe's
 	// exit when it sends "handle closed", set the entry to nil as they send;
