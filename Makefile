@@ -360,6 +360,7 @@ bench-adversarial: linked-target-dir
 		BenchmarkAdversarialTailLatency \
 		BenchmarkAdversarialDeadlineStorm \
 		BenchmarkAdversarialPanicFirewall \
+		BenchmarkAdversarialPostPanicSteadyState \
 		BenchmarkAdversarialLargePayload \
 		BenchmarkAdversarialMemLimitGC
 
