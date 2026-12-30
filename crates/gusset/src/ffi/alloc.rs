@@ -521,7 +521,8 @@ fn drain_slots_for_deficit(mut remainder: usize) {
 /// Positive deltas are published to `COUNTERS` *before* being subtracted from
 /// `slot.live_delta` so another thread's cold underflow drain can never observe
 /// those bytes missing from both `COUNTERS` and `slot`.
-#[inline]
+#[cold]
+#[inline(never)]
 fn flush_slot_live(slot: &ThreadSlot) {
     loop {
         let live = slot.live_delta.load(Ordering::Relaxed);
