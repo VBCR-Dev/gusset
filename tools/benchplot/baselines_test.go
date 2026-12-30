@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/xml"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -173,5 +175,71 @@ func TestMultiArmChartsRenderWellFormedSVG(t *testing.T) {
 	assertValidSVG(t, "memory.svg", memSVG)
 	if !strings.Contains(memSVG, "SemCgo (channel semaphore)") {
 		t.Errorf("memory.svg missing SemCgo legend entry")
+	}
+}
+
+func TestMakefileBenchScalingIsolatesReps(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+
+	lines := strings.Split(string(raw), "\n")
+	var recipe []string
+	inTarget := false
+	for _, line := range lines {
+		if !inTarget {
+			if strings.HasPrefix(line, "bench-scaling:") {
+				inTarget = true
+			}
+			continue
+		}
+		if line == "" {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "\t"); ok {
+			recipe = append(recipe, rest)
+			continue
+		}
+		break
+	}
+	if len(recipe) == 0 {
+		t.Fatal("bench-scaling target not found in Makefile")
+	}
+
+	var commands []string
+	var cur strings.Builder
+	for _, line := range recipe {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "@#") || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if before, ok := strings.CutSuffix(trimmed, `\`); ok {
+			cur.WriteString(before)
+			cur.WriteByte(' ')
+			continue
+		}
+		cur.WriteString(trimmed)
+		commands = append(commands, cur.String())
+		cur.Reset()
+	}
+	if cur.Len() > 0 {
+		commands = append(commands, cur.String())
+	}
+
+	for _, transport := range []string{"RawCgo", "SemCgo", "Gusset"} {
+		wantArg := "ThreadScaling/" + transport
+		found := false
+		for _, cmd := range commands {
+			if strings.Contains(cmd, "bench/record.sh") && strings.Contains(cmd, wantArg) {
+				found = true
+				if !strings.Contains(cmd, "RECORD_ISOLATE_REPS=1") {
+					t.Errorf("bench-scaling invocation for %s missing RECORD_ISOLATE_REPS=1: %s", transport, cmd)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("bench-scaling target missing bench/record.sh invocation for %s", transport)
+		}
 	}
 }

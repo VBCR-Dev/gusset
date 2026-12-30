@@ -408,11 +408,22 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 		violations = append(violations, callbacks...)
 	}
 
-	targetDirs := make([]string, 0, len(targets))
-	for _, t := range targets {
-		targetDirs = append(targetDirs, t.dir)
+	var usageDirs []string
+	seenUsageDirs := make(map[string]bool)
+	for _, root := range roots {
+		dirs, err := walkPackageDirs(root)
+		if err != nil {
+			fmt.Fprintf(stderr, "gussetvet: buffer/ticket scan failed: %v\n", err)
+			return exitFailed
+		}
+		for _, d := range dirs {
+			if !seenUsageDirs[d] {
+				seenUsageDirs[d] = true
+				usageDirs = append(usageDirs, d)
+			}
+		}
 	}
-	usageViolations, err := checkBufferAndTicketUsage(ctx, targetDirs)
+	usageViolations, err := checkBufferAndTicketUsage(ctx, usageDirs)
 	if err != nil {
 		fmt.Fprintf(stderr, "gussetvet: buffer/ticket scan failed: %v\n", err)
 		return exitFailed
