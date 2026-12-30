@@ -1330,7 +1330,7 @@ jobs:
           echo "BENCH_BASE=$BASE_SHA" >> "$GITHUB_ENV"
           cargo build --locked --release
           go generate ./internal/ffi
-          go test -c -o "$RUNNER_TEMP/new.test" ./bench
+          GOEXPERIMENT=simd go test -c -o "$RUNNER_TEMP/new.test" ./bench
           go test -c -o "$RUNNER_TEMP/new-root.test" .
           go test -c -o "$RUNNER_TEMP/new-isolate.test" ./internal/isolate
           # Forced twice because the self-hosted runner keeps .git between jobs
@@ -1348,7 +1348,7 @@ jobs:
           (cd "$RUNNER_TEMP/base" && cargo build --locked --release \
             && (cd "$here" && go run ./tools/gussetseal -strip-lto -tree "$RUNNER_TEMP/base/target") \
             && go generate ./internal/ffi \
-            && go test -c -o "$RUNNER_TEMP/old.test" ./bench \
+            && GOEXPERIMENT=simd go test -c -o "$RUNNER_TEMP/old.test" ./bench \
             && go test -c -o "$RUNNER_TEMP/old-root.test" . \
             && go test -c -o "$RUNNER_TEMP/old-isolate.test" ./internal/isolate)
 
@@ -1417,7 +1417,7 @@ jobs:
           set -euo pipefail
           cargo build --locked --release
           go generate ./internal/ffi
-          go test -run '^$' -bench . -skip '^(BenchmarkHandleChurn)$' -benchtime=1s -benchmem -count=10 ./bench/... > new.txt
+          GOEXPERIMENT=simd go test -run '^$' -bench . -skip '^(BenchmarkHandleChurn)$' -benchtime=1s -benchmem -count=10 ./bench/... > new.txt
           go test -run '^$' -bench '^(BenchmarkCallNoopBare|BenchmarkCallNoopTraced)$' -benchtime=1s -benchmem -count=10 . >> new.txt
 
       # R5's noescape claim is only worth something if the allocation count it

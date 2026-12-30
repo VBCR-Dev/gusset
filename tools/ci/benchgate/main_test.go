@@ -20,7 +20,7 @@ func gate() bounds { return bounds{"ChannelHop": 0, "GussetCallNoop": 1} }
 
 func TestAllocsPassesAtTheBound(t *testing.T) {
 	var out bytes.Buffer
-	if err := checkAllocs(strings.NewReader(zeroAllocs), gate(), &out); err != nil {
+	if err := checkAllocs(strings.NewReader(zeroAllocs), gate(), bounds{"ChannelHop": 0, "GussetCallNoop": 1}, &out); err != nil {
 		t.Fatalf("clean summary rejected: %v", err)
 	}
 }
@@ -29,14 +29,55 @@ func TestAllocsPassesAtTheBound(t *testing.T) {
 // allocation count. A fixture with one allocating sample must now fail.
 func TestAllocsFailsWhenOverTheBound(t *testing.T) {
 	over := zeroAllocs + "BenchmarkChannelHop-18 \t 1000 \t 55.0 ns/op \t 8 B/op \t 1 allocs/op\n"
-	err := checkAllocs(strings.NewReader(over), gate(), &bytes.Buffer{})
+	err := checkAllocs(strings.NewReader(over), gate(), nil, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "ChannelHop: 1 allocs/op exceeds the bound of 0") {
 		t.Fatalf("want a ChannelHop bound failure, got %v", err)
 	}
 	cgo := strings.Replace(zeroAllocs, "1 allocs/op", "2 allocs/op", 1)
-	err = checkAllocs(strings.NewReader(cgo), gate(), &bytes.Buffer{})
+	err = checkAllocs(strings.NewReader(cgo), gate(), nil, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "GussetCallNoop: 2 allocs/op exceeds the bound of 1") {
 		t.Fatalf("want a CallNoop bound failure, got %v", err)
+	}
+}
+
+func TestAllocsFailsWhenOverMaxBytesBound(t *testing.T) {
+	over := zeroAllocs + "BenchmarkGussetCallNoop-18 \t 1000 \t 55.0 ns/op \t 24 B/op \t 1 allocs/op\n"
+	err := checkAllocs(strings.NewReader(over), gate(), bounds{"ChannelHop": 0, "GussetCallNoop": 16}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "GussetCallNoop: 24 B/op exceeds the bound of 16") {
+		t.Fatalf("want a GussetCallNoop B/op bound failure, got %v", err)
+	}
+}
+
+func TestAllocsFailsWhenMaxBytesHasNoSample(t *testing.T) {
+	noBytes := "BenchmarkChannelHop-18 \t 1000 \t 55.0 ns/op \t 0 allocs/op\n"
+	err := checkAllocs(strings.NewReader(noBytes), bounds{"ChannelHop": 0}, bounds{"ChannelHop": 0}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "ChannelHop: no B/op sample") {
+		t.Fatalf("want missing B/op sample failure, got %v", err)
+	}
+}
+
+func TestAllocsSupportsSubBenchmarksAndCustomMetrics(t *testing.T) {
+	in := `BenchmarkArea1/ReusedBufCallBuffer/64KiB-4   1603   39677 ns/op   140 B/op   3 allocs/op
+BenchmarkGussetWaitBuffer/4096B-4   3391   35470 ns/op   0 rustbacked/op   4193 B/op   2 allocs/op
+BenchmarkSumSquares/65536B/GussetZeroCopy-4   717   75798 ns/op   864.62 MB/s   8 B/op   1 allocs/op
+`
+	allocLimits := bounds{
+		"Area1/ReusedBufCallBuffer/64KiB":  3,
+		"GussetWaitBuffer/4096B":           2,
+		"SumSquares/65536B/GussetZeroCopy": 1,
+	}
+	byteLimits := bounds{
+		"Area1/ReusedBufCallBuffer/64KiB":  160,
+		"GussetWaitBuffer/4096B":           4256,
+		"SumSquares/65536B/GussetZeroCopy": 16,
+	}
+	if err := checkAllocs(strings.NewReader(in), allocLimits, byteLimits, &bytes.Buffer{}); err != nil {
+		t.Fatalf("clean sub-benchmarks rejected: %v", err)
+	}
+	byteLimits["SumSquares/65536B/GussetZeroCopy"] = 4
+	err := checkAllocs(strings.NewReader(in), allocLimits, byteLimits, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "SumSquares/65536B/GussetZeroCopy: 8 B/op exceeds the bound of 4") {
+		t.Fatalf("want sub-benchmark B/op failure, got %v", err)
 	}
 }
 
@@ -47,7 +88,7 @@ func TestAllocsFailsWhenABenchmarkDidNotRun(t *testing.T) {
 		"only one arm":  "BenchmarkChannelHop-18 \t 1000 \t 55.0 ns/op \t 0 B/op \t 0 allocs/op\n",
 		"summary table": "ChannelHop-18   53.80n ± 5%\n",
 	} {
-		err := checkAllocs(strings.NewReader(in), gate(), &bytes.Buffer{})
+		err := checkAllocs(strings.NewReader(in), gate(), nil, &bytes.Buffer{})
 		if err == nil || !strings.Contains(err.Error(), "no allocs/op sample") {
 			t.Errorf("%s: a gate that did not run passed: %v", name, err)
 		}
@@ -56,7 +97,7 @@ func TestAllocsFailsWhenABenchmarkDidNotRun(t *testing.T) {
 
 func TestAllocsSubBenchmarkNamesAreNotPrefixMatched(t *testing.T) {
 	in := "BenchmarkChannelHopBig-18 \t 1 \t 1 ns/op \t 9 B/op \t 9 allocs/op\n" + zeroAllocs
-	if err := checkAllocs(strings.NewReader(in), gate(), &bytes.Buffer{}); err != nil {
+	if err := checkAllocs(strings.NewReader(in), gate(), bounds{"ChannelHop": 0, "GussetCallNoop": 1}, &bytes.Buffer{}); err != nil {
 		t.Fatalf("a differently named benchmark tripped the gate: %v", err)
 	}
 }
@@ -171,6 +212,35 @@ A-18,1.000,1600%,9.000,0%,+800.00%,p=0.000 n=10
 `
 	if err := checkRegress(strings.NewReader(in), 10, 1, nil, &bytes.Buffer{}); err != nil {
 		t.Fatalf("a B/op row was gated as a timing: %v", err)
+	}
+}
+
+func TestRegressGatesCPUNsPerOp(t *testing.T) {
+	regressed := csvHeader + `GussetCallNoop-18,5e-05,2%,5.05e-05,2%,~,p=0.5 n=10
+geomean,5e-05,,5.05e-05,,+1.00%,
+
+,old.txt,,new.txt,,,
+,cpu-ns/op,CI,cpu-ns/op,CI,vs base,P
+GussetCallNoop-18,12000,2%,18000,2%,+50.00%,p=0.000 n=10
+geomean,12000,,18000,,+50.00%,
+`
+	err := checkRegress(strings.NewReader(regressed), 10, 6, nil, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "GussetCallNoop-18 (cpu-ns/op)") || !strings.Contains(err.Error(), "+50.00%") {
+		t.Fatalf("a +50%% cpu-ns/op regression passed or had wrong error: %v", err)
+	}
+
+	noisy := csvHeader + `GussetCallNoop-18,5e-05,2%,5.05e-05,2%,~,p=0.5 n=10
+
+,old.txt,,new.txt,,,
+,cpu-ns/op,CI,cpu-ns/op,CI,vs base,P
+GussetCallNoop-18,10000,10%,11500,10%,+15.00%,p=0.004 n=10
+`
+	var out bytes.Buffer
+	if err := checkRegress(strings.NewReader(noisy), 10, 6, nil, &out); err != nil {
+		t.Fatalf("overlapping cpu-ns/op intervals failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "noise GussetCallNoop-18 (cpu-ns/op)") {
+		t.Errorf("expected cpu-ns/op noise line, got %q", out.String())
 	}
 }
 
