@@ -85,6 +85,8 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/go:BenchmarkCrossoverParallel":    "seed study, minutes per iteration (512 concurrent calls each); recorded by `make bench-crossover`.",
 	"bench/seed/go:BenchmarkCrossoverSerial":      "seed study; recorded by `make bench-crossover`.",
 	"bench/seed/go:BenchmarkPureGoLoopItem":       "seed study; see BenchmarkBatch16.",
+	"bench/seed/go:BenchmarkSumSquares":           "seed study comparing Go scalar/SIMD, zero-copy RawCgo/SemCgo, and Gusset on sum_squares behind GOEXPERIMENT=simd in its own module (bench/seed/go/go.mod); recorded by bench/record.sh into bench/results/linux-amd64-vm/simd-cgo-*.txt. The gated control is bench:BenchmarkSumSquares.",
+	"bench/seed/go:BenchmarkSumSquaresParallel":   "seed study parallel scaling comparison (Go scalar/SIMD, RawCgo, SemCgo, Gusset) behind GOEXPERIMENT=simd in its own module (bench/seed/go/go.mod); measures Δthreads across transports and is recorded per-transport via bench/record.sh into bench/results/linux-amd64-vm/simd-cgo-*.txt.",
 	"bench/seed/go:BenchmarkThreadPressure":       "measures threads, not time, one transport per process; recorded by `make bench-crossover`.",
 	"bench/seed/go:BenchmarkThreadScaling":        "measures threads, not time; recorded by `make bench-scaling`.",
 	"bench/seed/go:BenchmarkUnbufferedRoundTrip":  "seed study; see BenchmarkBatch16.",
