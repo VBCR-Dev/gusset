@@ -124,7 +124,6 @@ type PackageCgoInfo struct {
 	OrigFiles      []string
 	Directives     map[string]bool // package-wide `#cgo ...` lines from import "C" preambles
 	SawCgo         bool
-	HasCImport     bool
 	GoCRefs        []GoCRef
 	ExportComments []ExportComment
 	CGraph         *cparse.Graph
@@ -254,14 +253,6 @@ func InspectCgo(pass *analysis.Pass) (*PackageCgoInfo, error) {
 		// from the original file so nothing rewritten/elided by cmd/cgo is missed.
 		if wasRewritten {
 			collectRawCRefs(pass, file, fset, origPath, info)
-		}
-
-		// Record whether any raw file imports "C".
-		for _, imp := range file.Imports {
-			if imp.Path.Value == `"C"` {
-				info.HasCImport = true
-				break
-			}
 		}
 
 		// Extract import "C" preambles.
@@ -402,6 +393,15 @@ func resolveOriginalGoFile(fset *token.FileSet, f *ast.File) string {
 	return fset.Position(f.Package).Filename
 }
 
+// cgoSourceName maps a name cmd/cgo invented for a rewritten call back to the C
+// name in the source. cmd/cgo renames only C.malloc, to _CMalloc.
+func cgoSourceName(name string) string {
+	if name == "_CMalloc" {
+		return "malloc"
+	}
+	return name
+}
+
 // collectTypedCRefs walks f using pass.TypesInfo to find C.<name> references
 // (in raw files) and _Cfunc_<name> / _C2func_<name> references (in cgo-rewritten files).
 func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
@@ -410,7 +410,6 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 	for _, imp := range f.Imports {
 		if imp.Path.Value == `"C"` {
 			hasRawCImport = true
-			info.HasCImport = true
 			break
 		}
 	}
@@ -479,6 +478,7 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 				} else {
 					return true
 				}
+				cName = cgoSourceName(cName)
 				if cName == "" || IsExemptCSymbol(cName) {
 					return true
 				}
@@ -491,7 +491,6 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 						return true
 					}
 				}
-				info.HasCImport = true
 				info.GoCRefs = append(info.GoCRefs, GoCRef{
 					Name:     cName,
 					Filename: filepath.Clean(p.Filename),
@@ -526,6 +525,7 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 			} else {
 				return true
 			}
+			cName = cgoSourceName(cName)
 			if cName == "" {
 				return true
 			}
@@ -539,7 +539,6 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 					return true
 				}
 			}
-			info.HasCImport = true
 			info.GoCRefs = append(info.GoCRefs, GoCRef{
 				Name:     cName,
 				Filename: filepath.Clean(p.Filename),
@@ -559,7 +558,6 @@ func collectRawCRefs(pass *analysis.Pass, file *ast.File, fset *token.FileSet, o
 	for _, imp := range file.Imports {
 		if imp.Path.Value == `"C"` {
 			hasCImport = true
-			info.HasCImport = true
 			break
 		}
 	}
