@@ -40,6 +40,8 @@ func TestCalibratedFromName(t *testing.T) {
 		// the loop took somewhere in [709, 710) µs.
 		{"BenchmarkCrossoverSerial/RawCgo/1000000it-709us", 1000000, 709000, 710000, true},
 		{"BenchmarkCrossoverSerial/Gusset/1000it-708ns", 1000, 708, 709, true},
+		{"BenchmarkCrossoverSerial/Gusset/1000it-1290ns", 1000, 1290, 1291, true},
+		{"BenchmarkCrossoverSerial/Gusset/1450it-1890ns", 1450, 1890, 1891, true},
 		{"BenchmarkCrossoverSerial/RawCgo/noop", 0, 0, 0, false},
 		{"BenchmarkThreadScaling/RawCgo/conc512", 0, 0, 0, false},
 	} {
@@ -47,6 +49,26 @@ func TestCalibratedFromName(t *testing.T) {
 		if ok != tc.wantOK || iters != tc.wantIters || c.lo != tc.wantLo || c.hi != tc.wantHi {
 			t.Errorf("calibratedFromName(%q) = (%d, [%v,%v), %v), want (%d, [%v,%v), %v)",
 				tc.name, iters, c.lo, c.hi, ok, tc.wantIters, tc.wantLo, tc.wantHi, tc.wantOK)
+		}
+	}
+}
+
+func TestHumanDurationFormatsSub10usNanosecondsAndLegacyUs(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"708ns", "708 ns"},
+		{"999ns", "999 ns"},
+		{"1000ns", "1.0 µs"},
+		{"1290ns", "1.3 µs"},
+		{"1890ns", "1.9 µs"},
+		{"9999ns", "10.0 µs"},
+		{"7us", "7 µs"},
+		{"12us", "12 µs"},
+		{"1250us", "1.2 ms"},
+	} {
+		if got := humanDuration(tc.in); got != tc.want {
+			t.Errorf("humanDuration(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
