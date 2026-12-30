@@ -1,0 +1,66 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-30T03:14:52Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: . .
+# gusset-bench-commit: 45233d1983f6d8b8f655b487b5432756f35078f2
+# gusset-bench-commit-modified: 0
+# gusset-bench-arms: cargo:gusset/alloc_counters
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 10
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.75
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+# gusset-bench-rust-order: 10 rounds after a discarded round 0; each round ran every arm once; order alternates (odd rounds as listed, even rounds reversed)
+# gusset-bench-rust-round-1: threads_1 threads_2 threads_4 threads_8
+# gusset-bench-rust-round-2: threads_8 threads_4 threads_2 threads_1
+# gusset-bench-rust-round-3: threads_1 threads_2 threads_4 threads_8
+# gusset-bench-rust-round-4: threads_8 threads_4 threads_2 threads_1
+# gusset-bench-rust-round-5: threads_1 threads_2 threads_4 threads_8
+# gusset-bench-rust-round-6: threads_8 threads_4 threads_2 threads_1
+# gusset-bench-rust-round-7: threads_1 threads_2 threads_4 threads_8
+# gusset-bench-rust-round-8: threads_8 threads_4 threads_2 threads_1
+# gusset-bench-rust-round-9: threads_1 threads_2 threads_4 threads_8
+# gusset-bench-rust-round-10: threads_8 threads_4 threads_2 threads_1
+BenchmarkAllocCounters/threads_1	200000	28.1 ns/op
+BenchmarkAllocCounters/threads_1	200000	30.2 ns/op
+BenchmarkAllocCounters/threads_1	200000	29.3 ns/op
+BenchmarkAllocCounters/threads_1	200000	27.8 ns/op
+BenchmarkAllocCounters/threads_1	200000	26.7 ns/op
+BenchmarkAllocCounters/threads_1	200000	28.6 ns/op
+BenchmarkAllocCounters/threads_1	200000	30.4 ns/op
+BenchmarkAllocCounters/threads_1	200000	28.6 ns/op
+BenchmarkAllocCounters/threads_1	200000	27.8 ns/op
+BenchmarkAllocCounters/threads_1	200000	39.5 ns/op
+BenchmarkAllocCounters/threads_2	200000	200.8 ns/op
+BenchmarkAllocCounters/threads_2	200000	207.9 ns/op
+BenchmarkAllocCounters/threads_2	200000	207.4 ns/op
+BenchmarkAllocCounters/threads_2	200000	245.7 ns/op
+BenchmarkAllocCounters/threads_2	200000	231.2 ns/op
+BenchmarkAllocCounters/threads_2	200000	209.3 ns/op
+BenchmarkAllocCounters/threads_2	200000	188.4 ns/op
+BenchmarkAllocCounters/threads_2	200000	200.7 ns/op
+BenchmarkAllocCounters/threads_2	200000	178.7 ns/op
+BenchmarkAllocCounters/threads_2	200000	168.3 ns/op
+BenchmarkAllocCounters/threads_4	200000	548.0 ns/op
+BenchmarkAllocCounters/threads_4	200000	544.5 ns/op
+BenchmarkAllocCounters/threads_4	200000	572.5 ns/op
+BenchmarkAllocCounters/threads_4	200000	626.8 ns/op
+BenchmarkAllocCounters/threads_4	200000	596.6 ns/op
+BenchmarkAllocCounters/threads_4	200000	575.5 ns/op
+BenchmarkAllocCounters/threads_4	200000	553.1 ns/op
+BenchmarkAllocCounters/threads_4	200000	601.4 ns/op
+BenchmarkAllocCounters/threads_4	200000	573.4 ns/op
+BenchmarkAllocCounters/threads_4	200000	597.9 ns/op
+BenchmarkAllocCounters/threads_8	200000	1155.0 ns/op
+BenchmarkAllocCounters/threads_8	200000	1139.1 ns/op
+BenchmarkAllocCounters/threads_8	200000	1135.4 ns/op
+BenchmarkAllocCounters/threads_8	200000	1254.5 ns/op
+BenchmarkAllocCounters/threads_8	200000	1109.8 ns/op
+BenchmarkAllocCounters/threads_8	200000	1135.9 ns/op
+BenchmarkAllocCounters/threads_8	200000	1166.2 ns/op
+BenchmarkAllocCounters/threads_8	200000	1198.4 ns/op
+BenchmarkAllocCounters/threads_8	200000	1224.7 ns/op
+BenchmarkAllocCounters/threads_8	200000	1243.5 ns/op
