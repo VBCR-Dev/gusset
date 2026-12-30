@@ -331,11 +331,41 @@ static void f(void *p) {
 		}
 	})
 
-	t.Run("free_in_own_initializer", func(t *testing.T) {
+	// The scope of a declared name starts after its declarator, before its
+	// initializer (C11 6.2.1p7), so each initializer below names the local.
+	t.Run("own_initializer_names_the_local", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+struct n { int v; };
+extern void gusset_submit(void);
+static void f(void *p) {
+	void (*free)(void *) = free;
+	free(p);
+}
+static void g(void) {
+	struct n *realloc = calloc(1, sizeof(*realloc));
+	int *gusset_submit = malloc(sizeof *gusset_submit);
+	(void)realloc;
+	(void)gusset_submit;
+}
+`
+		u := ParsePreamble("scope.go", src, ParseOptions{})
+		if u.UsedFallback {
+			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
+		}
+		if len(u.AllocRefs) != 0 {
+			t.Fatalf("expected 0 alloc violations, got: %+v", u.AllocRefs)
+		}
+		if tr := Merge(u).FindTrampolines(map[string]bool{"gusset_submit": true}); len(tr) != 0 {
+			t.Fatalf("expected 0 trampolines, got: %+v", tr)
+		}
+	})
+
+	t.Run("earlier_declarator_initializer_names_libc_free", func(t *testing.T) {
 		src := `
 #include <stdlib.h>
 static void f(void *p) {
-	void (*free)(void *) = free;
+	void (*release)(void *) = free, (*free)(void *) = release;
 	free(p);
 }
 `
@@ -344,7 +374,39 @@ static void f(void *p) {
 			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
 		}
 		if len(u.AllocRefs) != 1 || u.AllocRefs[0].Symbol != "free" {
-			t.Fatalf("expected 1 free violation in initializer, got: %+v", u.AllocRefs)
+			t.Fatalf("expected 1 free violation, got: %+v", u.AllocRefs)
+		}
+	})
+
+	// GNU C does not put an __auto_type name in scope until its initializer ends.
+	t.Run("auto_type_initializer_names_libc_free", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+static void f(void *p) {
+	__auto_type free = free;
+	free(p);
+}
+`
+		u := ParsePreamble("scope.go", src, ParseOptions{})
+		if len(u.AllocRefs) == 0 {
+			t.Fatalf("expected a free violation (fallback=%v), got none", u.UsedFallback)
+		}
+	})
+
+	t.Run("params_of_function_returning_array_pointer", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+static int (*f(int free))[3] {
+	(void)free;
+	return 0;
+}
+`
+		u := ParsePreamble("scope.go", src, ParseOptions{})
+		if u.UsedFallback {
+			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
+		}
+		if len(u.AllocRefs) != 0 {
+			t.Fatalf("expected 0 alloc violations, got: %+v", u.AllocRefs)
 		}
 	})
 

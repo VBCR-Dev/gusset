@@ -460,6 +460,9 @@ func findFuncDirectDeclarator(dd *cc.DirectDeclarator) *cc.DirectDeclarator {
 		if dd.Declarator != nil {
 			return findFuncDirectDeclarator(dd.Declarator.DirectDeclarator)
 		}
+	case cc.DirectDeclaratorArr, cc.DirectDeclaratorStaticArr, cc.DirectDeclaratorArrStatic, cc.DirectDeclaratorStar:
+		// A function returning a pointer to an array: int (*f(int n))[3].
+		return findFuncDirectDeclarator(dd.DirectDeclarator)
 	}
 	return nil
 }
@@ -614,14 +617,18 @@ func walkFunctionBody(u *Unit, fnName string, fn *cc.FunctionDefinition, filenam
 						if id == nil {
 							continue
 						}
+						// A name is in scope from the end of its declarator, so its
+						// own initializer refers to the local (C11 6.2.1p7).
 						visit(reflect.ValueOf(id.Declarator))
-						visit(reflect.ValueOf(id.Initializer))
 						if !skipBind && id.Declarator != nil && !isFuncPrototype(id.Declarator) {
 							scopes.declare(id.Declarator.Name())
 						}
+						visit(reflect.ValueOf(id.Initializer))
 					}
 					return
 				case cc.DeclarationAuto:
+					// GNU __auto_type is the exception: the name is in scope only
+					// after the initializer that gives it a type.
 					visit(reflect.ValueOf(n.Declarator))
 					visit(reflect.ValueOf(n.Initializer))
 					if n.Declarator != nil && !isFuncPrototype(n.Declarator) {
