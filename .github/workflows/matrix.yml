@@ -608,13 +608,13 @@ jobs:
       # and drain-exit tests live there, and race plus GOGC=1 is what found the
       # use-after-free and double-Wait park they guard (183b007).
       - name: Go Race Detector
-        run: go test -race -v -timeout 20m . ./tests/e2e/... ./tests/pitfalls/... ./tests/panic_zoo/... ./internal/...
+        run: go test -race -v -timeout 20m . ./tests/e2e/... ./tests/pitfalls/... ./tests/panic_zoo/... ./internal/... ./tests/shutdown ./tests/shutdown_incomplete
 
       # GOGC=1 marks far more aggressively, which is what shakes out a Buffer or
       # Handle being collected while Rust still holds the memory.
       - name: Aggressive GC Test
         if: success() || failure()
-        run: GOGC=1 go test -v -count=5 -timeout 20m . ./tests/e2e/... ./tests/panic_zoo/... ./tests/pitfalls/... ./internal/...
+        run: GOGC=1 go test -v -count=5 -timeout 20m . ./tests/e2e/... ./tests/panic_zoo/... ./tests/pitfalls/... ./internal/... ./tests/shutdown ./tests/shutdown_incomplete
 
   # R14's enforcer (docs/rfc-r14.md). A toolchain bump that changes what a naive
   # second staticlib does, or makes the COMDAT rename unnecessary, or breaks a
