@@ -299,15 +299,21 @@ func (d *LogDrainer) flush(ctx context.Context, stop <-chan struct{}) (int, erro
 		}
 	}
 	total, err := d.drain(ctx, stop, false)
-	// Complete a close that the handler asked for. It is checked after the
-	// token is given back, so a request that found the token taken is seen
-	// here or by the call that took the token next.
-	for err == nil && d.closeAsked.Load() && !d.closed.Load() && d.tryDeliver() {
-		var n int
-		n, err = d.drain(ctx, nil, true)
+	return total + d.finishAskedClose(ctx), err
+}
+
+// finishAskedClose does the final drain of a close that the handler asked for
+// during a delivery. It is called after the token is given back, so a request
+// that found the token taken is seen here or by the call that took the token
+// next. That close has already returned nil, so ctx ending does not cancel the
+// drain; the budget still bounds it.
+func (d *LogDrainer) finishAskedClose(ctx context.Context) int {
+	total := 0
+	for d.closeAsked.Load() && !d.closed.Load() && d.tryDeliver() {
+		n, _ := d.drain(context.WithoutCancel(ctx), nil, true)
 		total += n
 	}
-	return total, err
+	return total
 }
 
 // tryDeliver takes the delivering token if it is free.
@@ -542,5 +548,6 @@ func (d *LogDrainer) CloseContext(ctx context.Context) error {
 		return nil
 	}
 	_, err := d.drain(ctx, nil, true)
+	d.finishAskedClose(ctx)
 	return err
 }

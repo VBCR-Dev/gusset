@@ -1467,3 +1467,45 @@ func BenchmarkDrainLogsBurst(b *testing.B) {
 		}
 	})
 }
+
+// A close from the handler has already returned nil, so the drain it promises
+// runs even if the context of the call running the handler ends meanwhile.
+func TestLogDrainer_CloseFromHandlerSurvivesEndedContext(t *testing.T) {
+	calls := map[string]func(*LogDrainer, context.Context) error{
+		"FlushContext": func(d *LogDrainer, ctx context.Context) error { _, err := d.FlushContext(ctx); return err },
+		"CloseContext": (*LogDrainer).CloseContext,
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			var ring fakeLogRing
+			ring.log("a")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			capH := newCaptureHandler(slog.LevelDebug)
+			var once sync.Once
+			var d *LogDrainer
+			d = newLogDrainer(&callbackHandler{handleFn: func(ctx context.Context, r slog.Record) error {
+				once.Do(func() {
+					ring.log("logged before the close")
+					if err := d.Close(); err != nil {
+						t.Errorf("Close from the handler: %v", err)
+					}
+					cancel()
+				})
+				return capH.Handle(ctx, r)
+			}}, 0, ring.drain, WithMaxDrainRounds(2))
+			within(t, name, func() {
+				if err := call(d, ctx); !errors.Is(err, context.Canceled) {
+					t.Errorf("%s = %v, want context.Canceled", name, err)
+				}
+			})
+			want := []string{"a", "logged before the close"}
+			if got := msgsOf(capH.snapshot()); !slices.Equal(got, want) {
+				t.Errorf("delivered %q, want %q", got, want)
+			}
+			if !d.closed.Load() {
+				t.Error("the drainer is not closed after the final drain")
+			}
+		})
+	}
+}
