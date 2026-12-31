@@ -122,10 +122,9 @@ type handleState struct {
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
-	// inFlightIDs and inFlightIDCounts track in-flight jobs for both
-	// Rust-backed *Buffers (by Rust buffer ID, < 1<<62) and Go-backed id==0
-	// *Buffers (by handle-local synthetic key with bit 63 set), avoiding both
-	// *Buffer escape on Submit and any *Buffer retention in handleState maps.
+	// inFlightIDs and inFlightIDCounts track in-flight jobs for *Buffers by
+	// Buffer.trackingID (avoiding both *Buffer escape on Submit and any
+	// lock/allocation in NewBuffer or Free).
 	inFlightIDs      map[uint64]uint64
 	inFlightIDCounts map[uint64]int32
 	hasInFlightIDs   atomic.Bool

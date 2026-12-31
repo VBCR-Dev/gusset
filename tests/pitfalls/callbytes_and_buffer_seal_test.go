@@ -587,113 +587,243 @@ func TestPitfall_BufferWriteRacesSubmitAndCallBuffer(t *testing.T) {
 				t.Fatalf("initial Write failed: %v", err)
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 
-			var stop atomic.Bool
-			var writeOK, writeInFlight atomic.Int64
-			var submitOK, submitBusy atomic.Int64
-			var callBufOK, callBufBusy atomic.Int64
-
-			var writerWG, submitWG sync.WaitGroup
-
-			// Writer goroutine continuously refills the buffer with a uniform generation byte.
-			writerWG.Go(func() {
-				for gen := 1; !stop.Load() && ctx.Err() == nil; gen++ {
-					fill := byte(gen%251 + 1)
-					err := buf.Write(func(dst []byte) error {
-						dst[0] = 0
-						half := len(dst) / 2
-						for i := 1; i < half; i++ {
-							dst[i] = fill
-						}
-						runtime.Gosched()
-						for i := half; i < len(dst); i++ {
-							dst[i] = fill
-						}
-						return nil
-					})
-					switch {
-					case err == nil:
-						n := writeOK.Add(1)
-						// Yield outside Write so concurrent submitters regularly interleave.
-						if n%4 == 0 {
-							time.Sleep(50 * time.Microsecond)
-						} else {
-							runtime.Gosched()
-						}
-					case errors.Is(err, gusset.ErrBufferInFlight):
-						writeInFlight.Add(1)
-						runtime.Gosched()
-					default:
-						t.Errorf("unexpected Write error: %v", err)
-						return
+			// refill writes one uniform byte in two halves with a yield between
+			// them, so a job admitted during the callback reads a torn payload.
+			refill := func(fill byte) error {
+				return buf.Write(func(dst []byte) error {
+					dst[0] = 0
+					half := len(dst) / 2
+					for i := 1; i < half; i++ {
+						dst[i] = fill
 					}
-				}
-			})
+					runtime.Gosched()
+					for i := half; i < len(dst); i++ {
+						dst[i] = fill
+					}
+					return nil
+				})
+			}
 
-			// Submitter goroutine racing Handle.Submit + Handle.Wait.
-			submitWG.Go(func() {
-				for attempts := 0; (submitOK.Load() < 40 || writeOK.Load() < 10) && ctx.Err() == nil; attempts++ {
-					ticket, err := h.Submit(ctx, buf)
-					if err != nil {
-						if errors.Is(err, gusset.ErrBufferBusy) {
-							submitBusy.Add(1)
-							runtime.Gosched()
-							continue
+			// Each round starts with no job in flight and no callback running,
+			// so its first Write must succeed whatever the scheduler does. The
+			// writer then races both submitters. Its writes are bounded, so
+			// every submitter gets through in the end.
+			const rounds = 60
+			var writeInFlight, busy atomic.Int64
+			for round := range rounds {
+				if err := refill(byte(round%250 + 1)); err != nil {
+					t.Fatalf("round %d: Write on an idle buffer failed: %v", round, err)
+				}
+
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					<-start
+					for n := range 8 {
+						err := refill(byte((round+n)%250 + 2))
+						if errors.Is(err, gusset.ErrBufferInFlight) {
+							writeInFlight.Add(1)
+						} else if err != nil {
+							t.Errorf("round %d: unexpected Write error: %v", round, err)
+							return
 						}
-						t.Errorf("attempt %d: unexpected Submit error: %v", attempts, err)
+						runtime.Gosched()
+					}
+				})
+				wg.Go(func() {
+					<-start
+					ticket, err := h.Submit(ctx, buf)
+					for errors.Is(err, gusset.ErrBufferBusy) {
+						busy.Add(1)
+						runtime.Gosched()
+						ticket, err = h.Submit(ctx, buf)
+					}
+					if err != nil {
+						t.Errorf("round %d: unexpected Submit error: %v", round, err)
 						return
 					}
 					out, err := h.Wait(ctx, ticket)
 					if err != nil {
-						t.Errorf("attempt %d: Wait failed: %v", attempts, err)
+						t.Errorf("round %d: Wait failed: %v", round, err)
 						return
 					}
 					assertUniformPayload(t, "Submit+Wait", out)
-					if n := submitOK.Add(1); n >= 40 || n%8 == 0 {
-						// Periodically leave an idle window outside in-flight jobs so
-						// Buffer.Write is not starved on low-core runners.
-						time.Sleep(100 * time.Microsecond)
+				})
+				wg.Go(func() {
+					<-start
+					out, err := h.CallBuffer(ctx, buf)
+					for errors.Is(err, gusset.ErrBufferBusy) {
+						busy.Add(1)
+						runtime.Gosched()
+						out, err = h.CallBuffer(ctx, buf)
 					}
-				}
-			})
-
-			// Submitter goroutine racing Handle.CallBuffer.
-			submitWG.Go(func() {
-				for attempts := 0; (callBufOK.Load() < 40 || writeOK.Load() < 10) && ctx.Err() == nil; attempts++ {
-					outBuf, err := h.CallBuffer(ctx, buf)
 					if err != nil {
-						if errors.Is(err, gusset.ErrBufferBusy) {
-							callBufBusy.Add(1)
-							runtime.Gosched()
-							continue
-						}
-						t.Errorf("attempt %d: unexpected CallBuffer error: %v", attempts, err)
+						t.Errorf("round %d: unexpected CallBuffer error: %v", round, err)
 						return
 					}
-					if err := outBuf.Read(func(src []byte) error {
+					defer out.Free()
+					if err := out.Read(func(src []byte) error {
 						assertUniformPayload(t, "CallBuffer", src)
 						return nil
 					}); err != nil {
-						t.Errorf("attempt %d: outBuf.Read failed: %v", attempts, err)
+						t.Errorf("round %d: out.Read failed: %v", round, err)
 					}
-					_ = outBuf.Free()
-					if n := callBufOK.Add(1); n >= 40 || n%8 == 0 {
-						time.Sleep(100 * time.Microsecond)
-					}
+				})
+				close(start)
+				wg.Wait()
+				if t.Failed() {
+					return
 				}
-			})
-
-			submitWG.Wait()
-			stop.Store(true)
-			writerWG.Wait()
-			if submitOK.Load() == 0 || callBufOK.Load() == 0 || writeOK.Load() == 0 {
-				t.Fatalf("%s: insufficient interleaving: writeOK=%d writeInFlight=%d submitOK=%d submitBusy=%d callBufOK=%d callBufBusy=%d",
-					tc.name, writeOK.Load(), writeInFlight.Load(), submitOK.Load(), submitBusy.Load(), callBufOK.Load(), callBufBusy.Load())
 			}
-			t.Logf("%s: writeOK=%d writeInFlight=%d submitOK=%d submitBusy=%d callBufOK=%d callBufBusy=%d",
-				tc.name, writeOK.Load(), writeInFlight.Load(), submitOK.Load(), submitBusy.Load(), callBufOK.Load(), callBufBusy.Load())
+			t.Logf("rounds=%d writeInFlight=%d busy=%d", rounds, writeInFlight.Load(), busy.Load())
+		})
+	}
+}
+
+// TestPitfall_BufferRefusedWriteNeverBlocksSubmit submits one buffer from
+// several goroutines while Writes on it are refused because a job is in flight.
+// No callback runs, so no Submit may see ErrBufferBusy.
+// TestSubmitIsNotRefusedByAWriteThatWillNotRun (root package) forces the
+// interleaving; this one looks for others.
+func TestPitfall_BufferRefusedWriteNeverBlocksSubmit(t *testing.T) {
+	const submitters, perSubmitter = 3, 20
+	for _, tc := range []struct {
+		name       string
+		wantZeroID bool
+	}{
+		{name: "go_backed_id0", wantZeroID: true},
+		{name: "rust_backed_id_nonzero", wantZeroID: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := gusset.Open(gusset.WithPoolSize(submitters*perSubmitter+1), gusset.WithDiagnosticEngine())
+			if err != nil {
+				t.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close() // cancels every job below
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			buf := newTestBufferOfKind(t, h, tc.wantZeroID)
+			defer buf.Free()
+			if err := buf.Write(func(dst []byte) error {
+				dst[0], dst[1] = 5, 255 // run for 2.55 s or until cancelled
+				return nil
+			}); err != nil {
+				t.Fatalf("Write on an idle buffer failed: %v", err)
+			}
+			if _, err := h.Submit(ctx, buf); err != nil {
+				t.Fatalf("Submit failed: %v", err)
+			}
+
+			var stop atomic.Bool
+			var refused, ran, busy atomic.Int64
+			var writers, submits sync.WaitGroup
+			for range 2 {
+				writers.Go(func() {
+					for !stop.Load() {
+						err := buf.Write(func([]byte) error {
+							ran.Add(1)
+							return nil
+						})
+						if errors.Is(err, gusset.ErrBufferInFlight) {
+							refused.Add(1)
+						} else if err != nil {
+							t.Errorf("unexpected Write error: %v", err)
+							return
+						}
+					}
+				})
+			}
+			for range submitters {
+				submits.Go(func() {
+					for range perSubmitter {
+						_, err := h.Submit(ctx, buf)
+						if errors.Is(err, gusset.ErrBufferBusy) {
+							busy.Add(1)
+						} else if err != nil {
+							t.Errorf("concurrent Submit = %v, want nil", err)
+							return
+						}
+						runtime.Gosched()
+					}
+				})
+			}
+			submits.Wait()
+			stop.Store(true)
+			writers.Wait()
+			t.Logf("refused writes=%d callbacks=%d busy=%d", refused.Load(), ran.Load(), busy.Load())
+			// A callback can run only if this process stalled for longer than
+			// the jobs do, and then a busy buffer is a correct answer.
+			if busy.Load() != 0 && ran.Load() == 0 {
+				t.Errorf("%d Submits got ErrBufferBusy although no callback ran", busy.Load())
+			}
+		})
+	}
+}
+
+// TestPitfall_CallBufferInFlightBlocksWrite covers the synchronous path, which
+// registers the ticket in the same step as its waiter: Write is refused while
+// CallBuffer's job runs, on both kinds of buffer.
+func TestPitfall_CallBufferInFlightBlocksWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wantZeroID bool
+	}{
+		{name: "go_backed_id0", wantZeroID: true},
+		{name: "rust_backed_id_nonzero", wantZeroID: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
+			if err != nil {
+				t.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			buf := newTestBufferOfKind(t, h, tc.wantZeroID)
+			defer buf.Free()
+			if err := buf.Write(func(dst []byte) error {
+				dst[0], dst[1], dst[2] = 9, 50, 0 // sleep 500 ms, then echo
+				return nil
+			}); err != nil {
+				t.Fatalf("Write failed: %v", err)
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				out, err := h.CallBuffer(ctx, buf)
+				for errors.Is(err, gusset.ErrBufferBusy) { // a Write below was running
+					runtime.Gosched()
+					out, err = h.CallBuffer(ctx, buf)
+				}
+				_ = out.Free()
+				done <- err
+			}()
+			for refused := false; !refused; {
+				select {
+				case err := <-done:
+					t.Fatalf("CallBuffer returned %v before any Write was refused", err)
+				default:
+				}
+				// Until the job is admitted this Write runs and changes nothing.
+				err := buf.Write(func([]byte) error { return nil })
+				refused = errors.Is(err, gusset.ErrBufferInFlight)
+				if err == nil {
+					time.Sleep(time.Millisecond)
+				} else if !refused {
+					t.Fatalf("Write = %v, want nil or ErrBufferInFlight", err)
+				}
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("CallBuffer failed: %v", err)
+			}
+			if err := buf.Write(func([]byte) error { return nil }); err != nil {
+				t.Fatalf("Write after CallBuffer = %v, want nil", err)
+			}
 		})
 	}
 }
