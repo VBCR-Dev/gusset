@@ -9,6 +9,7 @@
 - **`WithSpinPolicy` chooses how a handle waits: `SpinBalanced` (default, unchanged), `SpinLowCPU` (park at once, for CPU quotas and shared hosts) or `SpinLowLatency`.**
 - **`WithTraceExtractor` supplies trace and span ids from a context without a tracing dependency.** Calls whose ids it supplies are marked unsampled, whatever carrier the context holds. To send the sampled bit, have it return false and use a `TraceFlagsCarrier`.
 - **`LogDrainer` (`NewLogDrainer`) forwards the Rust log to a `slog.Handler`.**
+- **`CallStats.ResultBufBytes` reports the bytes of Rust-backed `WaitBuffer` and `CallBuffer` results not yet freed, and a ring completion of 81 to 4096 bytes carries its length, so the reader copies it once instead of twice (`internal/ffi/gusset.h`, `drain.go`).** The length is word 1 of a bare ticket in a ring slot and only a hint; bare tickets in the pipe stay one word. `BufBytes` and `WithBufferBudget` are unchanged.
 - **TLA+ models of ring wake tokens, submit backpressure and handle poisoning run in CI with the Kani proofs (`make check-formal`).**
 
 ### ABI version 3
