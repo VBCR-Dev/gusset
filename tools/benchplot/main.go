@@ -875,7 +875,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// measured 33/90/224/368 and a wall-clock ordering that had since reversed.
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
-	spinFile, spinCaption := loadSpinPolicy(resultsDir)
+	spinFile, spinCaption := loadSpinPolicy(linuxCrossoverDir)
 	stale := writeDocTables(spinFile.ByName, spinCaption, *check, darwin, linux)
 
 	simdBody := renderSIMDBlock(simdMulti, simdNative, simdSSE2)
