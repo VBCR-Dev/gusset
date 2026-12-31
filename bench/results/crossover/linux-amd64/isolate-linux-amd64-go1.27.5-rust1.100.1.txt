@@ -1,111 +1,167 @@
 # gusset-bench: v1
-# gusset-bench-recorded: 2026-12-30T03:21:05Z
-# gusset-bench-host: devbox
-# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-recorded: 2026-12-30T20:44:29Z
+# gusset-bench-host: vm
+# gusset-bench-uname: Linux 6.18.44-fc-v5796 x86_64
 # gusset-bench-package: . ./internal/isolate
-# gusset-bench-commit: e8ced7062225ed34cbc1a3b05a58e7588a3a982e
+# gusset-bench-commit: 88a5ad3a1d7437dfa414d64dbab2182dc7a74ad5
 # gusset-bench-commit-modified: 0
 # gusset-bench-arms: CrossoverSerial/IsolateIPC CrossoverParallel/IsolateIPC
-# gusset-bench-benchtime: 200ms
-# gusset-bench-count: 6
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 10
 # gusset-bench-cpu: default
 # gusset-bench-cpu-idle-before: 99.50
-# gusset-bench-cpu-idle-after: 99.26
+# gusset-bench-cpu-idle-after: 98.52
 # gusset-bench-min-idle: 60
 # gusset-bench-exclusive: yes
 goos: linux
 goarch: amd64
 pkg: github.com/bharathvbcr/gusset/internal/isolate
-cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
-BenchmarkCrossoverSerial/IsolateIPC/noop-4         	     780	    271601 ns/op	    118913 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/noop-4         	     746	    290984 ns/op	    125060 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/noop-4         	     776	    276501 ns/op	    120469 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/noop-4         	     705	    315136 ns/op	    126197 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/noop-4         	     825	    291881 ns/op	    122657 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/noop-4         	     805	    282214 ns/op	    118462 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	     949	    269893 ns/op	    115149 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	     870	    304163 ns/op	    125393 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	     777	    297510 ns/op	    122983 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	     879	    335475 ns/op	    129785 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	     795	    327961 ns/op	    132379 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	     649	    310209 ns/op	    127817 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	     817	    263326 ns/op	    114122 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	     878	    288570 ns/op	    126265 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	     795	    282472 ns/op	    116137 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	     910	    287012 ns/op	    121032 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	     814	    279179 ns/op	    118378 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	     858	    285197 ns/op	    120909 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	     771	    311031 ns/op	    126978 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	     825	    302631 ns/op	    122531 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	     756	    290515 ns/op	    116857 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	     753	    347583 ns/op	    134802 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	     747	    306284 ns/op	    118736 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	     742	    313045 ns/op	    126318 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	     788	    310656 ns/op	    122631 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	     836	    344916 ns/op	    134638 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	     730	    325120 ns/op	    126922 cpu-ns/op	     319 B/op	       5 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	     664	    332778 ns/op	    126789 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	     704	    309443 ns/op	    120574 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	     700	    318016 ns/op	    122720 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	     428	    502295 ns/op	    144395 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	     440	    503936 ns/op	    135589 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	     490	    532337 ns/op	    157094 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	     429	    586193 ns/op	    158706 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	     487	    509307 ns/op	    142318 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	     475	    472464 ns/op	    128194 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     130	   1927259 ns/op	    181938 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     129	   1821820 ns/op	    160891 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     126	   1919704 ns/op	    173873 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     100	   2247961 ns/op	    203940 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     100	   2133454 ns/op	    254930 cpu-ns/op	     320 B/op	       6 allocs/op
-BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     100	   2023435 ns/op	    214610 cpu-ns/op	     320 B/op	       6 allocs/op
+cpu: Intel(R) Xeon(R) Processor @ 2.60GHz
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    7428	    150543 ns/op	     61010 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    7532	    152590 ns/op	     58574 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    7599	    152666 ns/op	     59035 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    7617	    150284 ns/op	     57403 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    7584	    146552 ns/op	     55963 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    8397	    140583 ns/op	     53426 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    8776	    140661 ns/op	     53273 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    7536	    139848 ns/op	     53656 cpu-ns/op	     318 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    9842	    146967 ns/op	     54120 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    6723	    154651 ns/op	     54608 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    8196	    136096 ns/op	     50838 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	   10000	    137282 ns/op	     51992 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    8364	    136652 ns/op	     51727 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    8156	    134967 ns/op	     50918 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    8784	    134041 ns/op	     50869 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    7348	    138627 ns/op	     52053 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    8658	    144288 ns/op	     55459 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    7442	    175747 ns/op	     67836 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    6450	    160906 ns/op	     61912 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    7068	    175110 ns/op	     71178 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    6061	    176134 ns/op	     67785 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    6540	    162534 ns/op	     62207 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    6775	    167159 ns/op	     64082 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    5899	    183626 ns/op	     71693 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    6129	    176451 ns/op	     68132 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    6769	    156906 ns/op	     58885 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    7983	    163047 ns/op	     63152 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    6234	    179912 ns/op	     69558 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    7132	    179230 ns/op	     68817 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    6832	    175704 ns/op	     67681 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    5947	    186255 ns/op	     74056 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    5748	    178611 ns/op	     64973 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    7172	    168028 ns/op	     60536 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    7502	    166667 ns/op	     59913 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    6710	    168469 ns/op	     60594 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    6193	    173972 ns/op	     62861 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    5964	    176510 ns/op	     64308 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    6176	    166268 ns/op	     59220 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    6805	    173201 ns/op	     63639 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    6214	    177214 ns/op	     64730 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    7387	    170043 ns/op	     59476 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    6770	    168749 ns/op	     58843 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    7297	    159821 ns/op	     55915 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    6676	    154536 ns/op	     54385 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    6259	    162289 ns/op	     56929 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    7794	    156059 ns/op	     54106 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    7629	    158531 ns/op	     55466 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    6660	    161618 ns/op	     56821 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    7628	    159326 ns/op	     54899 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    6835	    158095 ns/op	     55501 cpu-ns/op	     319 B/op	       5 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    4046	    264196 ns/op	     63214 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    4520	    269067 ns/op	     64066 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    4023	    273453 ns/op	     69178 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    4086	    279990 ns/op	     66847 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    4214	    290504 ns/op	     70364 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    4087	    322557 ns/op	     78413 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    3764	    311060 ns/op	     75427 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    3559	    317089 ns/op	     77740 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    3694	    324041 ns/op	     79136 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    3550	    309997 ns/op	     74973 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     859	   1516665 ns/op	    121146 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     816	   1460895 ns/op	    114425 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     817	   1465553 ns/op	    114354 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     867	   1450708 ns/op	    113781 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     813	   1516695 ns/op	    120461 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     787	   1503677 ns/op	    120598 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     834	   1409876 ns/op	    102740 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     846	   1401245 ns/op	    101777 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     862	   1441671 ns/op	    109711 cpu-ns/op	     320 B/op	       6 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     801	   1449584 ns/op	    109760 cpu-ns/op	     320 B/op	       6 allocs/op
 PASS
-ok  	github.com/bharathvbcr/gusset/internal/isolate	13.278s
+ok  	github.com/bharathvbcr/gusset/internal/isolate	101.172s
 goos: linux
 goarch: amd64
 pkg: github.com/bharathvbcr/gusset/internal/isolate
-cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
-BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    1929	    135810 ns/op	     73991 cpu-ns/op	         0 Δthreads	     320 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    2343	    108855 ns/op	     63130 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    2017	    106450 ns/op	     58835 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    2430	     90787 ns/op	     55338 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    2584	     91927 ns/op	     54218 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    2714	    111796 ns/op	     63925 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    2137	     94749 ns/op	     52852 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    2539	     86092 ns/op	     51048 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    2700	     90172 ns/op	     57525 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    2515	     91061 ns/op	     54584 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    2546	     92586 ns/op	     55686 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    2788	     87391 ns/op	     51854 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    2401	     83740 ns/op	     53272 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    3016	     95828 ns/op	     56534 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    2475	     90628 ns/op	     54098 cpu-ns/op	         0 Δthreads	     319 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    2635	     93055 ns/op	     54782 cpu-ns/op	         0 Δthreads	     320 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    2721	    125768 ns/op	     68150 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    1807	    155412 ns/op	     89129 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    2235	    118501 ns/op	     65613 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    1935	    125074 ns/op	     71076 cpu-ns/op	         0 Δthreads	     319 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    1837	    110508 ns/op	     63894 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    2133	    114766 ns/op	     62466 cpu-ns/op	         0 Δthreads	     319 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    2250	     98609 ns/op	     56620 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    2592	     91186 ns/op	     51692 cpu-ns/op	         0 Δthreads	     319 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    2224	    110778 ns/op	     64101 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    1992	    101660 ns/op	     60552 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    2098	    102658 ns/op	     57839 cpu-ns/op	         0 Δthreads	     319 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    2247	     98181 ns/op	     55339 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    2611	     93212 ns/op	     53264 cpu-ns/op	         0 Δthreads	     319 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    2121	     97600 ns/op	     55483 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    1519	    170934 ns/op	     71932 cpu-ns/op	         0 Δthreads	     319 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    1532	    147444 ns/op	     68818 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    1485	    151320 ns/op	     75759 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    1460	    146780 ns/op	     71193 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    1732	    144382 ns/op	     67894 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    1573	    146415 ns/op	     75074 cpu-ns/op	         0 Δthreads	     319 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	     468	    504447 ns/op	    116314 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	     426	    493668 ns/op	    106197 cpu-ns/op	         0 Δthreads	     321 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	     446	    508683 ns/op	    107020 cpu-ns/op	         0 Δthreads	     321 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	     464	    503474 ns/op	    104981 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	     464	    504866 ns/op	    106994 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
-BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	     476	    504323 ns/op	    115624 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
+cpu: Intel(R) Xeon(R) Processor @ 2.60GHz
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	   25544	     51672 ns/op	     28773 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	   23527	     46816 ns/op	     25248 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	   23390	     53936 ns/op	     28958 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	   22074	     53859 ns/op	     27178 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	   21909	     49902 ns/op	     26147 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	   24970	     46811 ns/op	     25606 cpu-ns/op	         1.000 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	   23168	     45557 ns/op	     24626 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	   28327	     46167 ns/op	     24828 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	   24558	     46332 ns/op	     24407 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	   25442	     46845 ns/op	     25313 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	   24886	     53923 ns/op	     29267 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	   21301	     56874 ns/op	     31015 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	   21081	     50424 ns/op	     27040 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	   23367	     50940 ns/op	     27463 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	   24087	     53552 ns/op	     28909 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	   22987	     53014 ns/op	     28798 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	   21978	     58114 ns/op	     32037 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	   19776	     59694 ns/op	     32189 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	   22298	     53282 ns/op	     29367 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	   21715	     49608 ns/op	     26683 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	   23280	     50355 ns/op	     27121 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	   24786	     51315 ns/op	     27699 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	   22622	     50814 ns/op	     27292 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	   22941	     52582 ns/op	     28095 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	   22987	     55504 ns/op	     30134 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	   21240	     51549 ns/op	     27675 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	   23698	     50242 ns/op	     27042 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	   23516	     53113 ns/op	     28560 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	   23085	     57290 ns/op	     31387 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	   21782	     51937 ns/op	     27039 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	   20107	     54587 ns/op	     27017 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	   21321	     53101 ns/op	     26119 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	   22358	     54043 ns/op	     26540 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	   22752	     55824 ns/op	     27809 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	   22903	     55700 ns/op	     27823 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	   21280	     54149 ns/op	     26935 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	   21061	     53930 ns/op	     26937 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	   20948	     56785 ns/op	     27961 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	   20637	     57465 ns/op	     28592 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	   21375	     54041 ns/op	     26605 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	   20560	     54253 ns/op	     25656 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	   21733	     55521 ns/op	     26534 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	   22226	     57154 ns/op	     27234 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	   22084	     54022 ns/op	     25343 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	   21748	     53274 ns/op	     24850 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	   21992	     54803 ns/op	     26092 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	   22376	     55334 ns/op	     26308 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	   20318	     57844 ns/op	     27674 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	   20583	     57251 ns/op	     27172 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	   21890	     55301 ns/op	     25981 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	   13466	     94856 ns/op	     34648 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	   13614	     99034 ns/op	     36901 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	   12955	     92373 ns/op	     34098 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	   12463	     92171 ns/op	     34369 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	   12766	     96856 ns/op	     34566 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	   12040	    106834 ns/op	     37541 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	   10000	    103233 ns/op	     39266 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	   12367	     98937 ns/op	     37143 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	   10000	    100701 ns/op	     37429 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	   10000	    100867 ns/op	     38256 cpu-ns/op	         0 Δthreads	     319 B/op	       5 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    3001	    413625 ns/op	     66324 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    2505	    450916 ns/op	     74147 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    2461	    420194 ns/op	     70332 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    2592	    398127 ns/op	     62982 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    3049	    406078 ns/op	     63383 cpu-ns/op	         0 Δthreads	     319 B/op	       6 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    2872	    423066 ns/op	     64623 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    2688	    441025 ns/op	     69596 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    2665	    424197 ns/op	     67637 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    2510	    434053 ns/op	     68251 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    2298	    484321 ns/op	     74981 cpu-ns/op	         0 Δthreads	     320 B/op	       6 allocs/op
 PASS
-ok  	github.com/bharathvbcr/gusset/internal/isolate	15.792s
+ok  	github.com/bharathvbcr/gusset/internal/isolate	119.900s

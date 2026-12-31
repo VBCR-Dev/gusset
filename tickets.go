@@ -44,6 +44,7 @@ func (s *handleState) takeUnclaimedLocked() []uint64 {
 		}
 	}
 	s.completed = make(map[uint64]callResult)
+	s.uncollectedCount.Store(0)
 	s.notifyUncollectedLocked()
 	return ids
 }

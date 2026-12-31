@@ -169,6 +169,13 @@ jobs:
           go test -timeout 10m ./...
           go run ./tools/ci/cigate test-filtered -- go test -run SIMD -count=1 ./bench
 
+      # The raw-cgo half of the SIMD comparison in docs/choosing.md lives in
+      # bench/seed/go, a separate module the step above does not reach. This
+      # checks that Go scalar, Go SIMD, raw cgo and Gusset return the same sum.
+      - name: SIMD kernel parity across raw cgo and Gusset
+        if: success() || failure()
+        run: make test-simd-parity
+
       # Tool CLI contract tests run with GOWORK=off and -count=1 so parent
       # workspace files or cached test results never hide exit-code regressions,
       # and any skipped compiled-binary test fails the job.

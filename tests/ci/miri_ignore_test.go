@@ -47,13 +47,16 @@ import (
 // in the Miri job; add it here then.
 var needsOS = regexp.MustCompile(`\blibc::socket\(|\blibc::setsockopt\(|\blibc::sigaltstack\(|\blibc::mprotect\(|\blibc::pthread_sigmask\(|\blibc::pthread_getattr_np\(|\blibc::F_[GS]ETPIPE_SZ\b|\bCommand::new\(|\bset_status\([^;]*\bO_APPEND\b`)
 
-// miriStubs are the pool/sys.rs functions that make a needsOS call but not under
-// Miri. One that loses its cfg(miri) counts as an OS function again.
+// miriStubs are the functions that make a needsOS call but not under Miri: four
+// in pool/sys.rs, and the ffi/alloc.rs test helper that runs its caller in a
+// child process everywhere else. One that loses its cfg(miri) counts as an OS
+// function again.
 var miriStubs = []string{
 	"block_sigpipe_on_this_thread",
 	"current_thread_stack_size",
 	"ensure_pipe_capacity",
 	"install_sigaltstack",
+	"runs_alone",
 }
 
 var miriCfg = regexp.MustCompile(`cfg!\(miri\)|\bnot\(miri\)`)
