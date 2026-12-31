@@ -433,6 +433,42 @@ func TestGussetParity_CargoManifestParityAndDrift(t *testing.T) {
 	})
 }
 
+// Every rust-version a manifest declares is checked, in the section that means
+// it, whatever TOML spelling it uses.
+func TestGussetParity_CargoManifestEveryDeclarationIsChecked(t *testing.T) {
+	const manifest = "bench/r14/engine_a/Cargo.toml"
+	for _, tc := range []struct{ name, body, want string }{
+		{"package drifts behind a correct workspace.package",
+			"[workspace]\n\n[workspace.package]\nrust-version = \"1.100\"\n\n[package]\nname = \"a\"\nrust-version = \"1.90\"\n",
+			`declares rust-version = "1.90"`},
+		{"metadata does not stand in for the package",
+			"[package]\nname = \"a\"\n\n[package.metadata.x]\nrust-version = \"1.100\"\n\n[workspace]\n",
+			"missing rust-version"},
+		{"workspace.package does not stand in for the package",
+			"[workspace]\n\n[workspace.package]\nrust-version = \"1.100\"\n\n[package]\nname = \"a\"\n",
+			"missing rust-version"},
+		{"inheriting from a drifted workspace.package",
+			"[workspace]\n\n[workspace.package]\nrust-version = \"1.90\"\n\n[package]\nname = \"a\"\nrust-version.workspace = true\n",
+			`declares rust-version = "1.90"`},
+		{"root inherits its own workspace.package",
+			"[workspace]\n\n[workspace.package]\nrust-version = \"1.100\"\n\n[package]\nname = \"a\"\nrust-version.workspace = true\n", ""},
+		{"inline table inherits",
+			"[package]\nname = \"a\"\nrust-version = { workspace = true }\n", ""},
+		{"literal string",
+			"[package] # a\nname = \"a\"\nrust-version = '1.100' # floor\n\n[workspace]\n", ""},
+	} {
+		files := baseFixture()
+		files[manifest] = tc.body
+		probs := problemsFor(t, files)
+		if tc.want == "" && probs != "" {
+			t.Errorf("%s: refused:\n%s", tc.name, probs)
+		}
+		if tc.want != "" && !strings.Contains(probs, manifest+": "+tc.want) {
+			t.Errorf("%s: want %q, got:\n%s", tc.name, tc.want, probs)
+		}
+	}
+}
+
 func TestGussetParity_VersionsEnvAndAlpineImageDrift(t *testing.T) {
 	t.Run("bumping GO_VERSION in versions.env flags go.mod, workflow, and alpine image", func(t *testing.T) {
 		files := baseFixture()
@@ -485,6 +521,16 @@ func TestGussetParity_VersionsEnvAndAlpineImageDrift(t *testing.T) {
 		files[".github/workflows/extra.yml"] = "jobs:\n  musl:\n    steps:\n      - run: docker run --rm \"$GOLANG_ALPINE_IMAGE\" true\n"
 		if probs := problemsFor(t, files); !strings.Contains(probs, "references $GOLANG_ALPINE_IMAGE without sourcing tools/ci/versions.env") {
 			t.Fatalf("unsourced $GOLANG_ALPINE_IMAGE was not caught:\n%s", probs)
+		}
+	})
+
+	// Each step is a new shell: sourcing in one step sets nothing in the next.
+	t.Run("versions.env sourced only by another step fails", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/extra.yml"] = "jobs:\n  musl:\n    steps:\n      - run: |\n          . tools/ci/versions.env\n" +
+			"      - if: always()\n        run: docker run --rm \"$GOLANG_ALPINE_IMAGE\" true\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "references $GOLANG_ALPINE_IMAGE without sourcing tools/ci/versions.env") {
+			t.Fatalf("image variable sourced in another step was not caught:\n%s", probs)
 		}
 	})
 }

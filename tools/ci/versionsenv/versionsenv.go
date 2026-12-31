@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -17,6 +18,7 @@ const RelPath = "tools/ci/versions.env"
 var (
 	reVarLine = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)=(.*)$`)
 	reMajMin  = regexp.MustCompile(`^(\d+\.\d+)(?:\.\d+)?$`)
+	reExact   = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 	reDigest  = regexp.MustCompile(`^[^\s@]+@sha256:[0-9a-f]{64}$`)
 )
 
@@ -67,7 +69,8 @@ func LoadFile(path string) (map[string]string, error) {
 }
 
 // ParseToolchainPins parses raw versions.env content and validates that all
-// required toolchain pins are present and non-empty.
+// required toolchain pins are present and exact. pinparity builds its allow
+// list from them, so a floating value here would let every workflow float.
 func ParseToolchainPins(raw string) (ToolchainPins, error) {
 	vars := Parse(raw)
 	required := []string{
@@ -88,7 +91,7 @@ func ParseToolchainPins(raw string) (ToolchainPins, error) {
 	if len(missing) > 0 {
 		return ToolchainPins{}, fmt.Errorf("%s missing required toolchain pins: %s", RelPath, strings.Join(missing, ", "))
 	}
-	return ToolchainPins{
+	pins := ToolchainPins{
 		GoVersion:         vars["GO_VERSION"],
 		GoToolchain:       vars["GO_TOOLCHAIN"],
 		RustRelease:       vars["RUST_RELEASE"],
@@ -96,7 +99,56 @@ func ParseToolchainPins(raw string) (ToolchainPins, error) {
 		RustSkew:          vars["RUST_SKEW"],
 		GolangAlpineImage: vars["GOLANG_ALPINE_IMAGE"],
 		GolangAlpineDate:  vars["GOLANG_ALPINE_DATE"],
-	}, nil
+	}
+	if err := pins.validate(); err != nil {
+		return ToolchainPins{}, err
+	}
+	return pins, nil
+}
+
+// validate requires exact X.Y.Z releases that agree with each other. RUST_SKEW
+// may be X.Y, but only below the floor, so it cannot readmit a two-part floor.
+func (p ToolchainPins) validate() error {
+	for _, v := range []struct{ name, value string }{
+		{"GO_VERSION", p.GoVersion},
+		{"RUST_RELEASE", p.RustRelease},
+		{"RUST_FLOOR", p.RustFloor},
+	} {
+		if !reExact.MatchString(v.value) {
+			return fmt.Errorf("%s: %s=%q must be an exact X.Y.Z release", RelPath, v.name, v.value)
+		}
+	}
+	if p.GoToolchain != "go"+p.GoVersion {
+		return fmt.Errorf("%s: GO_TOOLCHAIN=%q must be go%s, the GO_VERSION release", RelPath, p.GoToolchain, p.GoVersion)
+	}
+	skewMinor, err := MajorMinor(p.RustSkew)
+	if err != nil {
+		return fmt.Errorf("%s: RUST_SKEW: %w", RelPath, err)
+	}
+	floorMinor, err := p.RustFloorMajorMinor()
+	if err != nil {
+		return fmt.Errorf("%s: RUST_FLOOR: %w", RelPath, err)
+	}
+	if !versionLess(skewMinor, floorMinor) {
+		return fmt.Errorf("%s: RUST_SKEW=%q must be an older minor than RUST_FLOOR=%s", RelPath, p.RustSkew, p.RustFloor)
+	}
+	if versionLess(p.RustRelease, p.RustFloor) {
+		return fmt.Errorf("%s: RUST_FLOOR=%s is newer than RUST_RELEASE=%s", RelPath, p.RustFloor, p.RustRelease)
+	}
+	return nil
+}
+
+// versionLess compares two dotted versions with the same number of parts.
+func versionLess(a, b string) bool {
+	as, bs := strings.Split(a, "."), strings.Split(b, ".")
+	for i := range min(len(as), len(bs)) {
+		x, _ := strconv.Atoi(as[i])
+		y, _ := strconv.Atoi(bs[i])
+		if x != y {
+			return x < y
+		}
+	}
+	return false
 }
 
 // LoadFromRoot loads and validates ToolchainPins from <root>/tools/ci/versions.env.

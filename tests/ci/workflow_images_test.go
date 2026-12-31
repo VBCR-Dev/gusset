@@ -31,7 +31,8 @@ var (
 	rustupPipe        = regexp.MustCompile(`rustup\.rs\b`)
 	versionsVar       = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)=(.*)$`)
 	versionsEnvSource = regexp.MustCompile(`(?:^[ \t]*|[;&|]\s*)(?:\.|source)\s+\S*tools/ci/versions\.env\b`)
-	stepBoundaryLine  = regexp.MustCompile(`^\s*-\s+(?:name|run|uses|id):`)
+	// A step at its fixed indent, whatever key opens it (workflowSteps).
+	stepBoundaryLine = regexp.MustCompile(`^ {6}- `)
 )
 
 // splitComment separates a trailing ` # comment` from a YAML value.
@@ -556,6 +557,15 @@ func TestPlantedImageViolationsAreCaught(t *testing.T) {
 		"        run: |",
 		`          docker run --rm "$GOLANG_ALPINE_IMAGE" true`,
 	}
+	// Each step is a new shell, whatever key opens it.
+	otherStepRun := []string{
+		"      - name: Read the pins",
+		"        run: |",
+		"          . tools/ci/versions.env",
+		"      - if: always()",
+		"        run: |",
+		`          docker run --rm "$GOLANG_ALPINE_IMAGE" true`,
+	}
 	otherVarRun := []string{
 		"      - name: Run musl",
 		"        run: |",
@@ -567,6 +577,9 @@ func TestPlantedImageViolationsAreCaught(t *testing.T) {
 	}
 	if v := containerImageViolationsWithVars("x.yml", unsourcedRun, pinnedVars); len(v) == 0 {
 		t.Error("unsourced $GOLANG_ALPINE_IMAGE was not caught")
+	}
+	if v := containerImageViolationsWithVars("x.yml", otherStepRun, pinnedVars); len(v) == 0 {
+		t.Error("$GOLANG_ALPINE_IMAGE sourced only in an earlier step was not caught")
 	}
 	if v := containerImageViolationsWithVars("x.yml", sourcedRun, unpinnedVars); len(v) == 0 {
 		t.Error("sourced $GOLANG_ALPINE_IMAGE resolving to unpinned tag was not caught")

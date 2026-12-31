@@ -18,8 +18,8 @@
 //     install/default, rustup target add --toolchain, RUSTUP_TOOLCHAIN,
 //     GOTOOLCHAIN, golang:*-alpine images) is on an allow list derived from
 //     tools/ci/versions.env: GO_VERSION, GO_TOOLCHAIN, RUST_RELEASE, exact
-//     RUST_FLOOR, RUST_SKEW, GOLANG_ALPINE_IMAGE (or $GOLANG_ALPINE_IMAGE with
-//     tools/ci/versions.env sourced), or a dated RUST_NIGHTLY/RUST_BETA the
+//     RUST_FLOOR, RUST_SKEW, GOLANG_ALPINE_IMAGE (or $GOLANG_ALPINE_IMAGE in
+//     a step that sources tools/ci/versions.env), or a dated RUST_NIGHTLY/RUST_BETA the
 //     same workflow defines. Anything else fails, so a new spelling of "float"
 //     (including a two-part floor pin) is refused rather than missed; an exempt
 //     module/manifest the listing did not return, and workflows that name no
@@ -85,12 +85,12 @@ var (
 	reGoDirective               = regexp.MustCompile(`(?m)^go\s+(\S+)\s*$`)
 	reToolchainDirective        = regexp.MustCompile(`(?m)^toolchain\s+(\S+)\s*$`)
 	reRustChannel               = regexp.MustCompile(`(?m)^\s*channel\s*=\s*"([^"]+)"\s*$`)
-	reCargoRustVersion          = regexp.MustCompile(`(?m)^\s*rust-version\s*=\s*"([^"]+)"\s*(?:#.*)?$`)
-	reCargoRustVersionWorkspace = regexp.MustCompile(`(?m)^\s*rust-version\.workspace\s*=\s*true\s*(?:#.*)?$`)
-	reCargoWorkspaceSection     = regexp.MustCompile(`(?m)^\s*\[workspace\]\s*(?:#.*)?$`)
+	reCargoSection              = regexp.MustCompile(`^\s*\[+\s*([^\[\]]+?)\s*\]+\s*(?:#.*)?$`)
+	reCargoRustVersion          = regexp.MustCompile(`^\s*rust-version\s*=\s*(?:"([^"]+)"|'([^']+)')\s*(?:#.*)?$`)
+	reCargoRustVersionWorkspace = regexp.MustCompile(`^\s*rust-version(?:\.workspace\s*=\s*true|\s*=\s*\{\s*workspace\s*=\s*true\s*\})\s*(?:#.*)?$`)
 	reGolangAlpineRef           = regexp.MustCompile(`\bgolang:[^\s"'` + "`" + `\\]*-alpine[^\s"'` + "`" + `\\]*`)
 	reGolangAlpineVar           = regexp.MustCompile(`\$\{?GOLANG_ALPINE_IMAGE\}?\b`)
-	reSourcesVersionsEnv        = regexp.MustCompile(`(?m)(?:^[ \t]*|[;&|]\s*)(?:\.|source)\s+\S*tools/ci/versions\.env\b`)
+	reSourcesVersionsEnv        = regexp.MustCompile(`(?:^[ \t]*|[;&|]\s*)(?:\.|source)\s+\S*tools/ci/versions\.env\b`)
 
 	// Every place a workflow names a toolchain. Each captured value must be on
 	// the allow list (allowedRust, allowedGo, allowedGoToolchain): a value
@@ -218,6 +218,39 @@ func goModules(root string) ([]string, error) {
 // cargoManifests lists the Cargo.toml files git tracks under root.
 func cargoManifests(root string) ([]string, error) {
 	return trackedFilesByName(root, "Cargo.toml")
+}
+
+// cargoMSRV is what one Cargo.toml says about rust-version, in the two sections
+// where Cargo reads it.
+type cargoMSRV struct {
+	hasPackage, isRoot bool
+	pkg, workspacePkg  string // literal value, "" when absent
+	inherits           bool   // [package] takes the workspace's value
+}
+
+func parseCargoMSRV(text string) cargoMSRV {
+	var c cargoMSRV
+	section := ""
+	for _, line := range strings.Split(text, "\n") {
+		if m := reCargoSection.FindStringSubmatch(line); m != nil {
+			section = m[1]
+			c.hasPackage = c.hasPackage || section == "package"
+			c.isRoot = c.isRoot || section == "workspace" || strings.HasPrefix(section, "workspace.")
+			continue
+		}
+		if section == "package" && reCargoRustVersionWorkspace.MatchString(line) {
+			c.inherits = true
+		}
+		if m := reCargoRustVersion.FindStringSubmatch(line); m != nil {
+			switch section {
+			case "package":
+				c.pkg = m[1] + m[2]
+			case "workspace.package":
+				c.workspacePkg = m[1] + m[2]
+			}
+		}
+	}
+	return c
 }
 
 func checkGussetParity(opts options) []string {
@@ -355,31 +388,28 @@ func checkGussetParity(opts options) []string {
 			problems = append(problems, fmt.Sprintf("%s: %v", rel, err))
 			continue
 		}
-		text := string(raw)
+		c := parseCargoMSRV(string(raw))
 		if cargoMSRVExempt[rel] {
-			got := "(missing)"
-			if m := reCargoRustVersion.FindStringSubmatch(text); m != nil {
-				got = m[1]
+			got := c.pkg
+			if got == "" {
+				got = "(missing)"
 			}
 			if got != expectedRustSkew {
 				problems = append(problems, fmt.Sprintf("%s: declares rust-version = %q, but it is exempt only at RUST_SKEW=%q", rel, got, expectedRustSkew))
 			}
 			continue
 		}
-		if reCargoRustVersionWorkspace.MatchString(text) {
-			if rel == "Cargo.toml" || reCargoWorkspaceSection.MatchString(text) {
-				problems = append(problems, fmt.Sprintf("%s: declares rust-version.workspace = true, but standalone/root manifests must declare rust-version = %q", rel, wantCargoMSRV))
-			}
-			continue
-		}
-		if m := reCargoRustVersion.FindStringSubmatch(text); m != nil {
-			got := m[1]
-			if got != wantCargoMSRV && got != expectedRustFloor {
+		for _, got := range []string{c.workspacePkg, c.pkg} {
+			if got != "" && got != wantCargoMSRV && got != expectedRustFloor {
 				problems = append(problems, fmt.Sprintf("%s: declares rust-version = %q, expected %q (from RUST_FLOOR=%s)", rel, got, wantCargoMSRV, expectedRustFloor))
 			}
-			continue
 		}
-		problems = append(problems, fmt.Sprintf("%s: missing rust-version (expected %q or rust-version.workspace = true)", rel, wantCargoMSRV))
+		switch {
+		case c.inherits && c.isRoot && c.workspacePkg == "":
+			problems = append(problems, fmt.Sprintf("%s: declares rust-version.workspace = true, but standalone/root manifests must declare rust-version = %q", rel, wantCargoMSRV))
+		case !c.inherits && c.pkg == "" && (c.hasPackage || c.workspacePkg == ""):
+			problems = append(problems, fmt.Sprintf("%s: missing rust-version (expected %q or rust-version.workspace = true)", rel, wantCargoMSRV))
+		}
 	}
 	for rel := range cargoMSRVExempt {
 		if !contains(cargos, rel) {
@@ -715,13 +745,21 @@ func workflowPinProblems(rel, text string, allWorkflows map[string]string, expec
 		}
 	}
 
-	sourcesVersions := reSourcesVersionsEnv.MatchString(text)
+	// Each step is its own shell, so versions.env counts only for the step that
+	// sources it, from the sourcing line on.
+	sourcesVersions := false
 	for _, line := range strings.Split(text, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 		code := reYAMLComment.ReplaceAllString(line, "")
+		if strings.HasPrefix(line, "      - ") {
+			sourcesVersions = false
+		}
+		if reSourcesVersionsEnv.MatchString(code) {
+			sourcesVersions = true
+		}
 		for _, m := range reGolangAlpineRef.FindAllString(code, -1) {
 			pins++
 			v := toolchainValue(m)
@@ -762,5 +800,5 @@ func main() {
 		}
 		os.Exit(1)
 	}
-	fmt.Println("pinparity: OK (go.mod lines, CI workflow Go and Rust pins aligned)")
+	fmt.Println("pinparity: OK (go.mod lines, Cargo.toml rust-version, CI workflow Go and Rust pins aligned)")
 }

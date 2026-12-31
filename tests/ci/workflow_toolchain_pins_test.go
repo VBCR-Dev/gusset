@@ -232,8 +232,8 @@ func rustBetaPinViolations(all map[string][]string, now time.Time) []string {
 
 // versionsEnvAlpinePinViolations checks that GOLANG_ALPINE_IMAGE in
 // tools/ci/versions.env matches GO_VERSION's major.minor with a full sha256
-// digest, and that GOLANG_ALPINE_DATE is a valid YYYY-MM-DD date at most
-// maxPinAgeDays old relative to now.
+// digest, and that GOLANG_ALPINE_DATE is a valid YYYY-MM-DD date, not in the
+// future and at most maxPinAgeDays old relative to now.
 func versionsEnvAlpinePinViolations(pins versionsenv.ToolchainPins, now time.Time) []string {
 	var out []string
 	nowDay := utcDay(now)
@@ -255,6 +255,9 @@ func versionsEnvAlpinePinViolations(pins versionsenv.ToolchainPins, now time.Tim
 		out = append(out, fmt.Sprintf("%s: GOLANG_ALPINE_DATE=%q must be a valid YYYY-MM-DD date: %v", versionsenv.RelPath, pins.GolangAlpineDate, err))
 	} else {
 		ageDays := int(nowDay.Sub(pinDate).Hours() / 24)
+		if ageDays < -1 { // one day of slack for a pin dated east of UTC
+			out = append(out, fmt.Sprintf("%s: GOLANG_ALPINE_DATE=%s is in the future, so it would never go stale", versionsenv.RelPath, pins.GolangAlpineDate))
+		}
 		if ageDays > maxPinAgeDays {
 			out = append(out, fmt.Sprintf("%s: GOLANG_ALPINE_DATE=%s is %d days old (max %d days)", versionsenv.RelPath, pins.GolangAlpineDate, ageDays, maxPinAgeDays))
 		}
@@ -645,6 +648,15 @@ func TestPlantedToolchainPinViolationsAreCaught(t *testing.T) {
 			at:   now, // 51 days after 2026-10-24
 			want: "51 days old",
 		},
+		{
+			name: "GOLANG_ALPINE_DATE in the future never goes stale",
+			mutate: func(p versionsenv.ToolchainPins) versionsenv.ToolchainPins {
+				p.GolangAlpineDate = "2027-12-14"
+				return p
+			},
+			at:   now,
+			want: "is in the future",
+		},
 	}
 	for _, tc := range versionsEnvCases {
 		got := versionsEnvAlpinePinViolations(tc.mutate(basePins), tc.at)
@@ -683,5 +695,91 @@ func TestPlantedToolchainPinViolationsAreCaught(t *testing.T) {
 	}
 	if v, n := containerPinDateViolations(varWFs, basePins, now); len(v) != 0 || n != 2 {
 		t.Errorf("$GOLANG_ALPINE_IMAGE workflow pins: violations=%v checked=%d, want 0 violations and 2 checked", v, n)
+	}
+}
+
+// versionsEnvSourceViolations reports a step that sources tools/ci/versions.env
+// where that cannot work: before the job checked the repository out, from
+// another working directory, or in a shell that has no `.` builtin.
+func versionsEnvSourceViolations(name string, lines []string) ([]string, int) {
+	var out []string
+	checked := 0
+	for _, job := range splitJobs(lines) {
+		jobLines := strings.Split(job, "\n")
+		loc := name + ": " + strings.TrimSpace(jobLines[0])
+		checkedOut := false
+		for _, step := range workflowSteps(jobLines) {
+			sources := false
+			for _, ll := range logicalLines(strings.Split(stepRunBody(step), "\n")) {
+				sources = sources || versionsEnvSource.MatchString(ll.text)
+			}
+			for i, l := range step {
+				key := strings.TrimSpace(l)
+				if i == 0 {
+					key = strings.TrimSpace(strings.TrimPrefix(key, "- "))
+				} else if indentOf(l) != 8 {
+					continue
+				}
+				if strings.HasPrefix(key, "uses: actions/checkout@") {
+					checkedOut = true
+				}
+				if !sources {
+					continue
+				}
+				if strings.HasPrefix(key, "working-directory:") {
+					out = append(out, loc+" sources versions.env from another "+key)
+				}
+				if v, ok := strings.CutPrefix(key, "shell:"); ok {
+					if f := strings.Fields(unquote(strings.TrimSpace(v))); len(f) == 0 || (f[0] != "bash" && f[0] != "sh") {
+						out = append(out, loc+" sources versions.env under "+key)
+					}
+				}
+			}
+			if sources {
+				checked++
+				if !checkedOut {
+					out = append(out, loc+" sources versions.env before actions/checkout")
+				}
+			}
+		}
+	}
+	return out, checked
+}
+
+func TestVersionsEnvIsSourcedOnlyWhereItExists(t *testing.T) {
+	checked := 0
+	for name, lines := range workflows(t) {
+		v, n := versionsEnvSourceViolations(name, lines)
+		checked += n
+		for _, p := range v {
+			t.Error(p)
+		}
+		for i, l := range lines {
+			// A defaults block or a Windows runner changes the shell of every step.
+			if k := strings.TrimSpace(l); n > 0 && (k == "defaults:" || strings.HasPrefix(k, "runs-on:") && strings.Contains(k, "windows")) {
+				t.Errorf("%s:%d: %q changes the default shell of a workflow that sources versions.env", name, i+1, k)
+			}
+		}
+	}
+	if checked < 3 {
+		t.Errorf("found %d steps that source versions.env, want at least the 3 musl jobs", checked)
+	}
+
+	const checkout = "      - uses: actions/checkout@0\n"
+	const run = "        run: |\n          . tools/ci/versions.env\n"
+	for _, tc := range []struct{ name, steps, want string }{
+		{"checked out", checkout + "      - name: x\n" + run, ""},
+		{"explicit bash", checkout + "      - name: x\n        shell: bash -e {0}\n" + run, ""},
+		{"no checkout", "      - name: x\n" + run, "before actions/checkout"},
+		{"checkout afterwards", "      - name: x\n" + run + checkout, "before actions/checkout"},
+		{"checkout in another job", checkout + "  other:\n    steps:\n      - name: x\n" + run, "before actions/checkout"},
+		{"pwsh", checkout + "      - name: x\n        shell: pwsh\n" + run, "shell: pwsh"},
+		{"other directory", checkout + "      - name: x\n        working-directory: fuzz\n" + run, "working-directory: fuzz"},
+	} {
+		v, n := versionsEnvSourceViolations("x.yml", strings.Split("jobs:\n  a:\n    steps:\n"+tc.steps, "\n"))
+		got := strings.Join(v, "\n")
+		if n != 1 || (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("%s: checked %d steps, violations %q, want %q", tc.name, n, got, tc.want)
+		}
 	}
 }
