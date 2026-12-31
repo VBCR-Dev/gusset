@@ -55,6 +55,7 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 - **Rust buffers are freed when `Take` or `BufAlloc` refuses the pointer or length it was given (`internal/ffi/ffi.go`).**
 - **`go generate ./internal/ffi` stages the archive from `target/$CARGO_BUILD_TARGET` when that variable is set, and fails if none is there instead of staging the host's (`internal/ffi/gen.go`).**
 - **`gusset_handle_ring` returns `FFI_POISONED` on a poisoned handle and writes no out pointer (R10), and a panic while `guard_ffi_init` or `guard_ffi_void` logs a caught panic no longer aborts the process (R2) (`crates/gusset/src/ffi/mod.rs`, `guard.rs`, `DECISIONS.md` 2026-12-31).** A C host that attached a ring after the poison got `FFI_OK` before. Go callers see no change.
+- **`Submit` and `CallBuffer` return the new `ErrBufferBusy` while a `Write` or `View` callback is running on the buffer, so an engine can no longer read half-written input (`buffer.go`, `submit.go`, R16).** Submit again once the callback has returned. `Write` on a small result kept in Go memory now also returns `ErrBufferInFlight` while a job is using it.
 
 ### Changed
 

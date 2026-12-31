@@ -132,6 +132,9 @@ func (h *Handle) CallBytes(ctx context.Context, in []byte) ([]byte, error) {
 // WaitBuffer, including the KeepAlive that stops the input Buffer's AddCleanup
 // backstop from freeing Rust memory while Rust is still resolving its id.
 //
+// Like Submit, it returns [ErrBufferBusy] while a [Buffer.Write] or
+// [Buffer.View] callback is running on in.
+//
 // The caller owns both buffers. Free the input when the call returns, and the
 // output when done with it; AddCleanup is a backstop on each, not a plan.
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
@@ -181,6 +184,10 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 // past it can still land their results. A ctx deadline (or cancel) is what ends
 // the block, and the error then matches both [ErrTooManyUncollected] and
 // ctx.Err(). Submit never returns [ErrTooManyUncollected] on its own.
+//
+// Submit returns [ErrBufferBusy], without running the job, while a
+// [Buffer.Write] or [Buffer.View] callback is running on a *Buffer input. One
+// buffer may be submitted any number of times at once.
 //
 // ctx only bounds Submit itself and stamps its deadline into the job. Cancelling
 // ctx after Submit has returned does not cancel the job; only a [Handle.Wait]
@@ -297,6 +304,12 @@ func (s *handleState) prepareSubmitInput(raw []byte, buf *Buffer, spillBufID uin
 		}
 		if v.state != s {
 			return nil, 0, errors.New("gusset: buffer belongs to a different handle")
+		}
+		if v.access.Load()&bufferWriting != 0 {
+			// submitPrepared checks again. This one refuses a Submit made from
+			// inside the buffer's own callback before it waits for a permit or
+			// for room under maxUncollected, with the callback held open.
+			return nil, 0, ErrBufferBusy
 		}
 		bufferID = v.id
 		if bufferID == 0 {
@@ -461,15 +474,19 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 		return 0, nil, callResult{}, 0, false, errHandlePoisoned
 	}
 	if buf != nil {
-		buf.sealed.Store(true)
-		if bufferID != 0 {
-			buf.inFlight.Add(1)
+		if !buf.beginSubmit() {
+			s.cgoMu.RUnlock()
+			<-s.sem
+			if woken {
+				s.passOnUncollected()
+			}
+			return 0, nil, callResult{}, 0, false, ErrBufferBusy
 		}
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
-		if buf != nil && bufferID != 0 {
-			buf.inFlight.Add(-1)
+		if buf != nil {
+			buf.endSubmit()
 		}
 		s.cgoMu.RUnlock()
 		<-s.sem
@@ -506,13 +523,13 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 		}
 	} else {
 		s.semTickets[ticket] = struct{}{}
-		if buf != nil && bufferID != 0 {
+		if trackID := buf.trackingID(); trackID != 0 {
 			if s.inFlightIDs == nil {
 				s.inFlightIDs = make(map[uint64]uint64)
 				s.inFlightIDCounts = make(map[uint64]int32)
 			}
-			s.inFlightIDs[ticket] = bufferID
-			s.inFlightIDCounts[bufferID]++
+			s.inFlightIDs[ticket] = trackID
+			s.inFlightIDCounts[trackID]++
 			s.hasInFlightIDs.Store(true)
 		}
 		if syncWait {
@@ -529,8 +546,8 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 			}
 		}
 	}
-	if buf != nil && bufferID != 0 {
-		buf.inFlight.Add(-1)
+	if buf != nil {
+		buf.endSubmit()
 	}
 	var hasDeferredObs bool
 	var deferredObs pendingObservation

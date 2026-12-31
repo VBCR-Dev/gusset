@@ -17,6 +17,27 @@ import (
 // belong in Phase 4 isolation, not in-process posix_memalign.
 const MaxBufferBytes = 1 << 30
 
+// Bits of Buffer.access. At most one of claimed and writing is set, and only by
+// the goroutine that holds Buffer.mu.
+const (
+	// bufferReadOnly is set by an explicit Seal and stops Write and View.
+	bufferReadOnly uint32 = 1 << 31
+	// bufferSubmitted is set when a Submit hands the buffer to the engine,
+	// even if the engine then refuses it, and stops View for good.
+	bufferSubmitted uint32 = 1 << 30
+	// bufferWriting is set while a Write or View callback runs. A Submit that
+	// finds it is refused with ErrBufferBusy.
+	bufferWriting uint32 = 1 << 29
+	// bufferClaimed is set while Write looks for in-flight jobs, before its
+	// callback may run. A Submit that finds it takes the claim away instead of
+	// being refused, and the Write answers ErrBufferInFlight.
+	bufferClaimed uint32 = 1 << 28
+	// bufferSubmitting masks the count of Submits between beginSubmit and the
+	// registration of their ticket in handleState.inFlightIDs. Each holds a
+	// pool permit, so the count cannot reach bufferClaimed.
+	bufferSubmitting uint32 = bufferClaimed - 1
+)
+
 // Buffer wraps a 64-byte aligned buffer (R16): Rust-owned memory (ID is
 // non-zero), or, for a WaitBuffer or CallBuffer result of 4 KiB or less that
 // the engine returned as bytes, Go memory (ID is 0).
@@ -24,22 +45,20 @@ type Buffer struct {
 	// mu covers freed and data together. Free writes both; Bytes reads both.
 	// An atomic on freed alone still races the slice header: Bytes can load
 	// freed==false and then read data while Free nils it.
-	mu    sync.Mutex
-	id    uint64
-	state *handleState
-	data  []byte
-	freed atomic.Bool
-	// sealed stops View. Submit sets it before the engine answers, so it is
-	// also set after a refused Submit.
-	sealed atomic.Bool
-	// inFlight guards the brief window between entering ffi.Submit and
-	// publishing the ticket in handleState.inFlightIDs. Placed after freed so
-	// it fits in the existing alignment padding without growing Buffer.
-	inFlight atomic.Int32
-	// readOnly is set by an explicit Seal only, and stops Write as well as
-	// View. Guarded by mu; it fits in the same padding.
-	readOnly bool
-	cleanup  runtime.Cleanup
+	mu sync.Mutex
+	id uint64
+	// trackID is the key of a Go-backed (id 0) buffer in
+	// handleState.inFlightIDs. See syntheticBufIDBit.
+	trackID uint64
+	state   *handleState
+	data    []byte
+	freed   atomic.Bool
+	// access holds the bufferReadOnly..bufferSubmitting bits in one word, so
+	// that Submit and a Write or View callback exclude each other without
+	// Submit taking mu, which would make every *Buffer escape. It shares the
+	// word after freed: Buffer stays in the 96-byte size class.
+	access  atomic.Uint32
+	cleanup runtime.Cleanup
 	// owner keeps the Handle reachable for as long as this Buffer is. The
 	// Handle's AddCleanup closes it when it becomes unreachable, and closing
 	// frees every Rust buffer of that handle — so a caller who kept only the
@@ -56,14 +75,107 @@ type Buffer struct {
 // caller-allocated buffers would exceed WithBufferBudget.
 var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
 
+// ErrBufferBusy is returned by [Handle.Submit] and [Handle.CallBuffer] while a
+// [Buffer.Write] or [Buffer.View] callback is running on the input buffer,
+// including when they are called from inside that callback. The job did not run
+// and the buffer is not marked as submitted: submit it again once the callback
+// has returned. Other jobs on the same buffer never cause it.
+var ErrBufferBusy = errors.New("gusset: buffer is being written by a Write or View callback")
+
 // ErrBufferSealed is returned by Buffer.Write once Buffer.Seal has been called,
 // and by Buffer.View once Buffer.Seal has been called or the buffer has been
 // submitted. Submitting alone does not make Write return it.
 var ErrBufferSealed = errors.New("gusset: buffer is sealed and cannot be mutated")
 
 // ErrBufferInFlight is returned by Buffer.Write when a job submitted with this
-// buffer as input is still in flight.
+// buffer as input is still in flight or is being submitted.
 var ErrBufferInFlight = errors.New("gusset: buffer has an in-flight job")
+
+// trackingID is the buffer's key in handleState.inFlightIDs, or 0 for no buffer.
+func (b *Buffer) trackingID() uint64 {
+	if b == nil {
+		return 0
+	}
+	if b.id != 0 {
+		return b.id
+	}
+	return b.trackID
+}
+
+// beginSubmit opens a submit window on the buffer, or reports false if a Write
+// or View callback is running. The caller ends the window with endSubmit, after
+// registering the ticket.
+func (b *Buffer) beginSubmit() bool {
+	for {
+		cur := b.access.Load()
+		if cur&bufferWriting != 0 {
+			return false
+		}
+		if b.access.CompareAndSwap(cur, (cur&^bufferClaimed|bufferSubmitted)+1) {
+			return true
+		}
+	}
+}
+
+func (b *Buffer) endSubmit() {
+	b.access.Add(^uint32(0))
+}
+
+// beginView claims the buffer for a View callback. The caller holds b.mu, and
+// calls endWrite when the callback is done.
+func (b *Buffer) beginView() error {
+	for {
+		cur := b.access.Load()
+		// A buffer without the submitted bit has no job in flight either.
+		if cur&(bufferReadOnly|bufferSubmitted) != 0 {
+			return ErrBufferSealed
+		}
+		if b.access.CompareAndSwap(cur, cur|bufferWriting) {
+			return nil
+		}
+	}
+}
+
+// beginWrite claims the buffer for a Write callback. The caller holds b.mu, and
+// calls endWrite when the callback is done.
+//
+// It works in two steps because a job in flight is recorded in two places: the
+// submit window in access, then handleState.inFlightIDs. A Submit whose window
+// closed before the claim has registered its ticket, so isBufInFlight sees it.
+// A Submit that starts after the claim removes it, so the second step fails.
+// Setting bufferWriting in the first step would be as safe, but would refuse a
+// Submit on behalf of a Write that never runs.
+func (b *Buffer) beginWrite() error {
+	for {
+		cur := b.access.Load()
+		if cur&bufferReadOnly != 0 {
+			return ErrBufferSealed
+		}
+		if cur&bufferSubmitting != 0 {
+			return ErrBufferInFlight
+		}
+		if b.access.CompareAndSwap(cur, cur|bufferClaimed) {
+			break
+		}
+	}
+	if b.state.isBufInFlight(b.trackingID()) {
+		b.access.And(^bufferClaimed)
+		return ErrBufferInFlight
+	}
+	for {
+		cur := b.access.Load()
+		if cur&bufferClaimed == 0 {
+			return ErrBufferInFlight
+		}
+		if b.access.CompareAndSwap(cur, cur&^bufferClaimed|bufferWriting) {
+			return nil
+		}
+	}
+}
+
+func (b *Buffer) endWrite() {
+	b.access.And(^bufferWriting)
+}
 
 type bufferCleanupInfo struct {
 	state *handleState
@@ -180,8 +292,13 @@ func newBufferFromRaw(s *handleState, id uint64, slice []byte) *Buffer {
 }
 
 func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Buffer {
+	var trackID uint64
+	if id == 0 && s != nil {
+		trackID = s.nextSyntheticBufID()
+	}
 	buf := &Buffer{
 		id:       id,
+		trackID:  trackID,
 		state:    s,
 		data:     slice,
 		budgeted: charge,
@@ -212,7 +329,7 @@ func newHeapBuffer(s *handleState, data []byte) *Buffer {
 	}
 	view := backing[off : off+len(data) : off+len(data)]
 	copy(view, data)
-	return &Buffer{state: s, data: view}
+	return &Buffer{state: s, trackID: s.nextSyntheticBufID(), data: view}
 }
 
 // adoptHeapBuffer is newHeapBuffer without the copy when data can serve as the
@@ -233,7 +350,7 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 	n := len(data)
 	//gosree:unsafe inspect slice backing address for 64-byte alignment; pointer is never dereferenced or retained
 	if n > 0 && uintptr(unsafe.Pointer(unsafe.SliceData(data)))%heapBufferAlign == 0 {
-		return &Buffer{state: s, data: data[:n:n]}
+		return &Buffer{state: s, trackID: s.nextSyntheticBufID(), data: data[:n:n]}
 	}
 	return newHeapBuffer(s, data)
 }
@@ -340,7 +457,7 @@ func (b *Buffer) Seal() {
 		return
 	}
 	b.mu.Lock()
-	b.readOnly = true
+	b.access.Or(bufferReadOnly)
 	b.mu.Unlock()
 }
 
@@ -353,6 +470,9 @@ func (b *Buffer) Seal() {
 // is nil, [ErrClosed] if the parent handle is closed, an error if the buffer
 // has been freed, or [ErrBufferSealed] if the buffer has been sealed or
 // submitted (see [Buffer.Seal]).
+//
+// [Handle.Submit] and [Handle.CallBuffer] return [ErrBufferBusy] for b while fn
+// runs, and do not seal it. Do not submit b from inside fn.
 //
 // Do not retain the slice passed to fn after fn returns, and do not call
 // Buffer.Free, Buffer.Seal, Buffer.View, or Handle.Close from inside fn.
@@ -382,9 +502,11 @@ func (b *Buffer) View(fn func([]byte) error) error {
 	if b.freed.Load() {
 		return errors.New("gusset: buffer is freed")
 	}
-	if b.readOnly || b.sealed.Load() {
-		return ErrBufferSealed
+	if err := b.beginView(); err != nil {
+		return err
 	}
+	// Deferred, so a callback that panics or calls runtime.Goexit ends it too.
+	defer b.endWrite()
 	return fn(b.data)
 }
 
@@ -432,6 +554,9 @@ func (b *Buffer) Read(fn func([]byte) error) error {
 // mid-write. Returns [ErrBufferSealed] if [Buffer.Seal] was called, and
 // [ErrBufferInFlight] if any job submitted with this buffer as input is still
 // in flight; once those jobs end the buffer can be written and submitted again.
+// This also holds for a small result kept in Go memory (ID 0). While fn runs,
+// [Handle.Submit] and [Handle.CallBuffer] return [ErrBufferBusy] for b, so do
+// not submit b from inside fn.
 //
 // Callbacks must not retain the slice after returning and must not call
 // b.Free(), b.Seal(), Handle.Close(), or nested b.Read/b.Write on the same
@@ -461,12 +586,10 @@ func (b *Buffer) Write(fn func([]byte) error) error {
 	if b.freed.Load() {
 		return errors.New("gusset: buffer is freed")
 	}
-	if b.readOnly {
-		return ErrBufferSealed
+	if err := b.beginWrite(); err != nil {
+		return err
 	}
-	if b.inFlight.Load() > 0 || (b.id != 0 && b.state.isBufInFlight(b.id)) {
-		return ErrBufferInFlight
-	}
+	defer b.endWrite()
 	defer runtime.KeepAlive(b)
 	return fn(b.data)
 }
