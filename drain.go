@@ -154,64 +154,39 @@ func drainPipe(s *handleState) {
 			continue
 		}
 
-		res, takeID := s.takeResult(ticket, rec.TakeLen, takeBuf[:])
+		// Retrieve result from Rust
+		bufID, outBytes, takeErr := ffi.TakeCopy(s.ptr, ticket, takeBuf[:])
+		var res callResult
+		var takeID uint64
+		switch {
+		case takeErr != nil:
+			if errors.Is(takeErr, ErrPanic) {
+				s.latchPoisoned()
+			}
+			res = callResult{err: takeErr}
+		case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > MaxInlineBytes):
+			// Keep take()'s Rust buffer until a waiter consumes it. WaitBuffer
+			// wraps with no Go copy; Wait copies out and frees. Wrapping here
+			// forced every Wait of a large result to allocate a *Buffer it
+			// immediately destroyed. The id lives in takeIDs, not callResult,
+			// so a one-byte Call does not pay a larger completion object.
+			res = callResult{data: outBytes}
+			takeID = bufID &^ ffi.TakeOwnedFlag
+		default:
+			var out []byte
+			if len(outBytes) > 0 {
+				out = make([]byte, len(outBytes))
+				copy(out, outBytes)
+			}
+			if bufID > 0 {
+				_ = ffi.BufFree(s.ptr, bufID)
+			}
+			res = callResult{data: out}
+		}
 		s.cgoMu.RUnlock()
 
 		handOff(ticket, res, takeID, false)
 	}
-}
-
-// takeResult collects a stored outcome with gusset_take and returns what
-// deliver needs: the result, and the id of the Rust buffer that still holds it,
-// or 0 when it is an error or Go memory. The caller holds cgoMu for reading and
-// keeps scratch pinned.
-//
-// hint is the ring record's length hint (ffi.Record.TakeLen), or 0. With one,
-// the result is copied out of Rust straight into a slice of that length, which
-// goes to the waiter as it is. Without one (a pipe record, or any other
-// outcome) it is copied into scratch and then into its own slice. The hint
-// chooses only the destination: gusset_take is told its real length, writes
-// nothing longer into it, and reports how much it wrote or a Rust buffer
-// instead, so a wrong hint costs an allocation and never a byte.
-func (s *handleState) takeResult(ticket uint64, hint int, scratch []byte) (callResult, uint64) {
-	dst := scratch
-	direct := hint > 0 && hint <= MaxInlineBytes
-	var pinner runtime.Pinner
-	if direct {
-		dst = make([]byte, hint)
-		pinner.Pin(&dst[0])
-	}
-	bufID, outBytes, err := ffi.TakeCopy(s.ptr, ticket, dst)
-	if direct {
-		pinner.Unpin()
-	}
-	switch {
-	case err != nil:
-		if errors.Is(err, ErrPanic) {
-			s.latchPoisoned()
-		}
-		return callResult{err: err}, 0
-	case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > MaxInlineBytes):
-		// Keep take()'s Rust buffer until a waiter consumes it. WaitBuffer
-		// wraps with no Go copy; Wait copies out and frees. Wrapping here
-		// forced every Wait of a large result to allocate a *Buffer it
-		// immediately destroyed. The id lives in takeIDs, not callResult,
-		// so a one-byte Call does not pay a larger completion object.
-		return callResult{data: outBytes}, bufID &^ ffi.TakeOwnedFlag
-	case direct && bufID == 0 && len(outBytes) > 0:
-		// Already in Go memory nothing else refers to. The capacity is cut so
-		// an append cannot reach the rest of a slice the hint made too long.
-		return callResult{data: outBytes[:len(outBytes):len(outBytes)]}, 0
-	}
-	var out []byte
-	if len(outBytes) > 0 {
-		out = make([]byte, len(outBytes))
-		copy(out, outBytes)
-	}
-	if bufID > 0 {
-		_ = ffi.BufFree(s.ptr, bufID)
-	}
-	return callResult{data: out}, 0
 }
 
 // exitDrain records a drain-reader failure, wakes any pending waiters, and

@@ -3,21 +3,15 @@ package gusset
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 	"unsafe"
-
-	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
 func dataPtr(b []byte) uintptr {
@@ -1039,9 +1033,9 @@ func TestResultSizeBoundaries(t *testing.T) {
 }
 
 // Ring completions arrive with cap == len and independent backing arrays, and
-// WaitBuffer returns them 64-byte aligned; pipe-only handles still complete
-// 81..=4096B results through the reader's scratch buffer.
-func TestWaitBuffer_RingLengthHintExactAndPipeFallback(t *testing.T) {
+// WaitBuffer returns them 64-byte aligned; pipe-only handles complete the same
+// sizes.
+func TestWaitBuffer_RingResultsAreExactAndPipeOnlyCompletes(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("ring results have cap==len and independent backing", func(t *testing.T) {
@@ -1107,7 +1101,7 @@ func TestWaitBuffer_RingLengthHintExactAndPipeFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("pipe-only fallback completes 81..4096B results", func(t *testing.T) {
+	t.Run("pipe-only completes 81..4096B results", func(t *testing.T) {
 		h, err := Open(WithPoolSize(2), WithDiagnosticEngine(), withPipeOnly())
 		if err != nil {
 			t.Fatal(err)
@@ -1228,98 +1222,5 @@ func TestAllocAligned64_EverySizeIsAlignedAndExact(t *testing.T) {
 		if b := allocAligned64(n); !isAligned64(b) || len(b) != n || cap(b) != n {
 			t.Fatalf("%d B: aligned %v, len %d cap %d", n, isAligned64(b), len(b), cap(b))
 		}
-	}
-}
-
-// The ring's length hint only picks the memory a result lands in. Whatever it
-// says, the waiter gets the engine's bytes with cap == len, or the engine's
-// error, and no Rust buffer is left behind.
-func TestTakeResult_WrongLengthHintIsHarmless(t *testing.T) {
-	var fds [2]int
-	if err := syscall.Pipe(fds[:]); err != nil {
-		t.Fatal(err)
-	}
-	r := os.NewFile(uintptr(fds[0]), "pipe-r")
-	defer r.Close()
-	ptr, err := ffi.HandleOpen(1, fds[1])
-	if err != nil {
-		_ = syscall.Close(fds[1])
-		t.Fatal(err)
-	}
-	defer func() { _ = ffi.HandleClose(ptr) }()
-	s := &handleState{ptr: ptr}
-
-	scratch := make([]byte, MaxInlineBytes)
-	var pinner runtime.Pinner
-	pinner.Pin(&scratch[0])
-	defer pinner.Unpin()
-
-	// Neither inline flag, so every outcome is stored for gusset_take.
-	run := func(t *testing.T, flags uint32, in []byte, bufID uint64) uint64 {
-		t.Helper()
-		tk, err := ffi.Submit(ptr, ffi.CallHeader{Flags: ffi.FlagDiagnosticEngine | flags}, in, bufID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var raw [8]byte
-		if _, err := io.ReadFull(r, raw[:]); err != nil {
-			t.Fatal(err)
-		}
-		if got := binary.NativeEndian.Uint64(raw[:]); got != tk {
-			t.Fatalf("ticket %d completed, want %d", got, tk)
-		}
-		return tk
-	}
-
-	before := Stats().LiveBytes
-	hints := []int{-1, 0, 1, 80, 81, 82, 255, 256, 257, MaxInlineBytes, MaxInlineBytes + 1, math.MaxInt}
-	for _, flags := range []uint32{ffi.FlagTakeCopyOut, 0} {
-		for _, n := range []int{0, 1, 81, 256, MaxInlineBytes} {
-			for _, hint := range hints {
-				in := echoInput(n)
-				res, takeID := s.takeResult(run(t, flags, in, 0), hint, scratch)
-				if res.err != nil || takeID != 0 {
-					t.Fatalf("flags %d, %d B, hint %d: err %v, take id %d", flags, n, hint, res.err, takeID)
-				}
-				clear(scratch) // the reader reuses it for the next result
-				if !bytes.Equal(res.data, in) || cap(res.data) != len(res.data) {
-					t.Fatalf("flags %d, %d B, hint %d: got %d bytes (cap %d), intact %v",
-						flags, n, hint, len(res.data), cap(res.data), bytes.Equal(res.data, in))
-				}
-			}
-		}
-	}
-
-	// A result over the inline limit stays in its Rust buffer.
-	in := echoInput(MaxInlineBytes + 1)
-	id, view, err := ffi.BufAlloc(ptr, len(in))
-	if err != nil {
-		t.Fatal(err)
-	}
-	copy(view, in)
-	for _, hint := range hints {
-		res, takeID := s.takeResult(run(t, ffi.FlagTakeCopyOut, nil, id), hint, scratch)
-		if res.err != nil || takeID == 0 || !bytes.Equal(res.data, in) {
-			t.Fatalf("large result, hint %d: err %v, take id %d, %d bytes", hint, res.err, takeID, len(res.data))
-		}
-		if err := ffi.BufFree(ptr, takeID); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := ffi.BufFree(ptr, id); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, hint := range hints {
-		tk := run(t, ffi.FlagTakeCopyOut, diagTypedErrorPayload(77, "typed"), 0)
-		res, takeID := s.takeResult(tk, hint, scratch)
-		var ge *Error
-		if !errors.As(res.err, &ge) || ge.DomainCode != 77 || res.data != nil || takeID != 0 {
-			t.Fatalf("error result, hint %d: %+v, take id %d", hint, res, takeID)
-		}
-	}
-	// Leaking the takes that did not copy out would leave about 50 KiB.
-	if after := Stats().LiveBytes; after > before+16<<10 {
-		t.Fatalf("live Rust bytes grew from %d to %d", before, after)
 	}
 }

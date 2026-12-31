@@ -13,7 +13,7 @@ import (
 
 // BenchmarkGussetWaitBuffer measures Submit + WaitBuffer + Free across the
 // result-size boundaries: 0B (empty), 48B and 80B (inline completion record),
-// 81B..4096B (exact-sized TakeCopy into Go memory, ID() == 0), and 4097B
+// 81B..4096B (copied into Go memory, ID() == 0), and 4097B
 // (promoted Rust-owned Buffer, ID() != 0).
 //
 // Each sub-benchmark also reports rustbacked/op, the share of results whose

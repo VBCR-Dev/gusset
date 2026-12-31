@@ -308,39 +308,3 @@ func TestDrainPipe_FailsClosedOnInvalidRing(t *testing.T) {
 		t.Fatal("pending waiter did not receive an error after invalid ring")
 	}
 }
-
-func TestTicketReaderDecodesRingTakeLenHint(t *testing.T) {
-	t.Run("ring slot valid take len", func(t *testing.T) {
-		for _, want := range []int{81, 256, MaxInlineBytes} {
-			tr, _ := ringReaderWith(t, nil, 7, uint64(want))
-			rec, err := tr.next()
-			if err != nil {
-				t.Fatalf("len %d: unexpected err %v", want, err)
-			}
-			if rec.Ticket != 7 || rec.Inline || rec.TakeLen != want {
-				t.Fatalf("len %d: got %+v, want ticket=7 inline=false TakeLen=%d", want, rec, want)
-			}
-		}
-	})
-
-	t.Run("ring slot zero or oversized hint yields TakeLen 0", func(t *testing.T) {
-		for _, raw := range []uint64{0, uint64(MaxInlineBytes) + 1, ^uint64(0)} {
-			tr, _ := ringReaderWith(t, nil, 9, raw)
-			rec, err := tr.next()
-			if err != nil {
-				t.Fatalf("raw %d: unexpected err %v", raw, err)
-			}
-			if rec.Ticket != 9 || rec.Inline || rec.TakeLen != 0 {
-				t.Fatalf("raw %d: got %+v, want ticket=9 inline=false TakeLen=0", raw, rec)
-			}
-		}
-	})
-
-	t.Run("pipe bare ticket has TakeLen 0", func(t *testing.T) {
-		tr := pipeReaderWith(t, bareTicket(11))
-		rec, err := tr.next()
-		if err != nil || rec.Ticket != 11 || rec.Inline || rec.TakeLen != 0 {
-			t.Fatalf("pipe bare: got (%+v, %v), want ticket=11 inline=false TakeLen=0", rec, err)
-		}
-	})
-}

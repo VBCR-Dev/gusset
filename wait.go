@@ -165,9 +165,8 @@ func (s *handleState) finishWaitBuffer(ctx context.Context, res callResult, take
 	//   - Both producers of an id-0 result make it fresh for this one completion
 	//     and keep no reference: drainPipe's inline branch (make + copy of the
 	//     record's bytes, which alias the reader's buffer and are reused) and
-	//     takeResult (a make that gusset_take filled, or make + copy of the
-	//     reader's scratch buffer or of take()'s Rust view, whose buffer it
-	//     frees). A result still in Rust memory always has takeID != 0: the
+	//     its default branch (make + copy of take()'s Rust view, whose buffer
+	//     it frees). A result still in Rust memory always has takeID != 0: the
 	//     owned flag is only set on an id of at least 1 (buffer ids start at 1,
 	//     pool/mod.rs ID_CEILING), and a Rust view with no flag over 4 KiB takes
 	//     the same take path. So a Rust-owned slice, which is 64-byte aligned by
