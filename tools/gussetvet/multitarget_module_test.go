@@ -73,6 +73,25 @@ func TestMultiTargetAndModuleWideR5(t *testing.T) {
 		}
 	})
 
+	t.Run("same file name in two packages is reported for both", func(t *testing.T) {
+		src := func(pkg string) string {
+			return "package " + pkg + "\n/*\n#cgo noescape eng_ok\n#cgo nocallback eng_ok\n" +
+				"#include <stdlib.h>\nvoid eng_ok(void);\n*/\nimport \"C\"\nimport \"unsafe\"\n" +
+				"func F(p unsafe.Pointer) { C.eng_ok(); C.free(p) }\n"
+		}
+		helper := "#include <stdlib.h>\nvoid drop(void *p) { free(p); }\n"
+		root := module(t, map[string]string{
+			"a/ffi.go": src("a"), "a/exports.txt": "eng_ok\n", "a/helper.c": helper,
+			"b/ffi.go": src("b"), "b/exports.txt": "eng_ok\n", "b/helper.c": helper,
+		})
+		code, out := vet(root, "a", "b")
+		for _, file := range []string{"a/ffi.go:10:", "b/ffi.go:10:", "a/helper.c:2:", "b/helper.c:2:"} {
+			if n := strings.Count(out, file+" R4:"); code != 3 || n != 1 {
+				t.Errorf("exit %d, %s reported %d times, want once:\n%s", code, file, n, out)
+			}
+		}
+	})
+
 	t.Run("membership needs an actual list", func(t *testing.T) {
 		src := "package a\n/*\n#include <math.h>\n#cgo noescape eng_a\n#cgo nocallback eng_a\n" +
 			"#cgo noescape floor\n#cgo nocallback floor\nvoid eng_a(void);\n*/\nimport \"C\"\n" +

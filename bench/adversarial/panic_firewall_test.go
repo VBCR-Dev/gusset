@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/loadharness"
 )
 
 // BenchmarkAdversarialPanicFirewall measures Rust panic-firewall overhead under
@@ -52,6 +53,7 @@ func BenchmarkAdversarialPanicFirewall(b *testing.B) {
 
 			b.ReportAllocs()
 			b.ResetTimer()
+			cpuStart := loadharness.CPUTimeNS()
 			for i := 0; i < b.N; i++ {
 				cycleStart := time.Now()
 				var wg sync.WaitGroup
@@ -108,6 +110,7 @@ func BenchmarkAdversarialPanicFirewall(b *testing.B) {
 			b.StopTimer()
 
 			reportLatencyPercentiles(b, cycleSamples)
+			reportCPUTime(b, cpuStart)
 			b.ReportMetric(float64(totalRecoveryNS)/float64(b.N), "recovery-ns")
 			b.ReportMetric(float64(panicsCaught.Load())/float64(b.N), "panic-caught/op")
 			b.ReportMetric(float64(poisonedCalls.Load())/float64(b.N), "poisoned/op")

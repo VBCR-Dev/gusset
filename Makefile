@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-spin-policy bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs check-formal ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
+.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-spin-policy bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs check-formal ci-local docs docs-check cross fuzz fuzz-race clean install install-build uninstall bench-wasm
 
 GOBIN := $(shell go env GOBIN)
 ifeq ($(GOBIN),)
@@ -263,12 +263,12 @@ bench-crossover: linked-target-dir
 # goroutine wakeup latency, reporting both wall-clock ns/op and cpu-ns/op.
 SPIN_BENCHTIME ?= 200ms
 bench-spin-policy: linked-target-dir
-	cargo build --locked --release
-	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	cargo build --locked --release -p gusset
+	CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p ffibench --target-dir bench/seed/rs/target
 	go generate ./internal/ffi
-	bench/record.sh bench/results/crossover/spin-policy-$(CROSS_SUFFIX) $(SPIN_BENCHTIME) $(SCALING_COUNT) \
+	bench/record.sh $(CROSS_DIR)/spin-policy-$(CROSS_SUFFIX) $(SPIN_BENCHTIME) $(SCALING_COUNT) \
 		CrossoverSerial/Gusset CrossoverSerial/LowCPU \
-		CrossoverConcurrency/Gusset CrossoverConcurrency/LowCPU \
+		CrossoverConcurrency/RawCgo CrossoverConcurrency/Gusset CrossoverConcurrency/LowCPU \
 		CoLocatedWakeup/SpinBalanced CoLocatedWakeup/SpinLowCPU
 
 # The concurrency sweep the thread-cost chart is drawn from.
@@ -379,6 +379,10 @@ soak: linked-target-dir
 LOADGEN_DIR ?= target/loadgen
 LOADGEN_STRESS_DURATION ?= 5s
 
+# Thresholds live in tools/loadgen/policies/<scenario>.json; 0 turns a check off
+# for latency, slope, rate, live-byte and thread limits. large-transfer has no RSS
+# slope limit: over a few seconds the fitted slope is mostly noise, and good runs
+# have exceeded 700 MiB/min. Its end-of-run Rust live-byte limit still applies.
 loadgen-stress: linked-target-dir
 	cargo build --locked --release
 	go generate ./internal/ffi
@@ -386,7 +390,7 @@ loadgen-stress: linked-target-dir
 	@for s in oversubscribed deadline-storm panic-storm large-transfer memlimit; do \
 		echo "== loadgen stress: $$s ($(LOADGEN_STRESS_DURATION))"; \
 		go run ./tools/loadgen run --scenario=$$s --duration=$(LOADGEN_STRESS_DURATION) --out=$(LOADGEN_DIR)/$$s.json || exit 1; \
-		go run ./tools/loadgen compare --max-rss-slope-mib-per-min=0 --max-fd-delta=16 --max-ring-stalls=0 --max-unexpected-errors=0 $(LOADGEN_DIR)/$$s.json || exit 1; \
+		go run ./tools/loadgen compare --policy=tools/loadgen/policies/$$s.json $(LOADGEN_DIR)/$$s.json || exit 1; \
 	done
 
 loadgen-soak: linked-target-dir
@@ -394,7 +398,7 @@ loadgen-soak: linked-target-dir
 	go generate ./internal/ffi
 	@mkdir -p $(LOADGEN_DIR)
 	go run ./tools/loadgen run --scenario=soak-mixed --duration=$(SOAK_DURATION) --out=$(LOADGEN_DIR)/soak.json
-	go run ./tools/loadgen compare --max-rss-slope-mib-per-min=32 --max-fd-delta=16 --max-ring-stalls=0 --max-unexpected-errors=0 $(LOADGEN_DIR)/soak.json
+	go run ./tools/loadgen compare --policy=tools/loadgen/policies/soak-mixed.json $(LOADGEN_DIR)/soak.json
 
 # Supported platform set, compile-verified. Gusset is unix-only by construction
 # (POSIX pipe, sigaltstack, pthread stack accounting); lib.rs fails the build on a
@@ -414,8 +418,12 @@ cross:
 	@echo "cross: all supported targets compile"
 
 # Native Go fuzzing over the FFI boundary. FUZZTIME is short by default so this is
-# usable locally; CI runs it longer.
+# usable locally; CI runs it longer. Pass FUZZ_RACE=1 or run `make fuzz-race` to
+# enable the Go race detector on the fuzz targets. That is a local tool: no
+# workflow runs it.
 FUZZTIME ?= 30s
+FUZZ_RACE ?=
+FUZZ_RACE_FLAG := $(if $(filter 1 true yes,$(FUZZ_RACE)),-race,)
 FUZZ_TARGETS ?= FuzzCallRefusesWithoutEngine FuzzDiagnosticEngineNeverAborts FuzzBufferLifecycle
 # The completion-record parsers (pipe bytes and ring slots) are internal to the
 # root package, so they fuzz there.
@@ -426,13 +434,16 @@ FUZZ_TARGETS_ROOT ?= FuzzTicketReaderPipeBytes FuzzRingSlotDecode \
 fuzz:
 	go generate ./internal/ffi
 	@for t in $(FUZZ_TARGETS); do \
-		echo "== fuzzing $$t for $(FUZZTIME)"; \
-		go test -run '^$$' -fuzz "^$$t\$$" -fuzztime $(FUZZTIME) ./tests/pitfalls/ || exit 1; \
+		echo "== fuzzing $$t for $(FUZZTIME)$(if $(FUZZ_RACE_FLAG), (race),)"; \
+		go test $(FUZZ_RACE_FLAG) -run '^$$' -fuzz "^$$t\$$" -fuzztime $(FUZZTIME) ./tests/pitfalls/ || exit 1; \
 	done
 	@for t in $(FUZZ_TARGETS_ROOT); do \
-		echo "== fuzzing $$t for $(FUZZTIME)"; \
-		go test -run '^$$' -fuzz "^$$t\$$" -fuzztime $(FUZZTIME) -fuzzminimizetime 10x . || exit 1; \
+		echo "== fuzzing $$t for $(FUZZTIME)$(if $(FUZZ_RACE_FLAG), (race),)"; \
+		go test $(FUZZ_RACE_FLAG) -run '^$$' -fuzz "^$$t\$$" -fuzztime $(FUZZTIME) -fuzzminimizetime 10x . || exit 1; \
 	done
+
+fuzz-race:
+	$(MAKE) fuzz FUZZ_RACE=1
 
 # One pipeline, shared with the CI "Lint & Boundary Audits" job: gofmt, go vet,
 # gussetvet, staticcheck, govulncheck, the forbidden-pattern audit, version parity, clippy
@@ -443,19 +454,100 @@ fuzz:
 lint:
 	tools/ci/lint.sh
 
-# The zero-allocation gate (R5), shared with the CI bench job. Reads raw
-# `go test -bench -benchmem` output. ChannelHop is the pure-Go control and must
-# stay at 0; the cgo call path measures 1 alloc/op (1 B/op) today, so
-# CallNoop and SubmitWait are bounded at 1. The root package's CallNoopBare and
-# CallNoopTraced are the same call path without the bench package's pool, and
-# measure 1 as well (1-2 B/op); a registry or tracing change that allocates per
-# call shows there. Their bound is tested in the root package, not ./bench, so
-# both producers of ALLOC_FILE (the CI bench job and ci-local) run it too.
-# CompletionTransport is not bounded: its parallel rows allocate 40-60 per op
-# from RunParallel's goroutines and the count varies with scheduling. A
-# benchmark missing from the file fails the gate rather than passing it.
+# The allocation and byte-allocation gate (R5), shared with the CI bench job.
+# Reads raw `go test -bench -benchmem` output and enforces both allocs/op (-max)
+# and B/op (-max-bytes) ceilings on every deterministic gated benchmark.
+#
+# -max is the steady allocs/op, exactly. -max-bytes is the steady B/op plus room
+# for one-time setup: go test divides every byte allocated in the timed loop by
+# b.N, and a handle's first call allocates about 6 KB. An idle 100ms run does
+# thousands of iterations and shows 1-2 B/op for the 1-byte call path; a busy
+# machine can leave b.N near 100 and show 60. So every row whose handle is cold
+# when timing starts gets at least 96 bytes over its steady value, which holds
+# down to about 70 iterations. The 0-byte result rows warm up first and get 16.
+# An extra allocation per call is caught by -max whatever its size.
+# ChannelHop, DeadlineExpiry, Stats and the pure-Go SumSquares rows have no such
+# setup and stay at 0 B/op.
+# tools/ci/benchgate/testdata/allocs_low_n.txt holds real low-b.N samples that
+# these bounds must accept (TestAllocBoundsAcceptLowIterationRuns).
+#
+# Excluded gated benchmarks (not in ALLOC_BOUNDS):
+# - BenchmarkCompletionTransport: its parallel rows allocate variably from
+#   RunParallel goroutines depending on scheduling (and ci-local does not run it).
+# - BenchmarkDeadlineInFlight: each iteration sleeps 50 ms, so short benchtimes
+#   execute only b.N=1..2 and amortize one-time setup non-deterministically.
+# - BenchmarkCancelStorm: RunParallel cancellation races vary B/op with scheduling.
+# - BenchmarkProcCallEcho, BenchmarkSupervisorCallEcho: out-of-process pipe IPC
+#   buffering varies B/op with b.N, and neither ci-local nor the no-base CI path
+#   runs ./internal/isolate.
+#
+# A benchmark missing from the file fails the gate rather than passing it.
 ALLOC_FILE ?= bench/results/allocs.tmp
-ALLOC_BOUNDS ?= -max ChannelHop=0 -max GussetCallNoop=1 -max GussetSubmitWait=1 -max CallNoopBare=1 -max CallNoopTraced=1
+ALLOC_BOUNDS ?= \
+	-max ChannelHop=0 -max-bytes ChannelHop=0 \
+	-max DeadlineExpiry=0 -max-bytes DeadlineExpiry=0 \
+	-max Discard=0 -max-bytes Discard=96 \
+	-max Stats=0 -max-bytes Stats=0 \
+	-max GussetCallNoop=1 -max-bytes GussetCallNoop=96 \
+	-max GussetCallParallel=1 -max-bytes GussetCallParallel=96 \
+	-max GussetSubmitWait=1 -max-bytes GussetSubmitWait=96 \
+	-max CallNoopBare=1 -max-bytes CallNoopBare=96 \
+	-max CallNoopTraced=1 -max-bytes CallNoopTraced=96 \
+	-max BufferAllocParallel=3 -max-bytes BufferAllocParallel=160 \
+	-max GussetBufferLarge=1 -max-bytes GussetBufferLarge=65664 \
+	-max GussetBufferLargeZeroCopy=3 -max-bytes GussetBufferLargeZeroCopy=160 \
+	-max Area1/Inline4096B=1 -max-bytes Area1/Inline4096B=4192 \
+	-max Area1/GoSreeRoundTrip/4097B=7 -max-bytes Area1/GoSreeRoundTrip/4097B=5248 \
+	-max Area1/AutoSpillCall/4097B=1 -max-bytes Area1/AutoSpillCall/4097B=4960 \
+	-max Area1/CallBytes/4097B=1 -max-bytes Area1/CallBytes/4097B=4960 \
+	-max Area1/GoSreeRoundTrip/64KiB=7 -max-bytes Area1/GoSreeRoundTrip/64KiB=66048 \
+	-max Area1/AutoSpillCall/64KiB=1 -max-bytes Area1/AutoSpillCall/64KiB=65664 \
+	-max Area1/CallBytes/64KiB=1 -max-bytes Area1/CallBytes/64KiB=65664 \
+	-max Area1/ReusedBufCallBuffer/64KiB=3 -max-bytes Area1/ReusedBufCallBuffer/64KiB=232 \
+	-max Area1_ErrorPath/FfiErrString=3 -max-bytes Area1_ErrorPath/FfiErrString=200 \
+	-max Area1_ErrorPath/FfiTypedErrStatus=3 -max-bytes Area1_ErrorPath/FfiTypedErrStatus=200 \
+	-max Area1_ErrorPath/InlineOkEnvelope32B=1 -max-bytes Area1_ErrorPath/InlineOkEnvelope32B=128 \
+	-max GussetCallResult/0B=0 -max-bytes GussetCallResult/0B=16 \
+	-max GussetCallResult/48B=1 -max-bytes GussetCallResult/48B=64 \
+	-max GussetCallResult/49B=1 -max-bytes GussetCallResult/49B=80 \
+	-max GussetCallResult/256B=1 -max-bytes GussetCallResult/256B=272 \
+	-max GussetCallResult/1024B=1 -max-bytes GussetCallResult/1024B=1040 \
+	-max GussetCallResult/4096B=1 -max-bytes GussetCallResult/4096B=4160 \
+	-max GussetSubmitWaitResult/0B=0 -max-bytes GussetSubmitWaitResult/0B=16 \
+	-max GussetSubmitWaitResult/48B=1 -max-bytes GussetSubmitWaitResult/48B=64 \
+	-max GussetSubmitWaitResult/49B=1 -max-bytes GussetSubmitWaitResult/49B=80 \
+	-max GussetSubmitWaitResult/256B=1 -max-bytes GussetSubmitWaitResult/256B=272 \
+	-max GussetSubmitWaitResult/1024B=1 -max-bytes GussetSubmitWaitResult/1024B=1040 \
+	-max GussetSubmitWaitResult/4096B=1 -max-bytes GussetSubmitWaitResult/4096B=4160 \
+	-max GussetSubmitWaitResult/4097B=1 -max-bytes GussetSubmitWaitResult/4097B=4928 \
+	-max GussetWaitBuffer/0B=1 -max-bytes GussetWaitBuffer/0B=192 \
+	-max GussetWaitBuffer/48B=2 -max-bytes GussetWaitBuffer/48B=324 \
+	-max GussetWaitBuffer/256B=2 -max-bytes GussetWaitBuffer/256B=448 \
+	-max GussetWaitBuffer/1024B=2 -max-bytes GussetWaitBuffer/1024B=1216 \
+	-max GussetWaitBuffer/4096B=2 -max-bytes GussetWaitBuffer/4096B=4288 \
+	-max GussetWaitBufferResultSize/0B=1 -max-bytes GussetWaitBufferResultSize/0B=128 \
+	-max GussetWaitBufferResultSize/48B=2 -max-bytes GussetWaitBufferResultSize/48B=288 \
+	-max GussetWaitBufferResultSize/49B=2 -max-bytes GussetWaitBufferResultSize/49B=192 \
+	-max GussetWaitBufferResultSize/256B=2 -max-bytes GussetWaitBufferResultSize/256B=384 \
+	-max GussetWaitBufferResultSize/1024B=2 -max-bytes GussetWaitBufferResultSize/1024B=1152 \
+	-max GussetWaitBufferResultSize/4096B=2 -max-bytes GussetWaitBufferResultSize/4096B=4256 \
+	-max GussetWaitBufferResultSize/4097B=3 -max-bytes GussetWaitBufferResultSize/4097B=160 \
+	-max SumSquares/256B/GoScalar=0 -max-bytes SumSquares/256B/GoScalar=0 \
+	-max SumSquares/256B/GoSIMD=0 -max-bytes SumSquares/256B/GoSIMD=0 \
+	-max SumSquares/256B/Gusset=1 -max-bytes SumSquares/256B/Gusset=32 \
+	-max SumSquares/4000B/GoScalar=0 -max-bytes SumSquares/4000B/GoScalar=0 \
+	-max SumSquares/4000B/GoSIMD=0 -max-bytes SumSquares/4000B/GoSIMD=0 \
+	-max SumSquares/4000B/Gusset=1 -max-bytes SumSquares/4000B/Gusset=32 \
+	-max SumSquares/65536B/GoScalar=0 -max-bytes SumSquares/65536B/GoScalar=0 \
+	-max SumSquares/65536B/GoSIMD=0 -max-bytes SumSquares/65536B/GoSIMD=0 \
+	-max SumSquares/65536B/GussetCopy=1 -max-bytes SumSquares/65536B/GussetCopy=32 \
+	-max SumSquares/65536B/GussetZeroCopy=1 -max-bytes SumSquares/65536B/GussetZeroCopy=32 \
+	-max SumSquares/65536B/GussetCopyIn=4 -max-bytes SumSquares/65536B/GussetCopyIn=160 \
+	-max SumSquares/1048576B/GoScalar=0 -max-bytes SumSquares/1048576B/GoScalar=0 \
+	-max SumSquares/1048576B/GoSIMD=0 -max-bytes SumSquares/1048576B/GoSIMD=0 \
+	-max SumSquares/1048576B/GussetCopy=1 -max-bytes SumSquares/1048576B/GussetCopy=32 \
+	-max SumSquares/1048576B/GussetZeroCopy=1 -max-bytes SumSquares/1048576B/GussetZeroCopy=32 \
+	-max SumSquares/1048576B/GussetCopyIn=4 -max-bytes SumSquares/1048576B/GussetCopyIn=160
 alloc-gate:
 	go run ./tools/ci/benchgate allocs $(ALLOC_BOUNDS) $(ALLOC_FILE)
 
@@ -513,7 +605,7 @@ check-formal:
 	cargo kani -p gusset
 
 ci-local: build test test-uniffi-link lint docs-check check-specs
-	go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
+	GOEXPERIMENT=simd go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	go test -run '^$$' -bench '^(BenchmarkCallNoopBare|BenchmarkCallNoopTraced)$$' -benchtime=100ms -benchmem . >> $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	@cat $(ALLOC_FILE)
 	$(MAKE) alloc-gate

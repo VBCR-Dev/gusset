@@ -408,11 +408,12 @@ impl<K: Copy + Eq + Hash, const N: usize> PanicLocationTable<K, N> {
 static PANIC_LOCATIONS: PanicLocationTable<ThreadId, MAX_PANIC_LOCATIONS> =
     PanicLocationTable::new();
 
-// Intra-thread presence hint set by `install_panic_hook` right after recording
-// into `PANIC_LOCATIONS` and cleared by `clear_panic_location` /
-// `take_panic_location`. Never carries state across FFI calls or goroutine
-// migrations (R7): it is reset on every FFI entry and worker job start, and
-// `try_with` falls back to scanning `PANIC_LOCATIONS` during TLS teardown.
+// Intra-thread presence hint set by `install_panic_hook` and
+// `restore_panic_location` right after recording into `PANIC_LOCATIONS`, and
+// cleared by `clear_panic_location` / `take_panic_location`. Never carries
+// state across FFI calls or goroutine migrations (R7): it is reset on every FFI
+// entry and worker job start, and `try_with` falls back to scanning
+// `PANIC_LOCATIONS` during TLS teardown.
 thread_local! {
     static HAS_PANIC_LOCATION: Cell<bool> = const { Cell::new(false) };
 }
@@ -420,6 +421,11 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static TAKE_RAW_PROBES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record_current_thread(file: &str, line: u32) {
+    PANIC_LOCATIONS.record(thread::current().id(), file, line);
+    let _ = HAS_PANIC_LOCATION.try_with(|flag| flag.set(true));
 }
 
 fn take_raw_current_thread() -> Option<([u8; MAX_PANIC_FILE_BYTES], usize, u32)> {
@@ -436,6 +442,13 @@ fn take_raw_current_thread() -> Option<([u8; MAX_PANIC_FILE_BYTES], usize, u32)>
 /// or allocating.
 pub(crate) fn clear_panic_location() {
     let _ = take_raw_current_thread();
+}
+
+/// Puts back a location taken with [`take_panic_location`], replacing any that
+/// is recorded now, for a panic about to be re-raised with `resume_unwind`
+/// (which runs no hook) or still in flight.
+pub(crate) fn restore_panic_location(location: PanicLocation) {
+    record_current_thread(location.file, location.line);
 }
 
 fn intern_file_string_guarded(file: &str) -> &'static str {
@@ -483,8 +496,7 @@ pub fn install_panic_hook() {
         let previous = take_hook();
         set_hook(Box::new(move |info| {
             if let Some(l) = info.location() {
-                PANIC_LOCATIONS.record(thread::current().id(), l.file(), l.line());
-                let _ = HAS_PANIC_LOCATION.try_with(|flag| flag.set(true));
+                record_current_thread(l.file(), l.line());
             }
             if !thread::current()
                 .name()

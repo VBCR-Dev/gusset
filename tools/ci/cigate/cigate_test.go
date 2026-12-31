@@ -679,7 +679,10 @@ import "C"
 	if err := os.WriteFile(filepath.Join(dir, "ffi.go"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	hasDefault, tags := discoverCgoShimTags(dir)
+	hasDefault, tags, err := discoverCgoShimTags(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !hasDefault {
 		t.Fatalf("hasDefault = false, want true")
 	}
@@ -789,6 +792,43 @@ func TaggedEscape(b *Buffer) []byte {
 		}
 	})
 
+	t.Run("vets a file gated on two custom tags", func(t *testing.T) {
+		root := initRepo(t, map[string]string{
+			"go.mod": "module example.com/r6compound\n\ngo 1.27\n",
+			"caller/base.go": `package caller
+
+type Buffer struct{}
+
+func (*Buffer) Bytes() []byte { return nil }
+func (*Buffer) Free() error   { return nil }
+`,
+			"caller/tagged.go": `//go:build custom_a && custom_b
+
+package caller
+
+func TaggedEscape(b *Buffer) []byte {
+	defer b.Free()
+	view := b.Bytes()
+	return view
+}
+`,
+			"caller/race.go": `//go:build custom_a && race
+
+package caller
+`,
+		})
+		out, err := runGoVet(t, root)
+		if err == nil {
+			t.Fatalf("stepGoVet passed despite R16 violation under -tags custom_a,custom_b:\n%s", out)
+		}
+		if !strings.Contains(out, "R16:") {
+			t.Errorf("expected R16 diagnostic under the tag pair in:\n%s", out)
+		}
+		if strings.Contains(out, "race)") {
+			t.Errorf("race was passed with -tags:\n%s", out)
+		}
+	})
+
 	t.Run("clean non-shim module passes without exports.txt", func(t *testing.T) {
 		root := initRepo(t, map[string]string{
 			"go.mod": "module example.com/r6clean\n\ngo 1.27\n",
@@ -813,4 +853,68 @@ func Safe(b *Buffer) byte {
 			t.Fatalf("clean non-shim module failed stepGoVet: %v\n%s", err, out)
 		}
 	})
+}
+
+func TestDiscoverCgoShimTagsKeepsTagSets(t *testing.T) {
+	const cgo = "\n\npackage ffi\n\nimport \"C\"\n"
+	for _, tc := range []struct {
+		name        string
+		files       map[string]string
+		wantDefault bool
+		want        []string
+	}{
+		{"conjunction", map[string]string{"a.go": "//go:build (linux || darwin) && feat_b && feat_a" + cgo}, false, []string{"feat_a,feat_b"}},
+		{"disjunction of sets", map[string]string{"a.go": "//go:build (opt_x && opt_y) || opt_z" + cgo}, false, []string{"opt_x,opt_y", "opt_z"}},
+		{"negated tag is the default build", map[string]string{"a.go": "//go:build !feat_a" + cgo}, true, nil},
+		{"negated disjunction", map[string]string{"a.go": "//go:build !(feat_a || !feat_b)" + cgo}, false, []string{"feat_b"}},
+		{"negated conjunction", map[string]string{"a.go": "//go:build !(!feat_a && !feat_b)" + cgo}, false, []string{"feat_a", "feat_b"}},
+		{"tag gussetvet can select on", map[string]string{"a.go": "//go:build race" + cgo}, false, []string{"race"}},
+		{"ignored file", map[string]string{"a.go": "//go:build ignore && feat_a" + cgo}, false, nil},
+		{"directive conjunction", map[string]string{"a.go": "package ffi\n\n/*\n#cgo linux,feat_c,feat_d LDFLAGS: -lfoo\n*/\nimport \"C\"\n"}, true, []string{"feat_c,feat_d"}},
+		{"directive in a gated file", map[string]string{"a.go": "//go:build feat_a\n\npackage ffi\n\n/*\n#cgo feat_b LDFLAGS: -lfoo\n*/\nimport \"C\"\n"}, false, []string{"feat_a", "feat_a,feat_b"}},
+		{"grouped import", map[string]string{"a.go": "//go:build feat_a\n\npackage ffi\n\nimport (\n\t\"C\"\n)\n"}, false, []string{"feat_a"}},
+		{"import only quoted in a string", map[string]string{"a.go": "//go:build feat_a\n\npackage ffi\n\nconst s = `import \"C\"`\n"}, false, nil},
+		{"other directories are not judged", map[string]string{"a.go": "package ffi\n\nimport \"C\"\n", "sub/b.go": "//go:build feat_a" + cgo}, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, body := range tc.files {
+				p := filepath.Join(dir, filepath.FromSlash(name))
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hasDefault, got, err := discoverCgoShimTags(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hasDefault != tc.wantDefault || !slices.Equal(got, tc.want) {
+				t.Errorf("discoverCgoShimTags = %v, %v; want %v, %v", hasDefault, got, tc.wantDefault, tc.want)
+			}
+		})
+	}
+}
+
+// A file whose tags cannot be read must not be dropped from the runs quietly.
+func TestDiscoverCgoShimTagsReportsUnreadableFile(t *testing.T) {
+	for name, body := range map[string]string{
+		"bad constraint": "//go:build feat_a &&\n\npackage ffi\n\nimport \"C\"\n",
+		"bad syntax":     "//go:build feat_a\n\npackage ffi\n\nimport \"C\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, tags, err := discoverCgoShimTags(dir); err == nil {
+				t.Fatalf("no error, tags = %v", tags)
+			}
+		})
+	}
+	if _, _, err := discoverCgoShimTags(filepath.Join(t.TempDir(), "absent")); err == nil {
+		t.Fatal("no error for a missing directory")
+	}
 }

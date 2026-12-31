@@ -220,6 +220,40 @@ func ReadArchive(path string) ([]Member, error) {
 	return parseArchive(path, data)
 }
 
+// isFatMachO reports a universal (fat) Mach-O magic header.
+func isFatMachO(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	switch [4]byte(data[:4]) {
+	case [4]byte{0xca, 0xfe, 0xba, 0xbe}, [4]byte{0xbe, 0xba, 0xfe, 0xca},
+		[4]byte{0xca, 0xfe, 0xba, 0xbf}, [4]byte{0xbf, 0xba, 0xfe, 0xca}:
+		return true
+	}
+	return false
+}
+
+// isLLVMBitcode reports raw or Darwin-wrapped LLVM bitcode magic bytes.
+func isLLVMBitcode(data []byte) bool {
+	return bytes.HasPrefix(data, []byte("BC\xc0\xde")) ||
+		bytes.HasPrefix(data, []byte{0xde, 0xc0, 0x17, 0x0b}) ||
+		bytes.HasPrefix(data, []byte{0x0b, 0x17, 0xc0, 0xde})
+}
+
+func validateLongNameTable(path string, off int, body []byte) error {
+	switch {
+	case bytes.HasPrefix(body, []byte("\x7fELF")):
+		return fmt.Errorf("%s: GNU long-name table \"//\" at offset %d begins with ELF magic", path, off)
+	case isMachO(body) || isFatMachO(body):
+		return fmt.Errorf("%s: GNU long-name table \"//\" at offset %d begins with Mach-O magic", path, off)
+	case isLLVMBitcode(body):
+		return fmt.Errorf("%s: GNU long-name table \"//\" at offset %d begins with LLVM bitcode magic", path, off)
+	case bytes.IndexByte(body, 0) >= 0:
+		return fmt.Errorf("%s: GNU long-name table \"//\" at offset %d contains NUL byte", path, off)
+	}
+	return nil
+}
+
 func parseArchive(path string, data []byte) ([]Member, error) {
 	const magic, header = "!<arch>\n", 60
 	if !bytes.HasPrefix(data, []byte(magic)) {
@@ -227,6 +261,7 @@ func parseArchive(path string, data []byte) ([]Member, error) {
 	}
 	var members []Member
 	var longNames []byte // the GNU "//" table, which precedes the members that name into it
+	var sawSymtab, sawGNUSymtab, sawLongNames bool
 	entries := 0
 	for off := len(magic); off < len(data); {
 		entries++
@@ -252,8 +287,43 @@ func parseArchive(path string, data []byte) ([]Member, error) {
 		}
 		switch name {
 		case "//":
+			if bsd {
+				return nil, fmt.Errorf("%s: BSD-encoded GNU special member %q at offset %d", path, name, off)
+			}
+			if sawLongNames {
+				return nil, fmt.Errorf("%s: duplicate GNU long-name table %q at offset %d", path, name, off)
+			}
+			if len(members) > 0 {
+				return nil, fmt.Errorf("%s: misplaced GNU long-name table %q at offset %d (must appear before regular members)", path, name, off)
+			}
+			if sawSymtab && !sawGNUSymtab {
+				return nil, fmt.Errorf("%s: misplaced GNU long-name table %q at offset %d (cannot follow BSD symbol table)", path, name, off)
+			}
+			if err := validateLongNameTable(path, off, body); err != nil {
+				return nil, err
+			}
+			sawLongNames = true
 			longNames = body
-		case "/", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED":
+		case "/", "/SYM64/":
+			if bsd {
+				return nil, fmt.Errorf("%s: BSD-encoded GNU special member %q at offset %d", path, name, off)
+			}
+			if sawSymtab {
+				return nil, fmt.Errorf("%s: duplicate symbol table %q at offset %d", path, name, off)
+			}
+			if sawLongNames || len(members) > 0 {
+				return nil, fmt.Errorf("%s: misplaced symbol table %q at offset %d (must appear first)", path, name, off)
+			}
+			sawSymtab = true
+			sawGNUSymtab = true
+		case "__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED":
+			if sawSymtab {
+				return nil, fmt.Errorf("%s: duplicate symbol table %q at offset %d", path, name, off)
+			}
+			if sawLongNames || len(members) > 0 {
+				return nil, fmt.Errorf("%s: misplaced symbol table %q at offset %d (must appear first)", path, name, off)
+			}
+			sawSymtab = true
 		default:
 			if len(members) >= maxMembers {
 				return nil, fmt.Errorf("%s: member count exceeds maximum %d", path, maxMembers)

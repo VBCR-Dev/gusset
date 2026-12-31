@@ -164,17 +164,18 @@ fn run_unit(weak: &Weak<Handle>, unit: &WorkUnit) -> JobResult {
 /// poisoned (I2) and the panic reported where it happened, its message worded
 /// by `describe`.
 ///
-/// Location first: disposing of the payload can panic again and record the
-/// destructor's location over the original's.
+/// Location first: both `h.poison()` (which drops handle-scoped
+/// continuations) and disposing of the payload can panic again and record or
+/// clear a destructor's location over the original's.
 fn caught_panic(
     weak: &Weak<Handle>,
     payload: Box<dyn std::any::Any + Send>,
     describe: impl FnOnce(String) -> String,
 ) -> JobResult {
+    let loc = take_panic_location();
     if let Some(h) = weak.upgrade() {
         h.poison();
     }
-    let loc = take_panic_location();
     let msg = extract_panic_payload(payload);
     JobResult::Panic {
         msg: describe(msg),
