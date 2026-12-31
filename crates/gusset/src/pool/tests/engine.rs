@@ -339,3 +339,254 @@ fn register_typed_engine_preserves_domain_code_and_rejects_duplicates() {
         libc::close(r);
     }
 }
+
+/// A panicking turn poisons its handle and clears handle-scoped continuations
+/// (I2). Even when multiple stored continuations panic in `Drop`, the worker
+/// must survive, deliver the `JobResult::Panic` completion so Go's waiter
+/// permit never strands (I4), and preserve the original engine panic location
+/// rather than a swallowed continuation destructor's location.
+#[test]
+fn engine_panic_poisons_handle_with_panicking_continuations_preserving_i2_i4_and_location() {
+    use crate::continuation::{Continuation, TurnOutput};
+    use crate::header::JobContext;
+    use std::sync::atomic::AtomicUsize;
+
+    struct PanicDropContinuation {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for PanicDropContinuation {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            panic!("stored continuation destructor exploded");
+        }
+    }
+
+    impl Continuation for PanicDropContinuation {
+        fn resume(self: Box<Self>, _ctx: &JobContext, _input: &[u8]) -> Result<TurnOutput, String> {
+            Ok(TurnOutput::Final(crate::pool::JobOutput::Bytes(Vec::new())))
+        }
+    }
+
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    const OPCODE: u32 = 9305;
+    clear_engine_handlers();
+
+    let expected_line = Arc::new(AtomicUsize::new(0));
+    let expected_line_c = Arc::clone(&expected_line);
+    register_engine(
+        OPCODE,
+        move |_ctx, _input: &[u8]| -> Result<Vec<u8>, String> {
+            expected_line_c.store((line!() + 1) as usize, Ordering::Release);
+            panic!("engine turn exploded");
+        },
+    )
+    .must("register");
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    for _ in 0..2 {
+        handle
+            .continuations()
+            .insert(
+                Box::new(PanicDropContinuation {
+                    drops: Arc::clone(&drops),
+                }),
+                None,
+            )
+            .must("insert continuation");
+    }
+    assert_eq!(handle.continuations().len(), 2);
+
+    let header = CallHeader {
+        reserved: OPCODE,
+        ..Default::default()
+    };
+    let ticket = handle.submit(header, b"boom", 0).must("submit");
+
+    // I4: Worker survived panicking continuation drops and delivered the ticket.
+    assert_eq!(read_ticket(r), ticket);
+    match handle.take(ticket).must("take") {
+        JobResult::Panic { msg, file, line } => {
+            assert!(
+                msg.contains("engine turn exploded"),
+                "unexpected panic message: {msg}"
+            );
+            let want_line = expected_line.load(Ordering::Acquire) as u32;
+            assert_eq!(
+                line, want_line,
+                "original engine panic line was clobbered by continuation drop panic"
+            );
+            assert!(
+                file.is_some_and(|f| f.ends_with("engine.rs")),
+                "unexpected panic file: {file:?}"
+            );
+        }
+        other => panic!("expected JobResult::Panic, got: {other:?}"),
+    }
+
+    // I2: Handle is poisoned and every stored continuation was dropped.
+    assert!(handle.is_poisoned(), "handle must be poisoned after panic");
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        2,
+        "all stored continuations must be dropped on poison"
+    );
+    assert!(handle.continuations().is_empty());
+    assert!(
+        handle.submit(header, b"after-poison", 0).is_err(),
+        "poisoned handle must refuse subsequent submissions"
+    );
+
+    handle.close().must("close");
+    clear_engine_handlers();
+    // SAFETY: `r` is the read end of the pipe owned by this test.
+    unsafe {
+        libc::close(r);
+    }
+}
+
+/// A stored continuation's destructor that panics inside an ordinary job is a
+/// caught panic like any other: the job reports it and the handle is poisoned
+/// (I2). Reporting success left the handle in use after engine state failed to
+/// tear down. Closing the handle has no job to report to, so it logs instead.
+#[test]
+fn a_destructor_panic_in_an_ordinary_job_poisons_the_handle() {
+    use crate::continuation::{
+        Continuation, FRAME_REQ_CALL, FRAME_REQ_CANCEL, FRAME_REQ_RESUME, TurnOutput,
+        dispatch_framed,
+    };
+    use crate::header::JobContext;
+    use crate::pool::JobOutput;
+    use std::time::Duration;
+
+    /// Panics with its message when dropped; an empty one drops quietly.
+    struct Exploding(&'static str);
+    impl Drop for Exploding {
+        fn drop(&mut self) {
+            if !self.0.is_empty() {
+                panic!("{}", self.0);
+            }
+        }
+    }
+    impl Continuation for Exploding {
+        fn resume(self: Box<Self>, _ctx: &JobContext, _input: &[u8]) -> Result<TurnOutput, String> {
+            Ok(TurnOutput::Final(JobOutput::Bytes(Vec::new())))
+        }
+    }
+
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    const OPCODE: u32 = 9306;
+    const IN_JOB: &str = "ordinary-job destructor exploded";
+    const ON_CLOSE: &str = "close-time destructor exploded";
+    const YIELD: u8 = 1;
+    const CLEAR: u8 = 2;
+    clear_engine_handlers();
+    register_engine(OPCODE, |ctx, input: &[u8]| {
+        dispatch_framed(ctx, input, |ctx, fn_id, _args| {
+            if fn_id == CLEAR {
+                ctx.continuations().clear();
+                return Ok(TurnOutput::Final(JobOutput::Bytes(Vec::new())));
+            }
+            Ok(TurnOutput::Chunk {
+                bytes: Vec::new(),
+                next: Box::new(Exploding(IN_JOB)),
+            })
+        })
+    })
+    .must("register");
+    let header = CallHeader {
+        reserved: OPCODE,
+        ..Default::default()
+    };
+
+    // (name, message and number of the entries stored first, their TTL, input).
+    // Only the refused state panics at the cap: 256 more would only cost Miri time.
+    let expired = Some(Duration::from_nanos(1));
+    let resume_1 = [FRAME_REQ_RESUME, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    type Case<'a> = (&'a str, &'static str, usize, Option<Duration>, &'a [u8]);
+    let cases: [Case<'_>; 5] = [
+        (
+            "cancel",
+            IN_JOB,
+            1,
+            None,
+            &[FRAME_REQ_CANCEL, 0, 0, 0, 0, 0, 0, 0, 1],
+        ),
+        ("expired resume", IN_JOB, 1, expired, &resume_1),
+        (
+            "prune on insert",
+            IN_JOB,
+            1,
+            expired,
+            &[FRAME_REQ_CALL, YIELD],
+        ),
+        (
+            "refused insert",
+            "",
+            crate::continuation::DEFAULT_MAX_CONTINUATIONS,
+            None,
+            &[FRAME_REQ_CALL, YIELD],
+        ),
+        ("clear", IN_JOB, 2, None, &[FRAME_REQ_CALL, CLEAR]),
+    ];
+    for (what, stored, fill, ttl, input) in cases {
+        let (r, w) = make_pipe();
+        let handle = Handle::open(1, w).must("open");
+        for _ in 0..fill {
+            handle
+                .continuations()
+                .insert(Box::new(Exploding(stored)), ttl)
+                .must("insert");
+        }
+        thread::sleep(Duration::from_millis(1));
+
+        let ticket = handle.submit(header, input, 0).must("submit");
+        assert_eq!(read_ticket(r), ticket, "{what}");
+        match handle.take(ticket).must("take") {
+            JobResult::Panic { msg, file, line } => {
+                assert_eq!(msg, IN_JOB, "{what}");
+                assert!(
+                    file.is_some_and(|f| f.ends_with("engine.rs")) && line > 0,
+                    "{what}: location {file:?}:{line}"
+                );
+            }
+            other => panic!("{what}: a destructor panic was reported as {other:?}"),
+        }
+        assert!(handle.is_poisoned(), "{what}: the handle must be poisoned");
+        assert!(handle.submit(header, input, 0).is_err(), "{what}");
+        assert!(handle.continuations().is_empty(), "{what}");
+        handle.close().must("close");
+        // SAFETY: `r` is the read end of the pipe owned by this test.
+        unsafe {
+            libc::close(r);
+        }
+    }
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    handle
+        .continuations()
+        .insert(Box::new(Exploding(ON_CLOSE)), None)
+        .must("insert");
+    let _drain = lock_recover(&crate::ffi::LOG_RING_DRAIN_LOCK);
+    handle.close().must("close with a panicking destructor");
+    assert!(handle.continuations().is_empty());
+    let mut buf = vec![0u8; 65536];
+    let mut written = 0usize;
+    // SAFETY: `buf` is writable for `buf.len()` bytes, `written` is a valid out pointer.
+    unsafe { crate::ffi::gusset_drain_logs(buf.as_mut_ptr(), buf.len(), &mut written) };
+    let logs = String::from_utf8_lossy(&buf[..written]);
+    assert!(
+        logs.lines()
+            .any(|l| l.contains(ON_CLOSE) && l.contains("engine.rs:")),
+        "the discarded destructor panic was not logged: {logs:?}"
+    );
+    clear_engine_handlers();
+    // SAFETY: `r` is the read end of the pipe owned by this test.
+    unsafe {
+        libc::close(r);
+    }
+}

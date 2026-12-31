@@ -815,7 +815,7 @@ impl Handle {
     /// never leaks after a panic during any turn.
     pub(crate) fn poison(&self) {
         self.poisoned.store(true, Ordering::Release);
-        self.continuations.close_and_clear();
+        self.continuations.close_and_discard();
     }
 
     /// Returns a reference to this handle's continuation store.

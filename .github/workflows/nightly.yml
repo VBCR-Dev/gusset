@@ -43,9 +43,17 @@ jobs:
       seed_range: '0..32'
 
   sanitizer:
-    name: AddressSanitizer
-    runs-on: ubuntu-latest
+    name: AddressSanitizer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,7 +82,7 @@ jobs:
           set -euo pipefail
           if rustc -Zunstable-options -C panic=immediate-abort --print cfg >/dev/null 2>&1; then
             if RUSTFLAGS="-Zunstable-options -C panic=immediate-abort" cargo check --locked -p gusset \
-              -Zbuild-std --target x86_64-unknown-linux-gnu 2>err.txt; then
+              -Zbuild-std --target ${{ matrix.target }} 2>err.txt; then
               echo "::error::panic=immediate-abort succeeded; R2 requires panic = 'unwind'"
               exit 1
             fi
@@ -90,6 +98,19 @@ jobs:
             exit 1
           fi
 
+      # pool::tests::respawn_and_failed_open_release_threads_and_mappings counts
+      # /proc/self/maps entries and fails under ASan because ASan's own shadow
+      # mappings alter the map table. Every other --lib unit test runs under ASan,
+      # including take_copy_out_tests and ffi/alloc.rs allocator unit tests.
+      - name: Run the Rust lib unit tests under ASan
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gusset --target ${{ matrix.target }} --lib -- \
+            --skip pool::tests::respawn_and_failed_open_release_threads_and_mappings
+
       # The previous job built with ASan and stopped there, so nothing was ever
       # executed under the sanitizer. A build is not a check.
       #
@@ -103,7 +124,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test -p gusset -Zbuild-std \
-            --target x86_64-unknown-linux-gnu \
+            --target ${{ matrix.target }} \
             --test rust_runtime --test rust_fd_ownership --test rust_shutdown \
             --test ffi_null_status --test engine_error_bounded \
             --test drain_logs_boundaries --test counting_global_buffers
@@ -117,7 +138,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
         run: |
           set -euo pipefail
-          cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
+          cargo test --locked -p gusset --target ${{ matrix.target }} \
             --test rust_allocator_api --test rust_allocator_counting --test rust_sigpipe \
             --test rust_unwind_reclaim
 
@@ -150,9 +171,9 @@ jobs:
           RUSTFLAGS: -Zsanitizer=address
         run: |
           set -euo pipefail
-          cargo build --locked --release -p gusset --target x86_64-unknown-linux-gnu
+          cargo build --locked --release -p gusset --target ${{ matrix.target }}
           mkdir -p target/release
-          cp target/x86_64-unknown-linux-gnu/release/libgusset.a target/release/libgusset.a
+          cp target/${{ matrix.target }}/release/libgusset.a target/release/libgusset.a
           go generate ./internal/ffi
 
       - name: R4 cross-free must be detected
@@ -168,6 +189,43 @@ jobs:
             exit 1
           fi
 
+      # Run all five Go FFI test packages under go test -asan against the
+      # ASan-instrumented target/release/libgusset.a built above.
+      # ASAN_OPTIONS=detect_leaks=0 avoids LeakSanitizer false positives on Go
+      # runtime allocations while keeping all AddressSanitizer memory checks on.
+      #
+      # Exclusion in ./tests/pitfalls/:
+      # - FuzzDiagnosticEngineNeverAborts: includes seed {6, 0xFF, 0xFF, 0xFF, 0xFF}
+      #   which drives diagnostic mode 6 to MAX_RECURSION_DEPTH = 100_000 frames
+      #   (crates/gusset/src/pool/diagnostic.rs); ASan stack-frame instrumentation
+      #   inflates each frame past the 8 MiB worker thread stack budget
+      #   (AddressSanitizer: stack-overflow). All 252 Test* cases and the other
+      #   19 fuzz corpus cases in ./tests/pitfalls/ pass under -asan (271 total).
+      - name: Run the Go FFI suites under ASan
+        if: ${{ !cancelled() }}
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -min-passed 240 \
+            -require-pass '^TestR4_CrossFreeIsDetectedUnderASan$' \
+            -require-pass '^TestPitfall_HandlePoisoning$' \
+            -- go test -asan -count=1 -timeout 10m -skip '^FuzzDiagnosticEngineNeverAborts$' ./tests/pitfalls/
+          go run ./tools/ci/cigate test-filtered -min-passed 35 \
+            -require-pass '^TestTier1_HandleLifecycle_OpenClose$' \
+            -require-pass '^TestTier5_Adversarial_BufferSlice_UseAfterFreeDefenses$' \
+            -- go test -asan -count=1 -timeout 10m ./tests/e2e/
+          go run ./tools/ci/cigate test-filtered -min-passed 7 \
+            -require-pass '^TestPanicZoo_NulBytePayload$' \
+            -require-pass '^TestPanicZoo_PanickingPayloadDestructor$' \
+            -- go test -asan -count=1 -timeout 10m ./tests/panic_zoo/
+          go run ./tools/ci/cigate test-filtered -min-passed 2 \
+            -require-pass '^TestShutdown_DrainsInFlightWorkThenRefusesSubmissions$' \
+            -- go test -asan -count=1 -timeout 10m ./tests/shutdown/
+          go run ./tools/ci/cigate test-filtered -min-passed 1 \
+            -require-pass '^TestShutdown_ReportsWorkItCannotDrain$' \
+            -- go test -asan -count=1 -timeout 10m ./tests/shutdown_incomplete/
+
       # The rest of the Rust test binaries, in steps of their own so each failure
       # names its cause and none hides R4 above or another below. Prebuilt std
       # and --locked, like the allocator suite: -Zbuild-std buys nothing for tests
@@ -179,7 +237,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
         run: |
           set -euo pipefail
-          cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
+          cargo test --locked -p gusset --target ${{ matrix.target }} \
             --test rust_deadline --test rust_counting_flip \
             --test rust_c_unwind_boundary \
             --test engine_registry_recovery --test boundary_props \
@@ -193,7 +251,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
         run: |
           set -euo pipefail
-          cargo test --locked -p gusset --features tracing --target x86_64-unknown-linux-gnu \
+          cargo test --locked -p gusset --features tracing --target ${{ matrix.target }} \
             --test rust_tracing
 
       # These two compare /proc/self/{fd,task} with a baseline and hold under
@@ -208,7 +266,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
         run: |
           set -euo pipefail
-          cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
+          cargo test --locked -p gusset --target ${{ matrix.target }} \
             --test hygiene_baseline --test handle_fd_reuse
 
       # Leak detection is off for these two because they leak on purpose, and
@@ -223,7 +281,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0:detect_stack_use_after_return=1
         run: |
           set -euo pipefail
-          cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
+          cargo test --locked -p gusset --target ${{ matrix.target }} \
             --test rust_status_overwrite --test rust_worker_containment
 
   tsan:
@@ -459,18 +517,29 @@ jobs:
           GUSSET_STRESS=5m GOGC=1 \
             go run ./tools/ci/cigate test-filtered -- ./hammer-asan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
 
-  # Rust built with -Zsanitizer=thread (-Zbuild-std) linked into a Go -race
-  # test binary. Go's runtime/race syso uses TSAN_GO (incompatible __tsan_init
-  # and __tsan_func_exit signatures, and no C/Rust __tsan_{read,write,atomic}*
-  # exports), so tools/ci/tsan_shim/tsan_go_shim.c supplies the C11 atomic/memory hooks
-  # and objcopy redefines the two colliding symbols without touching Go
-  # runtime internals (R13). Full Rust-side TSan race detection runs in `tsan`.
+  # Pure-Rust chaos hammer linked directly against genuine LLVM `libtsan`
+  # (`RUSTFLAGS=-Zsanitizer=thread` with `-Zbuild-std --locked`) on x86-64 and
+  # ARM64. Go-side race detection during chaos testing runs in `hammer` above;
+  # Go's `TSAN_GO` runtime and LLVM `libtsan` are ABI-incompatible, so running
+  # the Rust chaos hammer as a pure-Rust binary gives genuine Rust-side race
+  # detection without no-op shims or Go runtime patches (R13).
   hammer-tsan:
-    name: Chaos hammer (TSan + Go race)
-    runs-on: ubuntu-latest
+    name: Chaos hammer (Rust libtsan, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          # Same ARM64 outline-atomics workaround as `tsan` (rust-lang/rust#166163).
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            link_args: -Clink-arg=-Wl,--whole-archive -Clink-arg=-lgcc -Clink-arg=-Wl,--no-whole-archive
     env:
       GUSSET_HAMMER_SEED: ${{ inputs.hammer_seed }}
+      RUSTFLAGS: -Zsanitizer=thread ${{ matrix.link_args }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -482,39 +551,33 @@ jobs:
           toolchain: ${{ env.RUST_NIGHTLY }}
           components: rust-src, llvm-tools
 
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.27.5'
-          cache: false
-
-      - name: Hammer under TSan-instrumented Rust and Go -race
+      # Prove LLVM libtsan is actively detecting data races before running the
+      # 5-minute chaos stress loop.
+      - name: TSan canary (a planted data race must be reported by libtsan)
+        env:
+          GUSSET_TSAN_EXPECT_RACE: '1'
         run: |
           set -euo pipefail
-          RUSTFLAGS=-Zsanitizer=thread cargo +${{ env.RUST_NIGHTLY }} build --locked -Zbuild-std --release -p gusset \
-            --target x86_64-unknown-linux-gnu
-          mkdir -p target/release
-          cp target/x86_64-unknown-linux-gnu/release/libgusset.a target/release/libgusset.a
-          go generate ./internal/ffi
-          # Resolve the two TSAN_GO symbol signature collisions (__tsan_init and
-          # __tsan_func_exit) and supply the LLVM TSan C11 atomic/memory hooks.
-          objcopy \
-            --redefine-sym __tsan_init=__rust_tsan_init \
-            --redefine-sym __tsan_func_exit=__rust_tsan_func_exit \
-            target/gusset/libgusset.a
-          cc -O2 -Wall -Wextra -Werror -c tools/ci/tsan_shim/tsan_go_shim.c -o "$RUNNER_TEMP/tsan_go_shim.o"
-          ar rcs "$RUNNER_TEMP/libtsan_go_shim.a" "$RUNNER_TEMP/tsan_go_shim.o"
-          CGO_LDFLAGS="-L$RUNNER_TEMP -ltsan_go_shim" go test -race -c -o hammer-tsan.test .
-          # Mirror hammer-heap's __asan guard: fail if gusset_take was linked
-          # without TSan instrumentation.
-          # To a file, not a pipe (see hammer-heap): pipefail plus `grep -q`.
-          objdump -d --disassemble=gusset_take hammer-tsan.test > gusset_take.asm
-          if ! grep -q '__tsan' gusset_take.asm; then
-            echo "::error::gusset_take in the hammer binary is not TSan-instrumented"
+          cargo test --locked --release -p gusset -Zbuild-std \
+            --target ${{ matrix.target }} \
+            --test rust_hammer_tsan -- --exact rust_hammer_tsan_canary --nocapture | tee hammer_tsan_canary.txt
+          if ! grep -qE '^test rust_hammer_tsan_canary \.\.\. ok$' hammer_tsan_canary.txt; then
+            echo "::error::rust_hammer_tsan_canary did not run and pass under LLVM libtsan"
             exit 1
           fi
-          GUSSET_STRESS=5m GOGC=1 \
-            go run ./tools/ci/cigate test-filtered -- ./hammer-tsan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
+
+      - name: Run pure-Rust chaos hammer under LLVM libtsan
+        env:
+          GUSSET_STRESS: 5m
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p gusset -Zbuild-std \
+            --target ${{ matrix.target }} \
+            --test rust_hammer_tsan -- --exact rust_hammer_boundary_under_chaos --nocapture | tee hammer_tsan.txt
+          if ! grep -qE '^test rust_hammer_boundary_under_chaos \.\.\. ok$' hammer_tsan.txt; then
+            echo "::error::rust_hammer_boundary_under_chaos did not run and pass under LLVM libtsan"
+            exit 1
+          fi
 
   # Runs the adopter walkthrough on the pinned nightly Rust toolchain to ensure
   # the step-5 Allocator snippet compiles cleanly on nightly as well as stable.

@@ -12,9 +12,9 @@
 //! NULL where NULL is documented as refused, descriptors that are not a pipe
 //! write end) is fair game.
 //!
-//! Two handles (pool of 1 each, keeping total workers at two) per input, opened
-//! and closed through the exports, plus one bounded concurrent burst per input
-//! via `std::thread::scope`. A panic that poisons a handle ends that handle's
+//! Two handles (pool of 2..=4 workers each) per input, opened and closed
+//! through the exports, plus one bounded concurrent burst per input via
+//! `std::thread::scope`. A panic that poisons a handle ends that handle's
 //! life and the loop opens a fresh one after all scoped threads have joined, so
 //! a poisoned handle cannot hide the rest of the sequence.
 #![no_main]
@@ -29,12 +29,16 @@ use gusset::ffi::{
     gusset_handle_ring, gusset_init, gusset_ring_release, gusset_shutdown, gusset_status_free,
     gusset_submit, gusset_take,
 };
-use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION};
+use gusset::header::{
+    CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION,
+    GUSSET_FLAG_TAKE_COPY_OUT,
+};
 use gusset::pool::MAX_POOL_SIZE;
-use gusset::pool::ring::Ring;
+use gusset::pool::ring::{Ring, Slot};
 use gusset::{AllocStats, Handle};
 use libfuzzer_sys::fuzz_target;
 use std::ptr;
+use std::sync::atomic::Ordering;
 
 /// MAX_OPS calls per input, and the memory bound: one input never commits more
 /// than MAX_REAL_BUFFER (1 MiB) per allocation nor more than MAX_LIVE_BYTES
@@ -44,7 +48,9 @@ use std::ptr;
 /// gusset crate's tests.
 #[path = "../../crates/gusset/tests/ffi_exports_bound.rs"]
 mod bound;
-use bound::{MAX_JOB_OUTPUT, MAX_LIVE_BYTES, MAX_OPS, MAX_REAL_BUFFER, buf_alloc_len};
+use bound::{
+    MAX_JOB_OUTPUT, MAX_LIVE_BYTES, MAX_OPS, MAX_REAL_BUFFER, buf_alloc_len, join_burst_handles,
+};
 
 const TAKE_OWNED_FLAG: u64 = 1 << 63;
 
@@ -91,6 +97,9 @@ struct Rig {
     handle: *mut Handle,
     read_fd: i32,
     ring: *const Ring,
+    ring_slots: *const Slot,
+    ring_cap: u64,
+    ring_head: u64,
     tickets: Vec<u64>,
     buffers: Vec<u64>,
 }
@@ -172,12 +181,46 @@ impl Rig {
             handle,
             read_fd: r,
             ring: ptr::null(),
+            ring_slots: ptr::null(),
+            ring_cap: 0,
+            ring_head: 0,
             tickets: Vec::new(),
             buffers: Vec::new(),
         })
     }
 
-    fn close(self) {
+    /// Pops published completion slots from the attached ring using the Vyukov
+    /// consumer sequence protocol (`Acquire` load of `head + 1`, read record
+    /// words, `Release` store of `head + capacity`), bounded per call.
+    fn drain_ring(&mut self) {
+        if self.ring.is_null() || self.ring_cap == 0 {
+            return;
+        }
+        let mask = self.ring_cap - 1;
+        for _ in 0..(self.ring_cap * 2) {
+            let idx = (self.ring_head & mask) as usize;
+            // SAFETY: `self.ring` stays live until `Rig::close` calls
+            // `gusset_ring_release`, and `self.ring_slots` points to
+            // `self.ring_cap` aligned `Slot` entries.
+            let slot = unsafe { &*self.ring_slots.add(idx) };
+            let seq = slot.seq.load(Ordering::Acquire);
+            if seq != self.ring_head.wrapping_add(1) {
+                break;
+            }
+            let word0 = slot.words[0].load(Ordering::Relaxed);
+            let qd = slot.queue_delay_ns.load(Ordering::Relaxed);
+            let exec = slot.exec_ns.load(Ordering::Relaxed);
+            std::hint::black_box((word0, qd, exec));
+            slot.seq.store(
+                self.ring_head.wrapping_add(self.ring_cap),
+                Ordering::Release,
+            );
+            self.ring_head = self.ring_head.wrapping_add(1);
+        }
+    }
+
+    fn close(mut self) {
+        self.drain_ring();
         if !self.ring.is_null() {
             // SAFETY: a ring from gusset_handle_ring, released once.
             unsafe { gusset_ring_release(self.ring) };
@@ -226,11 +269,17 @@ impl Rig {
         unsafe {
             match op {
                 0 => {
-                    let flags = match c.u8() % 5 {
+                    let flags = match c.u8() % 7 {
                         0 => 0,
                         1 => GUSSET_FLAG_DIAGNOSTIC_ENGINE,
                         2 => GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION,
                         3 => GUSSET_FLAG_INLINE_COMPLETION,
+                        4 => GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_TAKE_COPY_OUT,
+                        5 => {
+                            GUSSET_FLAG_DIAGNOSTIC_ENGINE
+                                | GUSSET_FLAG_INLINE_COMPLETION
+                                | GUSSET_FLAG_TAKE_COPY_OUT
+                        }
                         _ => c.u32(),
                     };
                     let header = CallHeader {
@@ -299,18 +348,50 @@ impl Rig {
                 }
                 1 => {
                     let ticket = self.ticket(peer, c);
-                    let (mut id, mut p, mut len) = (0u64, ptr::null_mut::<u8>(), 0usize);
+                    let mut scratch = [0xCCu8; 4097];
+                    let cap = match c.u8() % 4 {
+                        0 => 0usize,
+                        1 => 32usize,
+                        2 => 256usize,
+                        _ => 4096usize,
+                    };
+                    let scratch_ptr = if cap == 0 {
+                        ptr::null_mut()
+                    } else {
+                        scratch.as_mut_ptr()
+                    };
+                    let (mut id, mut p, mut len) = (0u64, scratch_ptr, cap);
                     let code = with_status(null_status, |st| {
                         gusset_take(self.handle, ticket, &mut id, &mut p, &mut len, st)
                     });
-                    if code == FFI_OK && id != 0 {
-                        // The result is readable for len bytes until it is freed.
-                        let bytes = std::slice::from_raw_parts(p, len);
-                        std::hint::black_box(bytes.iter().fold(0u8, |a, b| a ^ b));
-                        let freed = with_status(null_status, |st| {
-                            gusset_buf_free(self.handle, id & !TAKE_OWNED_FLAG, st)
-                        });
-                        assert_eq!(freed, FFI_OK, "an owned take buffer must free");
+                    if code == FFI_OK {
+                        if id != 0 {
+                            // The result is readable for len bytes until it is freed.
+                            let bytes = std::slice::from_raw_parts(p, len);
+                            std::hint::black_box(bytes.iter().fold(0u8, |a, b| a ^ b));
+                            let freed = with_status(null_status, |st| {
+                                gusset_buf_free(self.handle, id & !TAKE_OWNED_FLAG, st)
+                            });
+                            assert_eq!(freed, FFI_OK, "an owned take buffer must free");
+                        } else if len > 0 {
+                            // Direct copy-out into caller's scratch buffer.
+                            assert_eq!(
+                                p, scratch_ptr,
+                                "copy-out must leave out_ptr pointing to caller scratch"
+                            );
+                            assert!(
+                                len <= cap,
+                                "copy-out wrote {len} bytes into {cap}-byte scratch"
+                            );
+                            assert_eq!(
+                                scratch[cap], 0xCC,
+                                "copy-out wrote past caller scratch buffer"
+                            );
+                            let bytes = std::slice::from_raw_parts(p, len);
+                            std::hint::black_box(bytes.iter().fold(0u8, |a, b| a ^ b));
+                        } else {
+                            assert!(p.is_null(), "empty take result must write null out_ptr");
+                        }
                     }
                     self.tickets.retain(|t| *t != ticket || code != FFI_OK);
                 }
@@ -374,9 +455,13 @@ impl Rig {
                         assert!(!ring.is_null() && !shared.is_null() && !slots.is_null());
                         assert!(cap.is_power_of_two());
                         self.ring = ring;
+                        self.ring_slots = slots.cast::<Slot>();
+                        self.ring_cap = cap;
+                        self.ring_head = 0;
                     } else {
                         assert!(ring.is_null(), "a refused attach wrote a ring pointer");
                     }
+                    self.drain_ring();
                 }
                 7 => {
                     // Any cap, but a non-null pointer must address cap entries:
@@ -736,7 +821,8 @@ impl Rig {
                     }
                 }
                 _ => {
-                    // Reap what is ready so the pipe never fills.
+                    // Pop published completion slots and reap pipe bytes so neither fills.
+                    self.drain_ring();
                     let mut sink = [0u8; 256];
                     while libc::read(self.read_fd, sink.as_mut_ptr().cast(), sink.len()) > 0 {}
                 }
@@ -807,14 +893,20 @@ fn run_burst(
                     unsafe {
                         match op {
                             0 => {
-                                let flags = match tc.u8() % 4 {
+                                let flags = match tc.u8() % 6 {
                                     0 => 0,
                                     1 => GUSSET_FLAG_DIAGNOSTIC_ENGINE,
                                     2 => {
                                         GUSSET_FLAG_DIAGNOSTIC_ENGINE
                                             | GUSSET_FLAG_INLINE_COMPLETION
                                     }
-                                    _ => GUSSET_FLAG_INLINE_COMPLETION,
+                                    3 => GUSSET_FLAG_INLINE_COMPLETION,
+                                    4 => GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_TAKE_COPY_OUT,
+                                    _ => {
+                                        GUSSET_FLAG_DIAGNOSTIC_ENGINE
+                                            | GUSSET_FLAG_INLINE_COMPLETION
+                                            | GUSSET_FLAG_TAKE_COPY_OUT
+                                    }
                                 };
                                 let header = CallHeader {
                                     trace_id: [tc.u8(); 16],
@@ -863,18 +955,51 @@ fn run_burst(
                                     } else {
                                         tc.u64()
                                     };
-                                let (mut id, mut p, mut len) =
-                                    (0u64, ptr::null_mut::<u8>(), 0usize);
+                                let mut scratch = [0xCCu8; 4097];
+                                let cap = match tc.u8() % 4 {
+                                    0 => 0usize,
+                                    1 => 32usize,
+                                    2 => 256usize,
+                                    _ => 4096usize,
+                                };
+                                let scratch_ptr = if cap == 0 {
+                                    ptr::null_mut()
+                                } else {
+                                    scratch.as_mut_ptr()
+                                };
+                                let (mut id, mut p, mut len) = (0u64, scratch_ptr, cap);
                                 let code = with_status(null_status, |st| {
                                     gusset_take(handle, ticket, &mut id, &mut p, &mut len, st)
                                 });
-                                if code == FFI_OK && id != 0 {
-                                    let bytes = std::slice::from_raw_parts(p, len);
-                                    std::hint::black_box(bytes.iter().fold(0u8, |a, b| a ^ b));
-                                    let freed = with_status(null_status, |st| {
-                                        gusset_buf_free(handle, id & !TAKE_OWNED_FLAG, st)
-                                    });
-                                    assert_eq!(freed, FFI_OK, "an owned take buffer must free");
+                                if code == FFI_OK {
+                                    if id != 0 {
+                                        let bytes = std::slice::from_raw_parts(p, len);
+                                        std::hint::black_box(bytes.iter().fold(0u8, |a, b| a ^ b));
+                                        let freed = with_status(null_status, |st| {
+                                            gusset_buf_free(handle, id & !TAKE_OWNED_FLAG, st)
+                                        });
+                                        assert_eq!(freed, FFI_OK, "an owned take buffer must free");
+                                    } else if len > 0 {
+                                        assert_eq!(
+                                            p, scratch_ptr,
+                                            "copy-out must leave out_ptr pointing to caller scratch"
+                                        );
+                                        assert!(
+                                            len <= cap,
+                                            "copy-out wrote {len} bytes into {cap}-byte scratch"
+                                        );
+                                        assert_eq!(
+                                            scratch[cap], 0xCC,
+                                            "copy-out wrote past caller scratch buffer"
+                                        );
+                                        let bytes = std::slice::from_raw_parts(p, len);
+                                        std::hint::black_box(bytes.iter().fold(0u8, |a, b| a ^ b));
+                                    } else {
+                                        assert!(
+                                            p.is_null(),
+                                            "empty take result must write null out_ptr"
+                                        );
+                                    }
                                 }
                             }
                             2 => {
@@ -997,12 +1122,9 @@ fn run_burst(
             }));
         }
 
-        for (i, jh) in join_handles.into_iter().enumerate() {
-            let joined = jh.join();
-            if let Ok((tickets, buffers)) = joined {
-                out_tickets[i] = tickets;
-                out_buffers[i] = buffers;
-            }
+        for (i, (tickets, buffers)) in join_burst_handles(join_handles).into_iter().enumerate() {
+            out_tickets[i] = tickets;
+            out_buffers[i] = buffers;
         }
     });
 
@@ -1051,12 +1173,16 @@ fn rearm_after_run() {
     );
 }
 
+fn pool_size(c: &mut Cursor) -> u32 {
+    2 + u32::from(c.u8() % 3)
+}
+
 fn run(c: &mut Cursor, data: &[u8], live_before: usize) {
-    let Some(mut rig_a) = Rig::open(1) else {
+    let Some(mut rig_a) = Rig::open(pool_size(c)) else {
         rearm_after_run();
         return;
     };
-    let Some(mut rig_b) = Rig::open(1) else {
+    let Some(mut rig_b) = Rig::open(pool_size(c)) else {
         rig_a.close();
         rearm_after_run();
         return;
@@ -1092,7 +1218,7 @@ fn run(c: &mut Cursor, data: &[u8], live_before: usize) {
         // SAFETY: both handles are live and all scoped threads have joined.
         if unsafe { &*rig_a.handle }.is_poisoned() {
             rig_a.close();
-            match Rig::open(1) {
+            match Rig::open(pool_size(c)) {
                 Some(next) => rig_a = next,
                 None => {
                     rig_b.close();
@@ -1104,7 +1230,7 @@ fn run(c: &mut Cursor, data: &[u8], live_before: usize) {
         // SAFETY: rig_b is live and all scoped threads have joined.
         if unsafe { &*rig_b.handle }.is_poisoned() {
             rig_b.close();
-            match Rig::open(1) {
+            match Rig::open(pool_size(c)) {
                 Some(next) => rig_b = next,
                 None => {
                     rig_a.close();
