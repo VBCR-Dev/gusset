@@ -1,0 +1,51 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-30T03:32:44Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: . ./internal/isolate
+# gusset-bench-commit: 8597d12e7714173d9c542b9e81ceefe4fec17828
+# gusset-bench-commit-modified: 13
+# gusset-bench-arms: BenchmarkProcCallPayloadScaling
+# gusset-bench-benchtime: 200ms
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.01
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/internal/isolate
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkProcCallPayloadScaling/64B-4         	     660	    533258 ns/op	   0.12 MB/s	     376 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/64B-4         	     466	    564610 ns/op	   0.11 MB/s	     376 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/64B-4         	     812	    315735 ns/op	   0.20 MB/s	     376 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/64B-4         	     694	    339702 ns/op	   0.19 MB/s	     375 B/op	       5 allocs/op
+BenchmarkProcCallPayloadScaling/64B-4         	     807	    337490 ns/op	   0.19 MB/s	     376 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/64B-4         	     772	    308256 ns/op	   0.21 MB/s	     375 B/op	       5 allocs/op
+BenchmarkProcCallPayloadScaling/4KiB-4        	     655	    328484 ns/op	  12.47 MB/s	    4408 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/4KiB-4        	     678	    308709 ns/op	  13.27 MB/s	    4408 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/4KiB-4        	     751	    321293 ns/op	  12.75 MB/s	    4408 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/4KiB-4        	     768	    334020 ns/op	  12.26 MB/s	    4408 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/4KiB-4        	     723	    322041 ns/op	  12.72 MB/s	    4408 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/4KiB-4        	     760	    312136 ns/op	  13.12 MB/s	    4407 B/op	       5 allocs/op
+BenchmarkProcCallPayloadScaling/64KiB-4       	     526	    446367 ns/op	 146.82 MB/s	   65848 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/64KiB-4       	     655	    409861 ns/op	 159.90 MB/s	   65848 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/64KiB-4       	     526	    416854 ns/op	 157.22 MB/s	   65848 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/64KiB-4       	     580	    401437 ns/op	 163.25 MB/s	   65848 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/64KiB-4       	     506	    403144 ns/op	 162.56 MB/s	   65848 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/64KiB-4       	     631	    413038 ns/op	 158.67 MB/s	   65847 B/op	       5 allocs/op
+BenchmarkProcCallPayloadScaling/256KiB-4      	     246	    880002 ns/op	 297.89 MB/s	  262456 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/256KiB-4      	     255	   1018104 ns/op	 257.48 MB/s	  262456 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/256KiB-4      	     242	    901191 ns/op	 290.89 MB/s	  262456 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/256KiB-4      	     252	    969146 ns/op	 270.49 MB/s	  262456 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/256KiB-4      	     272	    918055 ns/op	 285.54 MB/s	  262457 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/256KiB-4      	     244	    961348 ns/op	 272.68 MB/s	  262456 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/1MiB-4        	      79	   3041249 ns/op	 344.78 MB/s	 1048960 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/1MiB-4        	      88	   2918132 ns/op	 359.33 MB/s	 1048890 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/1MiB-4        	      85	   2717264 ns/op	 385.89 MB/s	 1048891 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/1MiB-4        	      85	   2793830 ns/op	 375.32 MB/s	 1048888 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/1MiB-4        	      87	   2497195 ns/op	 419.90 MB/s	 1048889 B/op	       6 allocs/op
+BenchmarkProcCallPayloadScaling/1MiB-4        	      80	   2580139 ns/op	 406.40 MB/s	 1048888 B/op	       6 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/internal/isolate	9.433s

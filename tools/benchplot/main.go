@@ -96,11 +96,12 @@ const (
 	colMuted = "#57606a"
 	colGrid  = "#d8dee4"
 	// Transport colours, used consistently wherever a chart compares transports.
-	colRaw  = "#cf222e" // blocking cgo
-	colSem  = "#1a7f37" // semaphore-bounded cgo
-	colGus  = "#0969da" // Gusset
-	colPure = "#8250df" // pure Go
-	colIPC  = "#9a6700" // out-of-process pipe IPC
+	colRaw    = "#cf222e" // blocking cgo
+	colSem    = "#1a7f37" // semaphore-bounded cgo
+	colGus    = "#0969da" // Gusset
+	colPure   = "#8250df" // pure Go
+	colDirect = "#bf3989" // direct out-of-process binary pipe IPC
+	colIPC    = "#9a6700" // out-of-process IsolateIPC (nested Gusset + pipe)
 	// Load-shape colours, for the crossover chart. Deliberately *not* the
 	// transport colours: both of its lines are Gusset-over-cgo ratios, so
 	// reusing red and blue there would have the same two colours meaning
@@ -512,22 +513,24 @@ func crossoverChart(m map[string][]benchfile.Sample, works []workPoint) string {
 func crossoverChartWithTitle(m map[string][]benchfile.Sample, works []workPoint, title string) string {
 	hasPure := hasTransport(m, "BenchmarkCrossoverSerial/PureGo/", works)
 	hasSem := hasTransport(m, "BenchmarkCrossoverParallel/SemCgo/", works)
+	hasDirect := hasTransport(m, "BenchmarkCrossoverSerial/DirectIPC/", works)
 	hasIPC := hasTransport(m, "BenchmarkCrossoverSerial/IsolateIPC/", works)
 
 	sub := "Transport ÷ one blocking cgo call, same rs_spin loop on every arm. Lower is better; 1× is break-even."
-	if !hasPure && !hasSem && !hasIPC {
+	if !hasPure && !hasSem && !hasDirect && !hasIPC {
 		sub = "Gusset ÷ one blocking cgo call, same Rust loop on both sides. Lower is better; 1× is break-even."
 	}
 	c := newChart(820, 450, title, sub)
 
 	lo, hi := 0.5, 4000.0
 	type ratioPoint struct {
-		fx    float64
-		sGus  float64
-		pGus  float64
-		sPure float64
-		pSem  float64
-		sIPC  float64
+		fx      float64
+		sGus    float64
+		pGus    float64
+		sPure   float64
+		pSem    float64
+		sDirect float64
+		sIPC    float64
 	}
 	pts := make([]ratioPoint, len(works))
 	for i, w := range works {
@@ -547,6 +550,13 @@ func crossoverChartWithTitle(m map[string][]benchfile.Sample, works []workPoint,
 		if hasSem {
 			ps := medianByIters(m, "BenchmarkCrossoverParallel/SemCgo/", w.iters, "ns/op")
 			rp.pSem = ps / pr
+		}
+		if hasDirect {
+			sd := medianByIters(m, "BenchmarkCrossoverSerial/DirectIPC/", w.iters, "ns/op")
+			rp.sDirect = sd / sr
+			for rp.sDirect > hi {
+				hi *= 10
+			}
 		}
 		if hasIPC {
 			si := medianByIters(m, "BenchmarkCrossoverSerial/IsolateIPC/", w.iters, "ns/op")
@@ -577,7 +587,7 @@ func crossoverChartWithTitle(m map[string][]benchfile.Sample, works []workPoint,
 	}
 	c.axes("work per call", "transport ÷ blocking cgo")
 
-	var serialGus, parGus, serialPure, parSem, serialIPC [][2]float64
+	var serialGus, parGus, serialPure, parSem, serialDirect, serialIPC [][2]float64
 	for i, w := range works {
 		rp := pts[i]
 		c.xTick(rp.fx, w.label)
@@ -588,6 +598,9 @@ func crossoverChartWithTitle(m map[string][]benchfile.Sample, works []workPoint,
 		}
 		if hasSem {
 			parSem = append(parSem, [2]float64{rp.fx, logRatio(rp.pSem)})
+		}
+		if hasDirect {
+			serialDirect = append(serialDirect, [2]float64{rp.fx, logRatio(rp.sDirect)})
 		}
 		if hasIPC {
 			serialIPC = append(serialIPC, [2]float64{rp.fx, logRatio(rp.sIPC)})
@@ -610,6 +623,10 @@ func crossoverChartWithTitle(m map[string][]benchfile.Sample, works []workPoint,
 	if hasIPC {
 		c.series(serialIPC, colIPC)
 		legend = append(legend, [2]string{colIPC, "IsolateIPC (serial)"})
+	}
+	if hasDirect {
+		c.series(serialDirect, colDirect)
+		legend = append(legend, [2]string{colDirect, "DirectIPC (serial)"})
 	}
 	c.series(serialGus, colSerial)
 	legend = append(legend, [2]string{colSerial, "Gusset (serial)"})
@@ -684,7 +701,7 @@ func sameSides(a, b float64, bars []float64) bool {
 //
 // This is the failure the library exists to prevent, and it is a *shape*: raw
 // blocking cgo tracks concurrency, while SemCgo and Gusset track the pool.
-func threadChart(raw, sem, gus map[string][]benchfile.Sample, concs []int) string {
+func threadChart(raw, sem, gus, oop map[string][]benchfile.Sample, concs []int) string {
 	c := newChart(760, 420,
 		"OS threads under concurrent in-flight calls",
 		"Each call does ~7 ms of Rust work. One transport per process — Go never destroys a thread.")
@@ -694,7 +711,7 @@ func threadChart(raw, sem, gus map[string][]benchfile.Sample, concs []int) strin
 		for _, p := range []struct {
 			m   map[string][]benchfile.Sample
 			pre string
-		}{{raw, "RawCgo"}, {sem, "SemCgo"}, {gus, "Gusset"}} {
+		}{{raw, "RawCgo"}, {sem, "SemCgo"}, {gus, "Gusset"}, {oop, "DirectIPC"}} {
 			if p.m == nil {
 				continue
 			}
@@ -716,7 +733,7 @@ func threadChart(raw, sem, gus map[string][]benchfile.Sample, concs []int) strin
 	}
 	c.axes("concurrent in-flight calls", "peak OS threads")
 
-	var rawPts, semPts, gusPts [][2]float64
+	var rawPts, semPts, gusPts, oopPts [][2]float64
 	for i, n := range concs {
 		fx := float64(i) / float64(len(concs)-1)
 		c.xTick(fx, strconv.Itoa(n))
@@ -733,17 +750,27 @@ func threadChart(raw, sem, gus map[string][]benchfile.Sample, concs []int) strin
 		} else {
 			c.pointLabel(fx, gv/maxY, fmt.Sprintf("%.0f", gv), colGus, 18)
 		}
+		if oop != nil {
+			ov := mustMedian(oop, fmt.Sprintf("BenchmarkThreadScaling/DirectIPC/conc%d", n), "peakThreads")
+			oopPts = append(oopPts, [2]float64{fx, ov / maxY})
+		}
 	}
 	c.series(rawPts, colRaw)
 	if sem != nil {
 		c.series(semPts, colSem)
 	}
 	c.series(gusPts, colGus)
+	if oop != nil {
+		c.series(oopPts, colDirect)
+	}
 	legend := [][2]string{{colRaw, "blocking cgo"}}
 	if sem != nil {
 		legend = append(legend, [2]string{colSem, "SemCgo (channel semaphore)"})
 	}
 	legend = append(legend, [2]string{colGus, "Gusset"})
+	if oop != nil {
+		legend = append(legend, [2]string{colDirect, "DirectIPC (out-of-process)"})
+	}
 	c.legendLeft(legend)
 	return c.done()
 }
@@ -756,7 +783,7 @@ func threadChart(raw, sem, gus map[string][]benchfile.Sample, concs []int) strin
 // The cost is the thread count itself — scheduler pressure, creation latency,
 // and Go's 10,000-thread ceiling — so showing the modest memory curve next to
 // the steep thread curve is what keeps the claim honest.
-func memChart(raw, sem, gus map[string][]benchfile.Sample, concs []int, title, sub string) string {
+func memChart(raw, sem, gus, oop map[string][]benchfile.Sample, concs []int, title, sub string) string {
 	c := newChart(760, 400, title, sub)
 
 	maxY := 0.0
@@ -764,7 +791,7 @@ func memChart(raw, sem, gus map[string][]benchfile.Sample, concs []int, title, s
 		for _, p := range []struct {
 			m   map[string][]benchfile.Sample
 			pre string
-		}{{raw, "RawCgo"}, {sem, "SemCgo"}, {gus, "Gusset"}} {
+		}{{raw, "RawCgo"}, {sem, "SemCgo"}, {gus, "Gusset"}, {oop, "DirectIPC"}} {
 			if p.m == nil {
 				continue
 			}
@@ -785,7 +812,7 @@ func memChart(raw, sem, gus map[string][]benchfile.Sample, concs []int, title, s
 	}
 	c.axes("concurrent in-flight calls", "peak RSS")
 
-	var rawPts, semPts, gusPts [][2]float64
+	var rawPts, semPts, gusPts, oopPts [][2]float64
 	for i, n := range concs {
 		fx := float64(i) / float64(len(concs)-1)
 		c.xTick(fx, strconv.Itoa(n))
@@ -797,17 +824,27 @@ func memChart(raw, sem, gus map[string][]benchfile.Sample, concs []int, title, s
 			sv := mustMedian(sem, fmt.Sprintf("BenchmarkThreadScaling/SemCgo/conc%d", n), "peakRSSmib")
 			semPts = append(semPts, [2]float64{fx, sv / maxY})
 		}
+		if oop != nil {
+			ov := mustMedian(oop, fmt.Sprintf("BenchmarkThreadScaling/DirectIPC/conc%d", n), "peakRSSmib")
+			oopPts = append(oopPts, [2]float64{fx, ov / maxY})
+		}
 	}
 	c.series(rawPts, colRaw)
 	if sem != nil {
 		c.series(semPts, colSem)
 	}
 	c.series(gusPts, colGus)
+	if oop != nil {
+		c.series(oopPts, colDirect)
+	}
 	legend := [][2]string{{colRaw, "blocking cgo"}}
 	if sem != nil {
 		legend = append(legend, [2]string{colSem, "SemCgo (channel semaphore)"})
 	}
 	legend = append(legend, [2]string{colGus, "Gusset"})
+	if oop != nil {
+		legend = append(legend, [2]string{colDirect, "DirectIPC (out-of-process)"})
+	}
 	c.legendLeft(legend)
 	return c.done()
 }
@@ -853,12 +890,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"crossover.svg": crossoverChart(darwin.tm, darwin.works),
 		"crossover-linux-amd64.svg": crossoverChartWithTitle(linux.tm, linux.works,
 			"What each transport costs on Linux x86-64 relative to blocking cgo, by work per call"),
-		"threads.svg":             threadChart(darwin.raw, darwin.sem, darwin.gus, darwin.concs),
-		"threads-linux-amd64.svg": threadChart(linux.raw, linux.sem, linux.gus, linux.concs),
-		"memory-linux-amd64.svg": memChart(linux.raw, linux.sem, linux.gus, linux.concs,
+		"threads.svg":             threadChart(darwin.raw, darwin.sem, darwin.gus, darwin.oop, darwin.concs),
+		"threads-linux-amd64.svg": threadChart(linux.raw, linux.sem, linux.gus, linux.oop, linux.concs),
+		"memory-linux-amd64.svg": memChart(linux.raw, linux.sem, linux.gus, linux.oop, linux.concs,
 			"Peak resident memory under the same load (4 vCPU Linux x86-64)",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
-		"memory.svg": memChart(darwin.raw, darwin.sem, darwin.gus, darwin.concs,
+		"memory.svg": memChart(darwin.raw, darwin.sem, darwin.gus, darwin.oop, darwin.concs,
 			"Peak resident memory under the same load",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
 	}
@@ -1115,6 +1152,9 @@ func renderPlatform(b *strings.Builder, p platformData) {
 		arms = append(arms, arm{"SemCgo", "SemCgo", p.sem})
 	}
 	arms = append(arms, arm{"Gusset", "Gusset", p.gus})
+	if p.oop != nil {
+		arms = append(arms, arm{"DirectIPC", "DirectIPC", p.oop})
+	}
 	metrics := []struct {
 		label, unit string
 		format      func(sampleStats, statSummary) string
@@ -1167,6 +1207,15 @@ func renderPlatform(b *strings.Builder, p platformData) {
 	fmt.Fprintf(b, "\nAcross that sweep (%d → %d in-flight calls) reserved *virtual* address space grew by "+
 		"%s, over %s extra OS threads — **%s per thread** respectively.\n",
 		lo, hi, andList(grew), andList(extra), andList(each))
+
+	if p.shmPayload != nil {
+		fmt.Fprintf(b, "\n**Payload scaling: `ipc` shared memory vs pipe-copied `internal/isolate` vs in-process Gusset (%s).** "+
+			"Medians with 95%% confidence intervals (`± %%`) and `(min–max)` spread across 64 B to 1 MiB payloads.\n\n", p.name)
+		b.WriteString(renderPayloadTable(p.shmPayload, p.pipePayload))
+		if p.payloadCaption != "" {
+			b.WriteString("\n" + p.payloadCaption)
+		}
+	}
 }
 
 // andList joins items as prose: "a and b", or "a, b, and c".
