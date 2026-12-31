@@ -68,6 +68,10 @@ type handleState struct {
 	// current charge. See WithBufferBudget.
 	bufBudget int64
 	bufBytes  atomic.Int64
+	// resultBufBytes tracks live Rust-backed result buffer bytes (WaitBuffer /
+	// CallBuffer results with ID() > 0). Exposed in CallStats.ResultBufBytes
+	// without affecting WithBufferBudget enforcement.
+	resultBufBytes atomic.Int64
 	// closeDone is closed once close has fully released the handle, so a
 	// second concurrent Close waits for the first rather than returning while
 	// workers are still being joined. closeErr is written before closeDone

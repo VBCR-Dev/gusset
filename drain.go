@@ -154,8 +154,27 @@ func drainPipe(s *handleState) {
 			continue
 		}
 
-		// Retrieve result from Rust
-		bufID, outBytes, takeErr := ffi.TakeCopy(s.ptr, ticket, takeBuf[:])
+		// Retrieve result from Rust. When the ring record carried a payload
+		// length hint (81..=4096 bytes), allocate one exact-sized 64-byte-aligned
+		// Go slice, pin it strictly for TakeCopy, and hand it straight to the
+		// waiter without a second copy. Pipe-only and overflow completions leave
+		// TakeLen == 0 and fall back to takeBuf.
+		var (
+			bufID    uint64
+			outBytes []byte
+			takeErr  error
+			direct   bool
+		)
+		if rec.TakeLen > 0 && rec.TakeLen <= MaxInlineBytes {
+			dst := allocAligned64(rec.TakeLen)
+			var pinner runtime.Pinner
+			pinner.Pin(&dst[0])
+			bufID, outBytes, takeErr = ffi.TakeCopy(s.ptr, ticket, dst)
+			pinner.Unpin()
+			direct = takeErr == nil && bufID == 0
+		} else {
+			bufID, outBytes, takeErr = ffi.TakeCopy(s.ptr, ticket, takeBuf[:])
+		}
 		var res callResult
 		var takeID uint64
 		switch {
@@ -175,8 +194,12 @@ func drainPipe(s *handleState) {
 		default:
 			var out []byte
 			if len(outBytes) > 0 {
-				out = make([]byte, len(outBytes))
-				copy(out, outBytes)
+				if direct {
+					out = outBytes[:len(outBytes):len(outBytes)]
+				} else {
+					out = make([]byte, len(outBytes))
+					copy(out, outBytes)
+				}
 			}
 			if bufID > 0 {
 				_ = ffi.BufFree(s.ptr, bufID)
@@ -310,7 +333,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 
 	if copyData {
 		if len(res.data) > 0 {
-			out := make([]byte, len(res.data))
+			out := allocAligned64(len(res.data))
 			copy(out, res.data)
 			res.data = out
 		} else {
@@ -387,6 +410,7 @@ func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel
 		Uncollected:        len(s.completed),
 		Abandoned:          len(s.abandoned),
 		BufBytes:           s.bufBytes.Load(),
+		ResultBufBytes:     s.resultBufBytes.Load(),
 		Poisoned:           s.poisoned.Load(),
 	}
 	if tel.available {
