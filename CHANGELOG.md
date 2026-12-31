@@ -9,6 +9,7 @@
 - **`WithSpinPolicy` chooses how a handle waits: `SpinBalanced` (default, unchanged), `SpinLowCPU` (park at once, for CPU quotas and shared hosts) or `SpinLowLatency`.**
 - **`WithTraceExtractor` supplies trace and span ids from a context without a tracing dependency.** Calls whose ids it supplies are marked unsampled, whatever carrier the context holds. To send the sampled bit, have it return false and use a `TraceFlagsCarrier`.
 - **`LogDrainer` (`NewLogDrainer`) forwards the Rust log to a `slog.Handler`.**
+- **`LogDrainer.FlushContext` and `CloseContext` take a context, and `WithMaxDrainBytes` and `WithMaxDrainRounds` bound what one call drains (`log_drainer.go`, I3).** By default a flush or a close now makes one read of up to 64 KiB, the whole log ring, instead of repeating until the ring is empty. The byte limit is soft, so a record is never split. A handler may flush or close the drainer that is running it.
 - **TLA+ models of ring wake tokens, submit backpressure and handle poisoning run in CI with the Kani proofs (`make check-formal`).**
 
 ### ABI version 3
