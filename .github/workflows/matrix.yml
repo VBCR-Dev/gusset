@@ -753,9 +753,10 @@ jobs:
   # golang:1.27-alpine and golang:1.27.5-alpine3.25 that day; image config
   # GOLANG_VERSION=1.27.5, created 2026-12-16; its linux/amd64 manifest is
   # sha256:bb0124fd...). A tag can be moved under a required check; a digest
-  # cannot. Every setup-go step names the same Go patch, so bump the digest
-  # with go.mod's go line and the setup-go pins. Bump all musl jobs together
-  # (tests/ci fails if they differ):
+  # cannot. The digest is GOLANG_ALPINE_IMAGE in tools/ci/versions.env. Every
+  # setup-go step names the same Go patch, so bump it with GO_VERSION, go.mod's
+  # go line, the setup-go pins and the two digests the leading-edge workflows
+  # spell out (pinparity and tests/ci fail if any differ):
   #   curl -fsSI -H "Authorization: Bearer $TOKEN" \
   #     -H 'Accept: application/vnd.oci.image.index.v1+json' \
   #     https://registry-1.docker.io/v2/library/golang/manifests/1.27.5-alpine
