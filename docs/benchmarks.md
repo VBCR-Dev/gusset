@@ -18,8 +18,8 @@ Three hosts are recorded, and charts from different hosts are not comparable:
 - **darwin/arm64** — Apple M5 Pro, 18 cores. The suite and the crossover and
   thread-pressure files are Go 1.27.2, Rust 1.99.0; the concurrency sweep is
   Go 1.27.1, Rust 1.98.0.
-- **Linux x86-64** — 4 vCPU Xeon @ 2.30 GHz, Go 1.27.0, Rust 1.100.1. The
-  crossover, concurrency and thread-pressure files under
+- **Linux x86-64** — 4 vCPU Xeon @ 2.60 GHz, Go 1.27.5, Rust 1.100.1. The
+  crossover, concurrency, thread-pressure and spin-policy files under
   `bench/results/crossover/linux-amd64/`, with three extra baselines.
 - **linux/amd64 VM** — 4 vCPU Xeon, Go 1.27.1, Rust 1.98.1. Its "before" files
   are the original `main`; its "after" files are the spin-then-park completion
@@ -48,7 +48,10 @@ read it.
 ![Serial and parallel cost against work size](img/crossover.svg)
 
 On Linux x86-64 the sweep also has a pure-Go arm, raw cgo behind a channel
-semaphore (SemCgo), and an out-of-process arm (IsolateIPC):
+semaphore (SemCgo), and an out-of-process arm (IsolateIPC). Every crossover arm
+verifies the exact `rs_spin` checksum inside the timed loop and reports
+`cpu-ns/op` (`IsolateIPC`'s `cpu-ns/op` measures parent-process CPU time via
+`RUSAGE_SELF`, excluding the live worker child process):
 
 ![Serial and parallel cost against work size on Linux x86-64](img/crossover-linux-amd64.svg)
 
@@ -60,7 +63,11 @@ certified via `bench/record.sh` and passing the 10% arm calibration tolerance):
 ## Threads and memory under concurrency
 
 The failure the library exists to prevent: blocking cgo's thread count tracks
-concurrency, Gusset's tracks the pool.
+concurrency, Gusset's tracks the pool. `make bench-scaling` runs `SCALING_COUNT`
+(default 6) isolated `-count=1` processes per transport via
+`RECORD_ISOLATE_REPS=1` so Go's non-shrinking OS thread pool starts clean on
+every repetition and records real `peakDthreads` deltas across all samples
+rather than inheriting threads from repetition 1.
 
 ![OS threads on darwin](img/threads.svg)
 
@@ -115,6 +122,7 @@ samples per level, is the better evidence for the before/after comparison.
 | `ThreadPressure` | `bench/seed/go/crossover_test.go` | peak threads at 512 |
 | `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: not charted |
 | `SumSquares` (Go scalar, Go SIMD, GussetCopy, GussetZeroCopy) | `bench/simd_crossover_test.go` | generated tables in `docs/choosing.md` and `bench/results/linux-amd64-vm/README.md` (`simd-sse2.txt`, `simd-native.txt`, `simd-ring-multiversion.txt`) |
+| `SumSquares`, `SumSquaresParallel` (adds `RawCgo`, `SemCgo` and `GussetCopyIn`) | `bench/seed/go/simd_crossover_test.go` | generated tables in `docs/choosing.md` (`simd-cgo-*.txt`) |
 | `CompletionTransport` (ring against pipe) | `ring_internal_test.go` | generated table in `bench/results/linux-amd64-vm/README.md` (`completion-transport.txt`) |
 | `CallNoopBare`, `CallNoopTraced` | `handle_internal_test.go` | none: no committed results file |
 | `Plain`, `NoEscape` | `bench/seed/esc/esc_test.go` | none: no committed results file |
@@ -148,8 +156,9 @@ in [`docs/choosing.md`](choosing.md) and
 [`bench/results/linux-amd64-vm/README.md`](../bench/results/linux-amd64-vm/README.md).
 
 `transport-pair-go1.27.0-rust1.100.1.txt` there is a certified raw-cgo-and-Gusset
-run, recorded 22 minutes before the five-transport one that is charted. It is kept
-as a second sample and not drawn.
+run from 2026-12-18, on an older toolchain and another host than the
+five-transport recording that is charted. It is kept as a second sample and not
+drawn.
 
 **Never recorded.** `CallNoopBare`/`CallNoopTraced`, the `esc` pair and the r14
 host have no committed output at all.

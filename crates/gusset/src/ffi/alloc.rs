@@ -784,9 +784,44 @@ pub fn count_buffer_dealloc(size: usize) {
 mod tests {
     use super::*;
 
-    /// Serializes tests that assert deltas on the process-wide `COUNTERS` or
-    /// flip `COUNTING_ACTIVE`.
-    static GLOBAL_ALLOC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Runs `ffi::alloc::tests::<test>` in a process of its own, for a test that
+    /// asserts exact values of the process-wide `COUNTERS`, overwrites them, or
+    /// flips `COUNTING_ACTIVE`. Returns true where the body must run, and false
+    /// in the parent once the child has passed.
+    ///
+    /// A lock cannot do this. Tests across the crate allocate buffers, on worker
+    /// threads too, so one that never heard of the lock moves the counters
+    /// between two reads.
+    ///
+    /// Miri cannot spawn, and runs one test at a time, so the body runs in place
+    /// there and must leave the counters as it found them.
+    fn runs_alone(test: &str) -> bool {
+        const CHILD: &str = "GUSSET_ALLOC_COUNTERS_CHILD";
+        if cfg!(miri) || std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => panic!("current_exe: {e}"),
+        };
+        let name = format!("ffi::alloc::tests::{test}");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output();
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => panic!("re-exec failed: {e}"),
+        };
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "isolated run failed:\n{text}");
+        assert!(
+            text.contains("1 passed"),
+            "isolated run did not run {name}:\n{text}"
+        );
+        false
+    }
 
     /// Restores `COUNTING_ACTIVE` on drop so a direct `GlobalAlloc` test on
     /// `Counting::new(System)` does not leave the flag flipped for sibling tests.
@@ -798,14 +833,13 @@ mod tests {
         }
     }
 
-    /// One test, not four: the counters are process globals, so parallel tests in
-    /// this binary would read each other's deltas. Everything here is expressed as a
-    /// delta for the same reason.
+    /// Runs alone (see [`runs_alone`]): it parks the shared counters at zero and
+    /// near `usize::MAX`, which would corrupt any test running beside it.
     #[test]
     fn accounting_is_balanced_saturating_and_peak_monotonic() {
-        let _guard = GLOBAL_ALLOC_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runs_alone("accounting_is_balanced_saturating_and_peak_monotonic") {
+            return;
+        }
         // Gusset installs no global allocator (DECISIONS 2026-09-20); the
         // adopter does. A library that installed one would count every heap
         // allocation in this binary under the deltas below.
@@ -1202,9 +1236,9 @@ mod tests {
 
     #[test]
     fn counting_global_alloc_methods_and_realloc() {
-        let _guard = GLOBAL_ALLOC_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runs_alone("counting_global_alloc_methods_and_realloc") {
+            return;
+        }
         let _restore = RestoreCountingActive(COUNTING_ACTIVE.load(Ordering::Relaxed));
 
         let alloc = Counting::new(System);
@@ -1316,9 +1350,9 @@ mod tests {
 
     #[test]
     fn allocator_api_allocate_zeroed_and_grow_zeroed() {
-        let _guard = GLOBAL_ALLOC_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runs_alone("allocator_api_allocate_zeroed_and_grow_zeroed") {
+            return;
+        }
 
         let old_layout = match Layout::from_size_align(48, 8) {
             Ok(l) => l,

@@ -1,0 +1,26 @@
+goos: linux
+goarch: amd64
+pkg: example
+,old.txt,,new.txt,,,
+,sec/op,CI,sec/op,CI,vs base,P
+Regressed-4,5.0450000000000007e-05,1%,5.0450000000000007e-05,1%,~,p=1.000 n=10
+Noisy-4,4.045e-05,1%,4.045e-05,1%,~,p=1.000 n=10
+geomean,4.517413529886325e-05,,4.517413529886325e-05,,+0.00%,
+
+,old.txt,,new.txt,,,
+,cpu-sec/op,CI,cpu-sec/op,CI,vs base,P
+Regressed-4,1.2e-05,0%,1.8e-05,0%,+50.00%,p=0.000 n=10
+Noisy-4,1e-05,10%,1.15e-05,11%,+15.00%,p=0.001 n=10
+geomean,1.0954451150103323e-05,,1.4387494569938158e-05,,+31.34%,
+
+,old.txt,,new.txt,,,
+,B/op,CI,B/op,CI,vs base,P
+Regressed-4,1,0%,1,0%,~,p=1.000 n=10
+Noisy-4,1,0%,1,0%,~,p=1.000 n=10
+geomean,1,,1,,+0.00%,
+
+,old.txt,,new.txt,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+Regressed-4,1,0%,1,0%,~,p=1.000 n=10
+Noisy-4,1,0%,1,0%,~,p=1.000 n=10
+geomean,1,,1,,+0.00%,

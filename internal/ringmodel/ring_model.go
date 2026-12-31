@@ -46,6 +46,13 @@ type RingConfig struct {
 	// SkipTailCAS replaces the `tail` CAS with a non-atomic load+increment
 	// (violates ring.rs:L127-L132).
 	SkipTailCAS bool
+	// InjectFailedWake causes a producer's wake-token pipe write (when the
+	// reader is not parked in readPark) to fail and record a failed wake via
+	// Ring::note_failed_wake (ring.rs:L246-L248).
+	InjectFailedWake bool
+	// SkipReconcileFailedWakes omits reconciling bits 1..31 of RingShared.waiting
+	// in waitRing and reconcileFailedWakes (violates ticket_reader.go:L253-L279).
+	SkipReconcileFailedWakes bool
 }
 
 type ringSlot struct {
@@ -79,6 +86,7 @@ const (
 	pCheckWaitingEarly // only used when ReorderPublishAndWaitingLoad=true
 	pSwapWaiting
 	pPipeWriteToken
+	pNoteFailedWake
 	pPipeWriteOverflow
 	pNoteOverflow
 	pDone
@@ -119,6 +127,7 @@ type readerState struct {
 	latchedW1    uint64
 	delivered    uint64 // bitmask for tickets 1..63
 	deliveredCnt int
+	exited       bool
 }
 
 // RingModel implements Model for Gusset's MPSC ring and wake-up handshake.
@@ -128,13 +137,17 @@ type RingModel struct {
 	totalExpected int
 
 	// Shared ring state (crates/gusset/src/pool/ring.rs:L46-L72)
-	tail     uint64
-	slots    []ringSlot
+	tail  uint64
+	slots []ringSlot
+	// waiting packs bit 0 (reader parked flag) and bits 1..31 (failed wake
+	// count incremented by Ring::note_failed_wake; ring.rs:L238-L248).
 	waiting  uint32
 	overflow uint64
 
 	// Bounded POSIX pipe state (ticket_reader.go / completion.rs)
-	pipe []pipeRecord
+	pipe                []pipeRecord
+	pipeBroken          bool
+	failedWakesInjected uint32
 
 	producers []producerState
 	reader    readerState
@@ -215,6 +228,15 @@ func (m *RingModel) CanonicalKey() string {
 	buf = binary.LittleEndian.AppendUint64(buf, m.tail)
 	buf = binary.LittleEndian.AppendUint32(buf, m.waiting)
 	buf = binary.LittleEndian.AppendUint64(buf, m.overflow)
+	buf = binary.LittleEndian.AppendUint32(buf, m.failedWakesInjected)
+	flagsR := byte(0)
+	if m.pipeBroken {
+		flagsR |= 1
+	}
+	if m.reader.exited {
+		flagsR |= 2
+	}
+	buf = append(buf, flagsR)
 	for _, s := range m.slots {
 		buf = binary.LittleEndian.AppendUint64(buf, s.seq)
 		buf = binary.LittleEndian.AppendUint64(buf, s.word0)
@@ -299,7 +321,14 @@ func (m *RingModel) Done(id int) bool {
 		return m.producers[id].pc == pDone
 	}
 	if id == m.readerID() {
-		return m.reader.deliveredCnt == m.totalExpected && m.overflow == m.reader.overflowSeen
+		if m.reader.exited {
+			return true
+		}
+		done := m.reader.deliveredCnt == m.totalExpected && m.overflow == m.reader.overflowSeen
+		if done && m.cfg.InjectFailedWake {
+			return m.reader.tokensOwed == 0 && (m.waiting>>1) == 0
+		}
+		return done
 	}
 	return m.allProducersDone() && !m.anySBActive()
 }
@@ -313,8 +342,8 @@ func (m *RingModel) Enabled(id int) bool {
 	}
 	if id == m.readerID() {
 		if m.reader.pc == rParkPipe {
-			// Blocked in fillMode(readPark) until the pipe has bytes (ticket_reader.go:L229, L395).
-			return len(m.pipe) > 0
+			// Blocked in fillMode(readPark) until the pipe has bytes or hits EOF on a broken pipe.
+			return len(m.pipe) > 0 || (m.pipeBroken && m.allProducersDone())
 		}
 		return true
 	}
@@ -462,7 +491,7 @@ func (m *RingModel) stepProducer(id int, describe bool) (string, []Fault) {
 
 	case pCheckWaitingEarly:
 		// Mutated ordering: load waiting BEFORE storing slot.seq = pos+1.
-		p.sawWaiting = m.waiting != 0
+		p.sawWaiting = (m.waiting & 1) != 0
 		p.pc = pStoreSeq
 		return fmtAct(describe, "REORDERED load waiting=%v", p.sawWaiting), nil
 
@@ -507,27 +536,33 @@ func (m *RingModel) stepProducer(id int, describe bool) (string, []Fault) {
 		return "SeqCst fence", nil
 
 	case pCheckWaiting:
-		// crates/gusset/src/pool/ring.rs:L160
-		if m.waiting != 0 {
+		// crates/gusset/src/pool/ring.rs:L240 (bit 0 is the waiter flag)
+		if (m.waiting & 1) != 0 {
 			p.pc = pSwapWaiting
-			return "load waiting==1 (take_waiter)", nil
+			return "load waiting&1==1 (take_waiter)", nil
 		}
 		m.advanceProducerItem(p)
-		return "load waiting==0 (no wake)", nil
+		return "load waiting&1==0 (no wake)", nil
 
 	case pSwapWaiting:
-		// crates/gusset/src/pool/ring.rs:L161
+		// crates/gusset/src/pool/ring.rs:L241 (fetch_and(!1) preserves bits 1..31)
 		prev := m.waiting
-		m.waiting = 0
-		if prev != 0 {
+		m.waiting &^= 1
+		if (prev & 1) != 0 {
 			p.pc = pPipeWriteToken
-			return "swap waiting 1->0 (owe token)", nil
+			return "fetch_and(waiting, !1) 1->0 (owe token)", nil
 		}
 		m.advanceProducerItem(p)
-		return "swap waiting 0->0 (already taken)", nil
+		return "fetch_and(waiting, !1) 0->0 (already taken)", nil
 
 	case pPipeWriteToken:
 		// crates/gusset/src/pool/completion.rs:L169 (wake token: ticket 0)
+		if m.cfg.InjectFailedWake && (m.pipeBroken || (m.failedWakesInjected == 0 && m.reader.pc != rParkPipe)) {
+			m.pipeBroken = true
+			m.failedWakesInjected++
+			p.pc = pNoteFailedWake
+			return "pipe.Write(wake_token=0) FAIL -> note_failed_wake", nil
+		}
 		var faults []Fault
 		if len(m.pipe) >= m.cfg.PipeCap {
 			faults = append(faults, Fault{
@@ -539,6 +574,12 @@ func (m *RingModel) stepProducer(id int, describe bool) (string, []Fault) {
 		}
 		m.advanceProducerItem(p)
 		return "pipe.Write(wake_token=0)", faults
+
+	case pNoteFailedWake:
+		// crates/gusset/src/pool/ring.rs:L246-L248 (waiting.fetch_add(2))
+		m.waiting += 2
+		m.advanceProducerItem(p)
+		return fmtAct(describe, "note_failed_wake (waiting=%d, failed=%d)", m.waiting, m.waiting>>1), nil
 
 	case pPipeWriteOverflow:
 		// crates/gusset/src/pool/completion.rs:L181 (overflow record in pipe)
@@ -666,7 +707,19 @@ func (m *RingModel) stepReader(describe bool) (string, []Fault) {
 		return "parseBuffered empty", nil
 
 	case rCheckPipeDrain:
-		// ticket_reader.go:L147-L155
+		// ticket_reader.go:L173-L187: reconcile failed wakes (bits 1..31) before
+		// non-blocking fillMode(readNow).
+		if !m.cfg.SkipReconcileFailedWakes && r.tokensOwed > 0 && (m.waiting>>1) > 0 {
+			prev := m.waiting
+			m.waiting = 0
+			if failed := int(prev >> 1); failed > 0 {
+				r.tokensOwed -= failed
+				if r.tokensOwed < 0 {
+					r.tokensOwed = 0
+				}
+			}
+			return fmtAct(describe, "reconcileFailedWakes(prev=%d owed=%d)", prev, r.tokensOwed), nil
+		}
 		ovPending := int64(m.overflow-r.overflowSeen) > 0
 		needDrain := ovPending || (!m.cfg.SkipTokensOwed && r.tokensOwed > 0)
 		if needDrain {
@@ -684,14 +737,14 @@ func (m *RingModel) stepReader(describe bool) (string, []Fault) {
 		return "no pipe drain needed -> waitRing", nil
 
 	case rAnnounceWait:
-		// ticketReader.waitRing (Ring.OrWaiting(1))
-		m.waiting = 1
+		// ticket_reader.go:L241 (Ring.OrWaiting(1) preserves bits 1..31)
+		m.waiting |= 1
 		if m.cfg.SkipWaitingRecheck {
 			r.pc = rParkPipe
-			return "Swap(waiting,1) [SKIP RECHECK]", nil
+			return "OrWaiting(1) [SKIP RECHECK]", nil
 		}
 		r.pc = rRecheckRing
-		return "Swap(waiting,1)", nil
+		return "OrWaiting(1)", nil
 
 	case rRecheckRing:
 		// ticket_reader.go:L228 (!tr.ringReady() && !tr.overflowPending())
@@ -706,7 +759,11 @@ func (m *RingModel) stepReader(describe bool) (string, []Fault) {
 		return "recheck clear -> park on pipe", nil
 
 	case rParkPipe:
-		// ticket_reader.go:L229 (fillMode(readPark))
+		// ticket_reader.go:L244 (fillMode(readPark))
+		if len(m.pipe) == 0 && m.pipeBroken {
+			r.pc = rClearWait
+			return "unparked: pipe EOF (broken)", nil
+		}
 		n := len(m.pipe)
 		r.buf = append(r.buf, m.pipe...)
 		m.pipe = m.pipe[:0]
@@ -714,14 +771,26 @@ func (m *RingModel) stepReader(describe bool) (string, []Fault) {
 		return fmtAct(describe, "unparked: read %d rec(s) from pipe", n), nil
 
 	case rClearWait:
-		// ticket_reader.go:L233-L235
+		// ticket_reader.go:L249-L258 (SwapWaiting(0) reconciles bit 0 and bits 1..31)
 		prev := m.waiting
 		m.waiting = 0
-		if prev == 0 && !m.cfg.SkipTokensOwed {
+		if (prev&1) == 0 && !m.cfg.SkipTokensOwed {
 			r.tokensOwed++
 		}
+		if !m.cfg.SkipReconcileFailedWakes {
+			if failed := int(prev >> 1); failed > 0 {
+				r.tokensOwed -= failed
+				if r.tokensOwed < 0 {
+					r.tokensOwed = 0
+				}
+			}
+		}
+		if m.pipeBroken && m.allProducersDone() && len(m.pipe) == 0 && len(r.buf) == 0 &&
+			r.deliveredCnt == m.totalExpected && m.overflow == r.overflowSeen {
+			r.exited = true
+		}
 		r.pc = rCheckRing
-		return fmtAct(describe, "Swap(waiting,0)==%d (owed=%d)", prev, r.tokensOwed), nil
+		return fmtAct(describe, "SwapWaiting(0)==%d (owed=%d)", prev, r.tokensOwed), nil
 	}
 
 	return "reader noop", nil
@@ -739,6 +808,13 @@ func (m *RingModel) CheckTerminal(allDone bool) []Fault {
 			return []Fault{{
 				Kind:   FaultUnreadOverflow,
 				Detail: fmt.Sprintf("completed with overflow=%d != overflowSeen=%d", m.overflow, m.reader.overflowSeen),
+			}}
+		}
+		if m.cfg.InjectFailedWake && (m.reader.tokensOwed > 0 || (m.waiting>>1) > 0) {
+			return []Fault{{
+				Kind: FaultTokenLeak,
+				Detail: fmt.Sprintf("unreconciled failed wake(s): tokensOwed=%d waiting=%d (failedWakes=%d) after all completions delivered",
+					m.reader.tokensOwed, m.waiting, m.waiting>>1),
 			}}
 		}
 		return nil
@@ -766,6 +842,13 @@ func (m *RingModel) CheckTerminal(allDone bool) []Fault {
 			Kind: FaultLostCompletion,
 			Detail: fmt.Sprintf("reader stalled with %d/%d completions delivered (waiting=%d, slot[%d].seq=%d)",
 				m.reader.deliveredCnt, m.totalExpected, m.waiting, slotIdx, m.slots[slotIdx].seq),
+		}}
+	}
+	if m.reader.tokensOwed > 0 || (m.waiting>>1) > 0 {
+		return []Fault{{
+			Kind: FaultTokenLeak,
+			Detail: fmt.Sprintf("unreconciled failed wake(s): tokensOwed=%d waiting=%d (failedWakes=%d) after all completions delivered",
+				m.reader.tokensOwed, m.waiting, m.waiting>>1),
 		}}
 	}
 	return []Fault{{

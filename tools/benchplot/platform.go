@@ -3,9 +3,15 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
 )
+
+// minPressureSamples is the minimum repetition count required for Linux
+// ThreadPressure recordings so 95% confidence intervals are finite (matching
+// PRESSURE_COUNT ?= 6 in the Makefile).
+const minPressureSamples = 6
 
 // platformData is one platform's crossover and concurrency recordings, checked
 // and ready to draw. The optional baselines (PureGo and SemCgo arms in the
@@ -91,10 +97,14 @@ func loadPlatform(dir, name string) platformData {
 }
 
 // mustCaption is the provenance line under a table drawn from files, all of
-// which must be from the named platform and share one toolchain.
+// which must be from the named platform, recorded from a clean working tree,
+// and share one toolchain.
 func mustCaption(platform string, files ...*benchfile.File) string {
 	ps := make([]fileProvenance, len(files))
 	for i, f := range files {
+		if err := checkCleanTree(f); err != nil {
+			fatal(err)
+		}
 		ps[i] = extractProvenance(f)
 		if err := checkPlatform(ps[i], platform); err != nil {
 			fatal(err)
@@ -104,6 +114,49 @@ func mustCaption(platform string, files ...*benchfile.File) string {
 		}
 	}
 	return formatCaption(ps...)
+}
+
+// checkCleanTree refuses a recording whose provenance header reports tracked
+// working-tree modifications (`# gusset-bench-commit-modified: N` with N > 0).
+// Historical recordings that predate the commit-modified header pass.
+func checkCleanTree(f *benchfile.File) error {
+	if f == nil || f.Env == nil {
+		return nil
+	}
+	raw, ok := f.Env.Raw["commit-modified"]
+	if !ok || raw == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return fmt.Errorf("%s: malformed gusset-bench-commit-modified %q; re-record from a clean tree", f.Path, raw)
+	}
+	if n > 0 {
+		return fmt.Errorf("%s: recorded from a dirty working tree (gusset-bench-commit-modified: %d); commit or stash changes and re-record from a clean tree", f.Path, n)
+	}
+	return nil
+}
+
+// checkMinPressureSamples refuses a ThreadPressure recording with fewer than
+// minSamples repetitions, since benchstat and benchplot require n >= 6 for
+// finite 95% confidence intervals (matching PRESSURE_COUNT ?= 6).
+func checkMinPressureSamples(f *benchfile.File, minSamples int) error {
+	if f == nil {
+		return fmt.Errorf("missing thread-pressure recording; re-record from a clean tree with PRESSURE_COUNT=%d", minSamples)
+	}
+	if f.Env != nil {
+		if raw, ok := f.Env.Raw["count"]; ok {
+			if n, err := strconv.Atoi(raw); err == nil && n < minSamples {
+				return fmt.Errorf("%s: recorded with gusset-bench-count: %d (need at least %d samples for 95%% CIs); re-record from a clean tree with PRESSURE_COUNT=%d",
+					f.Path, n, minSamples, minSamples)
+			}
+		}
+	}
+	if len(f.Rows) < minSamples {
+		return fmt.Errorf("%s: has %d sample(s) (need at least %d for 95%% CIs); re-record from a clean tree with PRESSURE_COUNT=%d",
+			f.Path, len(f.Rows), minSamples, minSamples)
+	}
+	return nil
 }
 
 // checkPlatform refuses a recording filed under another platform's directory:

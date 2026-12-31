@@ -66,34 +66,79 @@ func discoverSpinConcurrencies(m map[string][]benchfile.Sample) []int {
 	return out
 }
 
-// fmtCPUWithCores renders CPU time per op alongside the implied active core
-// count (cpu-ns/op divided by wall ns/op).
-func fmtCPUWithCores(cpuNS, wallNS float64) string {
-	if wallNS <= 0 {
-		return fmtDur(cpuNS)
+// validateSpinPolicy checks that a spin-policy recording was captured from a
+// clean working tree and that its arms agree on the deterministic rs_spin loop
+// calibration within calibrationTolerance.
+func validateSpinPolicy(f *benchfile.File) error {
+	if err := checkCleanTree(f); err != nil {
+		return err
 	}
-	return fmt.Sprintf("%s (%.2f×)", fmtDur(cpuNS), cpuNS/wallNS)
+	if err := checkCalibrationAgreement(f.ByName); err != nil {
+		return err
+	}
+	return nil
+}
+
+// loadSpinPolicy reads, validates, and builds the provenance caption for the
+// committed spin-policy recording in dir.
+func loadSpinPolicy(dir string) (*benchfile.File, string) {
+	f := mustLoadFile(mustOne(dir, "spin-policy-*.txt"))
+	if err := validateSpinPolicy(f); err != nil {
+		fatal(err)
+	}
+	return f, formatCaption(extractProvenance(f))
+}
+
+// fmtCPUWithCoresCISpread renders CPU time per op with its 95% CI and min–max
+// spread alongside the implied active core count (cpu-ns/op divided by wall
+// ns/op).
+func fmtCPUWithCoresCISpread(cpuSt sampleStats, cpuSum statSummary, wallMed float64) string {
+	cell := fmtDurCISpread(cpuSt, cpuSum)
+	if wallMed <= 0 {
+		return cell
+	}
+	return fmt.Sprintf("%s (%.2f×)", cell, cpuSt.med/wallMed)
 }
 
 // renderSpinPolicyTables renders the R15 spin-policy comparison tables
-// (SpinBalanced vs SpinLowCPU) from the committed spin-policy recording.
-func renderSpinPolicyTables(sm map[string][]benchfile.Sample) string {
+// (SpinBalanced vs SpinLowCPU) from the committed spin-policy recording,
+// including 95% confidence intervals, min–max spread, high-variance warnings,
+// and provenance.
+func renderSpinPolicyTables(sm map[string][]benchfile.Sample, caption string) string {
 	works := discoverSpinWorks(sm)
 	concs := discoverSpinConcurrencies(sm)
 
 	var b strings.Builder
 	b.WriteString("\n**Spin policy comparison (`SpinBalanced` vs `SpinLowCPU`).** " +
-		"Medians from the committed spin-policy recording (`make bench-spin-policy`), showing wall-clock `ns/op` and process CPU time `cpu-ns/op` (`CPU / wall` in parentheses is the average active core count per call).\n\n")
+		"Medians with 95% confidence intervals (`± %`) and `(min–max)` spread from the committed spin-policy recording (`make bench-spin-policy`), showing wall-clock `ns/op` and process CPU time `cpu-ns/op` (`CPU / wall` in parentheses is the average active core count per call).\n\n")
 	b.WriteString("| work per call | SpinBalanced wall | SpinBalanced CPU (cores) | SpinLowCPU wall | SpinLowCPU CPU (cores) |\n")
 	b.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
+	var serialFlagged []highSpreadNote
 	for _, w := range works {
-		bw := medianByIters(sm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
-		bc := medianByIters(sm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "cpu-ns/op")
-		lw := medianByIters(sm, "BenchmarkCrossoverSerial/LowCPU/", w.iters, "ns/op")
-		lc := medianByIters(sm, "BenchmarkCrossoverSerial/LowCPU/", w.iters, "cpu-ns/op")
+		bwName, bwSt := statsByIters(sm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
+		bwSum := summarizeByIters(sm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
+		bcName, bcSt := statsByIters(sm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "cpu-ns/op")
+		bcSum := summarizeByIters(sm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "cpu-ns/op")
+		lwName, lwSt := statsByIters(sm, "BenchmarkCrossoverSerial/LowCPU/", w.iters, "ns/op")
+		lwSum := summarizeByIters(sm, "BenchmarkCrossoverSerial/LowCPU/", w.iters, "ns/op")
+		lcName, lcSt := statsByIters(sm, "BenchmarkCrossoverSerial/LowCPU/", w.iters, "cpu-ns/op")
+		lcSum := summarizeByIters(sm, "BenchmarkCrossoverSerial/LowCPU/", w.iters, "cpu-ns/op")
+		for _, item := range []highSpreadNote{
+			{bwName, bwSt}, {bcName + " (cpu-ns/op)", bcSt},
+			{lwName, lwSt}, {lcName + " (cpu-ns/op)", lcSt},
+		} {
+			if item.stats.isHighSpread() {
+				serialFlagged = append(serialFlagged, item)
+			}
+		}
 		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n",
-			w.label, fmtDur(bw), fmtCPUWithCores(bc, bw), fmtDur(lw), fmtCPUWithCores(lc, lw)))
+			w.label,
+			fmtDurCISpread(bwSt, bwSum),
+			fmtCPUWithCoresCISpread(bcSt, bcSum, bwSt.med),
+			fmtDurCISpread(lwSt, lwSum),
+			fmtCPUWithCoresCISpread(lcSt, lcSum, lwSt.med)))
 	}
+	b.WriteString(renderHighSpreadNote(serialFlagged))
 
 	if len(concs) > 0 {
 		// Find the 10_000-iteration (~10 µs) work size label for the concurrency table.
@@ -105,31 +150,66 @@ func renderSpinPolicyTables(sm map[string][]benchfile.Sample) string {
 				break
 			}
 		}
-		b.WriteString(fmt.Sprintf("\n**Concurrency sweep (`%s` work per call).** Wall-clock and CPU time per call across `1/2/4/8` concurrent callers.\n\n", concLabel))
+		b.WriteString(fmt.Sprintf("\n**Concurrency sweep (`%s` work per call).** Medians with 95%% confidence intervals (`± %%`) and `(min–max)` spread for wall-clock and CPU time per call across `1/2/4/8` concurrent callers.\n\n", concLabel))
 		b.WriteString("| callers | SpinBalanced wall | SpinBalanced CPU | SpinLowCPU wall | SpinLowCPU CPU |\n")
 		b.WriteString("| ---: | ---: | ---: | ---: | ---: |\n")
+		var concFlagged []highSpreadNote
 		for _, c := range concs {
 			gp := fmt.Sprintf("BenchmarkCrossoverConcurrency/Gusset/conc%d/", c)
 			lp := fmt.Sprintf("BenchmarkCrossoverConcurrency/LowCPU/conc%d/", c)
-			bw := medianByIters(sm, gp, concIters, "ns/op")
-			bc := medianByIters(sm, gp, concIters, "cpu-ns/op")
-			lw := medianByIters(sm, lp, concIters, "ns/op")
-			lc := medianByIters(sm, lp, concIters, "cpu-ns/op")
+			bwName, bwSt := statsByIters(sm, gp, concIters, "ns/op")
+			bwSum := summarizeByIters(sm, gp, concIters, "ns/op")
+			bcName, bcSt := statsByIters(sm, gp, concIters, "cpu-ns/op")
+			bcSum := summarizeByIters(sm, gp, concIters, "cpu-ns/op")
+			lwName, lwSt := statsByIters(sm, lp, concIters, "ns/op")
+			lwSum := summarizeByIters(sm, lp, concIters, "ns/op")
+			lcName, lcSt := statsByIters(sm, lp, concIters, "cpu-ns/op")
+			lcSum := summarizeByIters(sm, lp, concIters, "cpu-ns/op")
+			for _, item := range []highSpreadNote{
+				{bwName, bwSt}, {bcName + " (cpu-ns/op)", bcSt},
+				{lwName, lwSt}, {lcName + " (cpu-ns/op)", lcSt},
+			} {
+				if item.stats.isHighSpread() {
+					concFlagged = append(concFlagged, item)
+				}
+			}
 			b.WriteString(fmt.Sprintf("| %d | %s | %s | %s | %s |\n",
-				c, fmtDur(bw), fmtDur(bc), fmtDur(lw), fmtDur(lc)))
+				c,
+				fmtDurCISpread(bwSt, bwSum),
+				fmtDurCISpread(bcSt, bcSum),
+				fmtDurCISpread(lwSt, lwSum),
+				fmtDurCISpread(lcSt, lcSum)))
 		}
+		b.WriteString(renderHighSpreadNote(concFlagged))
 	}
 
 	if _, ok := sm["BenchmarkCoLocatedWakeup/SpinBalanced"]; ok {
-		b.WriteString("\n**Co-located goroutine wakeup latency.** Wakeup overshoot for a goroutine sleeping 200 µs alongside continuous serial Gusset calls.\n\n")
+		b.WriteString("\n**Co-located goroutine wakeup latency.** Medians with 95% confidence intervals (`± %`) and `(min–max)` spread for wakeup overshoot of a goroutine sleeping 200 µs alongside continuous serial Gusset calls.\n\n")
 		b.WriteString("| policy | wakeup overshoot | CPU time / cycle |\n")
 		b.WriteString("| --- | ---: | ---: |\n")
+		var wakeFlagged []highSpreadNote
 		for _, policy := range []string{"SpinBalanced", "SpinLowCPU"} {
 			key := "BenchmarkCoLocatedWakeup/" + policy
-			wake := mustMedian(sm, key, "wakeup-ns/op")
-			cpu := mustMedian(sm, key, "cpu-ns/op")
-			b.WriteString(fmt.Sprintf("| `%s` | %s | %s |\n", policy, fmtDur(wake), fmtDur(cpu)))
+			wakeSt := mustStats(sm, key, "wakeup-ns/op")
+			wakeSum := mustSummarize(sm, key, "wakeup-ns/op")
+			cpuSt := mustStats(sm, key, "cpu-ns/op")
+			cpuSum := mustSummarize(sm, key, "cpu-ns/op")
+			if wakeSt.isHighSpread() {
+				wakeFlagged = append(wakeFlagged, highSpreadNote{key + " (wakeup-ns/op)", wakeSt})
+			}
+			if cpuSt.isHighSpread() {
+				wakeFlagged = append(wakeFlagged, highSpreadNote{key + " (cpu-ns/op)", cpuSt})
+			}
+			b.WriteString(fmt.Sprintf("| `%s` | %s | %s |\n",
+				policy,
+				fmtDurCISpread(wakeSt, wakeSum),
+				fmtDurCISpread(cpuSt, cpuSum)))
 		}
+		b.WriteString(renderHighSpreadNote(wakeFlagged))
+	}
+
+	if caption != "" {
+		b.WriteString("\n" + caption)
 	}
 
 	return b.String()
