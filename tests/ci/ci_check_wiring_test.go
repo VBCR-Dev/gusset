@@ -456,6 +456,7 @@ var asanExcluded = map[string]string{
 	"resource_hygiene":      "it counts glibc malloc arenas and /proc/self/maps lines, and pins one arena with mallopt(M_ARENA_MAX, 1); under ASan the allocator is ASan's, so mallopt returns 0 and the maps count would measure ASan's own mappings and quarantine; it runs un-sanitized on the Linux matrix rows (Rust 1.97 floor, Allocator API on ubuntu-latest, Unit & Pitfalls on ubuntu-24.04-arm), and hygiene_baseline and handle_fd_reuse are the procfs checks the ASan job keeps",
 	"ffi_exports_bound":     "its own header says it commits up to 1 GiB per gusset_buf_alloc call; under ASan's shadow and quarantine that exceeds the runner, and the nightly cargo-fuzz job (ffi_exports, -rss_limit_mb=2048) is its sanitizer coverage",
 	"tsan_negative_control": "it plants a data race for ThreadSanitizer to report; without GUSSET_TSAN_EXPECT_RACE it returns at once, and the ASan job has its own planted fault, TestR4_CrossFreeIsDetectedUnderASan",
+	"rust_hammer_tsan":      "pure-Rust chaos hammer and TSan canary executed by the dedicated nightly hammer-tsan job under LLVM libtsan on x86-64 and ARM64",
 }
 
 // tsanExcluded lists the `-p gusset` test binaries the nightly ThreadSanitizer
@@ -467,6 +468,7 @@ var tsanExcluded = map[string]string{
 	"header_field_types": "compares field types in gusset.h and the Rust sources as text; executes no gusset code under test",
 	"resource_hygiene":   "it counts glibc malloc arenas and /proc/self/maps lines, and pins one arena with mallopt(M_ARENA_MAX, 1); under TSan the allocator is TSan's and shadow memory adds mappings, so mallopt returns 0 and the maps count would measure TSan's own mappings; it runs un-sanitized on the Linux matrix rows, and hygiene_baseline and handle_fd_reuse are the procfs checks the TSan job keeps",
 	"ffi_exports_bound":  "its own header says it commits up to 1 GiB per gusset_buf_alloc call; under TSan's 4x shadow memory that exceeds the runner, and the nightly cargo-fuzz job (ffi_exports, -rss_limit_mb=2048) is its sanitizer coverage",
+	"rust_hammer_tsan":   "pure-Rust chaos hammer and TSan canary executed by the dedicated nightly hammer-tsan job under LLVM libtsan on x86-64 and ARM64",
 }
 
 // rustTestBinaries lists the integration-test binaries of crates/gusset: every
@@ -597,6 +599,284 @@ func TestNightlyTSanRunsEveryRustTestBinaryOrNamesWhyNot(t *testing.T) {
 	}
 }
 
+// --- nightly ASan runs --lib on both x86-64 and ARM64 ------------------------
+
+func findJob(lines []string, jobHeader string) string {
+	for _, job := range splitJobs(lines) {
+		if strings.TrimSpace(strings.SplitN(job, "\n", 2)[0]) == jobHeader {
+			return job
+		}
+	}
+	return ""
+}
+
+// nightlyASanMatrixAndLibViolations enforces that the nightly `sanitizer` job
+// runs on both ubuntu-latest (x86_64-unknown-linux-gnu) and ubuntu-24.04-arm
+// (aarch64-unknown-linux-gnu) using ${{ matrix.target }} rather than hardcoded
+// x86-64 targets, and runs `cargo test` with `--lib`.
+func nightlyASanMatrixAndLibViolations(lines []string) []string {
+	job := findJob(lines, "sanitizer:")
+	if job == "" {
+		return []string{"nightly.yml has no sanitizer: job"}
+	}
+	var out []string
+	for _, want := range []struct {
+		needle string
+		msg    string
+	}{
+		{"ubuntu-latest", "sanitizer job does not include ubuntu-latest in its matrix"},
+		{"x86_64-unknown-linux-gnu", "sanitizer job does not include x86_64-unknown-linux-gnu in its matrix"},
+		{"ubuntu-24.04-arm", "sanitizer job does not include ubuntu-24.04-arm in its matrix"},
+		{"aarch64-unknown-linux-gnu", "sanitizer job does not include aarch64-unknown-linux-gnu in its matrix"},
+		{"runs-on: ${{ matrix.os }}", "sanitizer job does not set runs-on: ${{ matrix.os }}"},
+	} {
+		if !strings.Contains(job, want.needle) {
+			out = append(out, want.msg)
+		}
+	}
+	hasLib := false
+	for _, b := range runBlocks(strings.Split(job, "\n")) {
+		for _, ll := range logicalLines(b.body) {
+			if strings.Contains(ll.text, "x86_64-unknown-linux-gnu") {
+				out = append(out, "sanitizer job run step hardcodes x86_64-unknown-linux-gnu instead of ${{ matrix.target }}: "+strings.TrimSpace(ll.text))
+			}
+			if strings.Contains(ll.text, "cargo test") && strings.Contains(ll.text, "--lib") && strings.Contains(ll.text, "${{ matrix.target }}") {
+				hasLib = true
+			}
+		}
+	}
+	if !hasLib {
+		out = append(out, "sanitizer job does not run `cargo test ... --target ${{ matrix.target }} --lib`")
+	}
+	return out
+}
+
+func TestNightlyASanRunsLibOnX86AndArm64(t *testing.T) {
+	for _, v := range nightlyASanMatrixAndLibViolations(workflows(t)["nightly.yml"]) {
+		t.Error(v)
+	}
+}
+
+// --- matrix race and GOGC=1 cover both shutdown packages ---------------------
+
+// matrixRaceShutdownViolations enforces that the `race` job in matrix.yml
+// includes ./tests/shutdown and ./tests/shutdown_incomplete in both the
+// `-race` step and the `GOGC=1` step.
+func matrixRaceShutdownViolations(lines []string) []string {
+	job := findJob(lines, "race:")
+	if job == "" {
+		return []string{"matrix.yml has no race: job"}
+	}
+	var out []string
+	foundRace := false
+	foundGOGC := false
+	for _, b := range runBlocks(strings.Split(job, "\n")) {
+		for _, ll := range logicalLines(b.body) {
+			text := ll.text
+			if strings.Contains(text, "go test") && strings.Contains(text, "-race") {
+				foundRace = true
+				for _, pkg := range []string{"./tests/shutdown", "./tests/shutdown_incomplete"} {
+					if !slices.Contains(strings.Fields(text), pkg) {
+						out = append(out, "race job -race command omits "+pkg)
+					}
+				}
+			}
+			if strings.Contains(text, "GOGC=1") && strings.Contains(text, "go test") {
+				foundGOGC = true
+				for _, pkg := range []string{"./tests/shutdown", "./tests/shutdown_incomplete"} {
+					if !slices.Contains(strings.Fields(text), pkg) {
+						out = append(out, "race job GOGC=1 command omits "+pkg)
+					}
+				}
+			}
+		}
+	}
+	if !foundRace {
+		out = append(out, "race job has no `go test -race` command")
+	}
+	if !foundGOGC {
+		out = append(out, "race job has no `GOGC=1 go test` command")
+	}
+	return out
+}
+
+func TestMatrixRaceAndGOGCCoverShutdownPackages(t *testing.T) {
+	for _, v := range matrixRaceShutdownViolations(workflows(t)["matrix.yml"]) {
+		t.Error(v)
+	}
+}
+
+// --- nightly hammer-tsan uses genuine LLVM libtsan with a planted canary -----
+
+// nightlyHammerTSanViolations enforces that `hammer-tsan` in nightly.yml runs
+// on both ubuntu-latest and ubuntu-24.04-arm with `-Zsanitizer=thread`, runs a
+// planted data-race canary before the chaos stress loop, and has no references
+// to `tsan_go_shim`, `libtsan_go_shim`, or `objcopy --redefine-sym`.
+func nightlyHammerTSanViolations(lines []string) []string {
+	job := findJob(lines, "hammer-tsan:")
+	if job == "" {
+		return []string{"nightly.yml has no hammer-tsan: job"}
+	}
+	var out []string
+	for _, forbidden := range []string{"tsan_go_shim", "libtsan_go_shim", "--redefine-sym"} {
+		if strings.Contains(job, forbidden) {
+			out = append(out, "hammer-tsan job still references forbidden no-op shim workaround "+forbidden)
+		}
+	}
+	for _, want := range []struct {
+		needle string
+		msg    string
+	}{
+		{"ubuntu-latest", "hammer-tsan job does not include ubuntu-latest in its matrix"},
+		{"x86_64-unknown-linux-gnu", "hammer-tsan job does not include x86_64-unknown-linux-gnu in its matrix"},
+		{"ubuntu-24.04-arm", "hammer-tsan job does not include ubuntu-24.04-arm in its matrix"},
+		{"aarch64-unknown-linux-gnu", "hammer-tsan job does not include aarch64-unknown-linux-gnu in its matrix"},
+		{"runs-on: ${{ matrix.os }}", "hammer-tsan job does not set runs-on: ${{ matrix.os }}"},
+		{"-Zsanitizer=thread", "hammer-tsan job does not enable -Zsanitizer=thread"},
+		{"GUSSET_TSAN_EXPECT_RACE", "hammer-tsan job does not arm a planted TSan data-race canary (GUSSET_TSAN_EXPECT_RACE)"},
+	} {
+		if !strings.Contains(job, want.needle) {
+			out = append(out, want.msg)
+		}
+	}
+	canaryIdx := strings.Index(job, "GUSSET_TSAN_EXPECT_RACE")
+	stressIdx := strings.Index(job, "GUSSET_STRESS")
+	if canaryIdx >= 0 && stressIdx >= 0 && canaryIdx > stressIdx {
+		out = append(out, "hammer-tsan job runs the planted TSan canary after the stress loop instead of before it")
+	}
+	return out
+}
+
+func TestNightlyHammerTSanRunsGenuineLibtsanWithCanary(t *testing.T) {
+	for _, v := range nightlyHammerTSanViolations(workflows(t)["nightly.yml"]) {
+		t.Error(v)
+	}
+	if _, err := os.Stat("../../tools/ci/tsan_shim/tsan_go_shim.c"); err == nil {
+		t.Error("tools/ci/tsan_shim/tsan_go_shim.c still exists; the no-op TSan shim must be deleted")
+	}
+}
+
+// --- every Go FFI test package runs under nightly go test -asan --------------
+
+var requiredGoASanPackages = []string{
+	"./tests/pitfalls/",
+	"./tests/e2e/",
+	"./tests/panic_zoo/",
+	"./tests/shutdown/",
+	"./tests/shutdown_incomplete/",
+}
+
+var (
+	minPassedFlag = regexp.MustCompile(`\s-{1,2}min-passed(?:=|\s+)\d+`)
+	goTestASan    = regexp.MustCompile(`\bgo\s+test\b[^\n]*\s-asan\b`)
+	asanNoLeaks   = regexp.MustCompile(`ASAN_OPTIONS:\s*['"]?[^\n]*detect_leaks=0`)
+	tsanExpectEnv = regexp.MustCompile(`GUSSET_TSAN_EXPECT_RACE:\s*['"]?1['"]?\b`)
+)
+
+// goASanPackageViolations checks that the nightly sanitizer job keeps the R4
+// cross-free negative test and runs every Go FFI test package under
+// `go test -asan` wrapped in `cigate test-filtered` with explicit `-min-passed`
+// and `-require-pass` floors and `ASAN_OPTIONS: detect_leaks=0`.
+func goASanPackageViolations(lines []string) []string {
+	jobText := findJob(lines, "sanitizer:")
+	if jobText == "" {
+		return []string{"nightly.yml is missing the sanitizer job"}
+	}
+
+	var out []string
+	if !asanNoLeaks.MatchString(jobText) {
+		out = append(out, "nightly.yml sanitizer job must set ASAN_OPTIONS with detect_leaks=0 for Go -asan runs")
+	}
+
+	hasR4 := false
+	covered := map[string]bool{}
+	for _, b := range runBlocks(strings.Split(jobText, "\n")) {
+		for _, ll := range logicalLines(b.body) {
+			text := ll.text
+			if goTestASan.MatchString(text) && strings.Contains(text, "TestR4_CrossFreeIsDetectedUnderASan") {
+				hasR4 = true
+			}
+			if !cigateWrapped.MatchString(text) || !goTestASan.MatchString(text) {
+				continue
+			}
+			flags, cmd, hasSep := strings.Cut(text, " -- ")
+			if !hasSep || !minPassedFlag.MatchString(flags) || !requirePassFlag.MatchString(flags) {
+				continue
+			}
+			for _, pkg := range requiredGoASanPackages {
+				if strings.Contains(cmd, pkg) {
+					covered[pkg] = true
+				}
+			}
+		}
+	}
+	if !hasR4 {
+		out = append(out, "nightly.yml sanitizer job must keep the TestR4_CrossFreeIsDetectedUnderASan step under go test -asan")
+	}
+	for _, pkg := range requiredGoASanPackages {
+		if !covered[pkg] {
+			out = append(out, "nightly.yml sanitizer job does not run "+pkg+" under `cigate test-filtered -min-passed ... -require-pass ... -- go test -asan`")
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func TestNightlySanitizerRunsAllGoFFIPackagesUnderASan(t *testing.T) {
+	for _, v := range goASanPackageViolations(workflows(t)["nightly.yml"]) {
+		t.Error(v)
+	}
+}
+
+// --- nightly TSan job arms and verifies its planted-fault negative control ---
+
+// tsanNegativeControlViolations checks that the nightly tsan job sets job-wide
+// RUSTFLAGS with -Zsanitizer=thread, runs --test tsan_negative_control with
+// GUSSET_TSAN_EXPECT_RACE=1, and asserts that tsan_detects_planted_data_race
+// actually ran and passed.
+func tsanNegativeControlViolations(lines []string) []string {
+	jobText := findJob(lines, "tsan:")
+	if jobText == "" {
+		return []string{"nightly.yml is missing the tsan job"}
+	}
+
+	var out []string
+	header, _, hasSteps := strings.Cut(jobText, "\n    steps:")
+	if !hasSteps || !strings.Contains(header, "-Zsanitizer=thread") {
+		out = append(out, "nightly.yml tsan job must set job-wide RUSTFLAGS with -Zsanitizer=thread so the negative control proves the same flag as the test steps")
+	}
+	if !tsanExpectEnv.MatchString(jobText) {
+		out = append(out, "nightly.yml tsan job must set GUSSET_TSAN_EXPECT_RACE=1 to arm tsan_negative_control")
+	}
+
+	hasControlRun := false
+	hasPassAssert := false
+	for _, b := range runBlocks(strings.Split(jobText, "\n")) {
+		bodyText := strings.Join(b.body, "\n")
+		for _, ll := range logicalLines(b.body) {
+			if strings.Contains(ll.text, "cargo test") && strings.Contains(ll.text, "--test tsan_negative_control") {
+				hasControlRun = true
+				if cigateWrapped.MatchString(ll.text) || strings.Contains(bodyText, "tsan_detects_planted_data_race") {
+					hasPassAssert = true
+				}
+			}
+		}
+	}
+	if !hasControlRun {
+		out = append(out, "nightly.yml tsan job does not run --test tsan_negative_control")
+	} else if !hasPassAssert {
+		out = append(out, "nightly.yml tsan job runs tsan_negative_control without asserting tsan_detects_planted_data_race passed")
+	}
+	slices.Sort(out)
+	return out
+}
+
+func TestNightlyTSanRunsNegativeControlArmed(t *testing.T) {
+	for _, v := range tsanNegativeControlViolations(workflows(t)["nightly.yml"]) {
+		t.Error(v)
+	}
+}
+
 // --- planted violations ------------------------------------------------------
 
 func TestPlantedCheckWiringViolationsAreCaught(t *testing.T) {
@@ -610,6 +890,55 @@ func TestPlantedCheckWiringViolationsAreCaught(t *testing.T) {
 			l = append(l, "          "+b)
 		}
 		return append(l, "      - name: next", "        run: true")
+	}
+	goodSanitizer := []string{
+		"jobs:",
+		"  sanitizer:",
+		"    runs-on: ${{ matrix.os }}",
+		"    strategy:",
+		"      matrix:",
+		"        include:",
+		"          - os: ubuntu-latest",
+		"            target: x86_64-unknown-linux-gnu",
+		"          - os: ubuntu-24.04-arm",
+		"            target: aarch64-unknown-linux-gnu",
+		"    steps:",
+		"      - name: lib",
+		"        run: |",
+		"          set -euo pipefail",
+		"          cargo test --locked -p gusset --target ${{ matrix.target }} --lib",
+	}
+	goodRace := []string{
+		"jobs:",
+		"  race:",
+		"    steps:",
+		"      - name: Go Race Detector",
+		"        run: go test -race -v . ./internal/... ./tests/shutdown ./tests/shutdown_incomplete",
+		"      - name: Aggressive GC Test",
+		"        run: GOGC=1 go test -v -count=5 . ./internal/... ./tests/shutdown ./tests/shutdown_incomplete",
+	}
+	goodHammerTSan := []string{
+		"jobs:",
+		"  hammer-tsan:",
+		"    runs-on: ${{ matrix.os }}",
+		"    strategy:",
+		"      matrix:",
+		"        include:",
+		"          - os: ubuntu-latest",
+		"            target: x86_64-unknown-linux-gnu",
+		"          - os: ubuntu-24.04-arm",
+		"            target: aarch64-unknown-linux-gnu",
+		"    env:",
+		"      RUSTFLAGS: -Zsanitizer=thread",
+		"    steps:",
+		"      - name: canary",
+		"        env:",
+		"          GUSSET_TSAN_EXPECT_RACE: '1'",
+		"        run: cargo test --locked -p gusset -Zbuild-std --target ${{ matrix.target }} --test rust_hammer_tsan",
+		"      - name: hammer",
+		"        env:",
+		"          GUSSET_STRESS: 5m",
+		"        run: cargo test --locked -p gusset -Zbuild-std --target ${{ matrix.target }} --test rust_hammer_tsan",
 	}
 	tee := "go test ./... | tee out.txt"
 	cases := []struct {
@@ -643,6 +972,70 @@ func TestPlantedCheckWiringViolationsAreCaught(t *testing.T) {
 		{"multiline run with only set -o pipefail", multilineRunWithoutStrictShellViolations("x", step("", "set -o pipefail", "echo hi")), multilineRunWithoutStrictShellViolations("x", step("bash -euo pipefail {0}", "echo hi"))},
 		{"multiline run with only set -eu", multilineRunWithoutStrictShellViolations("x", step("", "set -eu", "echo hi")), multilineRunWithoutStrictShellViolations("x", step("", "set -o errexit -o nounset -o pipefail", "echo hi"))},
 		{"multiline run with set -euo pipefail after a command", multilineRunWithoutStrictShellViolations("x", step("", "echo hi", "set -euo pipefail")), multilineRunWithoutStrictShellViolations("x", []string{"      - name: single", "        run: echo hi"})},
+		{"sanitizer omits --lib", nightlyASanMatrixAndLibViolations(strings.Split(strings.Replace(strings.Join(goodSanitizer, "\n"), "--lib", "--test foo", 1), "\n")), nightlyASanMatrixAndLibViolations(goodSanitizer)},
+		{"sanitizer omits arm64", nightlyASanMatrixAndLibViolations(strings.Split(strings.Replace(strings.Join(goodSanitizer, "\n"), "ubuntu-24.04-arm", "ubuntu-other", 1), "\n")), nil},
+		{"sanitizer hardcodes x86_64 target in run", nightlyASanMatrixAndLibViolations(append(slices.Clone(goodSanitizer), "          cargo test --locked -p gusset --target x86_64-unknown-linux-gnu --test a")), nil},
+		{"race omits shutdown_incomplete in -race", matrixRaceShutdownViolations(strings.Split(strings.Replace(strings.Join(goodRace, "\n"), " ./tests/shutdown_incomplete", "", 1), "\n")), matrixRaceShutdownViolations(goodRace)},
+		{"race omits shutdown in GOGC=1", matrixRaceShutdownViolations(strings.Split(strings.Replace(strings.Join(goodRace, "\n"), "GOGC=1 go test -v -count=5 . ./internal/... ./tests/shutdown ./tests/shutdown_incomplete", "GOGC=1 go test -v -count=5 . ./internal/...", 1), "\n")), nil},
+		{"hammer-tsan references tsan_go_shim", nightlyHammerTSanViolations(append(slices.Clone(goodHammerTSan), "      - run: cc tools/ci/tsan_shim/tsan_go_shim.c")), nightlyHammerTSanViolations(goodHammerTSan)},
+		{"hammer-tsan omits canary", nightlyHammerTSanViolations(strings.Split(strings.Replace(strings.Join(goodHammerTSan, "\n"), "GUSSET_TSAN_EXPECT_RACE", "OTHER_ENV", 1), "\n")), nil},
+		{"hammer-tsan omits arm64", nightlyHammerTSanViolations(strings.Split(strings.Replace(strings.Join(goodHammerTSan, "\n"), "ubuntu-24.04-arm", "ubuntu-other", 1), "\n")), nil},
+		{
+			"sanitizer job missing Go FFI ASan packages",
+			goASanPackageViolations([]string{
+				"jobs:",
+				"  sanitizer:",
+				"    steps:",
+				"      - name: R4",
+				"        env:",
+				"          ASAN_OPTIONS: detect_leaks=0",
+				"        run: go test -asan -run TestR4_CrossFreeIsDetectedUnderASan ./tests/pitfalls/",
+			}),
+			goASanPackageViolations([]string{
+				"jobs:",
+				"  sanitizer:",
+				"    steps:",
+				"      - name: R4",
+				"        env:",
+				"          ASAN_OPTIONS: detect_leaks=0",
+				"        run: |",
+				"          set -euo pipefail",
+				"          go test -asan -run TestR4_CrossFreeIsDetectedUnderASan ./tests/pitfalls/",
+				"          go run ./tools/ci/cigate test-filtered -min-passed 240 -require-pass '^TestA$' -- go test -asan ./tests/pitfalls/",
+				"          go run ./tools/ci/cigate test-filtered -min-passed 35 -require-pass '^TestB$' -- go test -asan ./tests/e2e/",
+				"          go run ./tools/ci/cigate test-filtered -min-passed 7 -require-pass '^TestC$' -- go test -asan ./tests/panic_zoo/",
+				"          go run ./tools/ci/cigate test-filtered -min-passed 2 -require-pass '^TestD$' -- go test -asan ./tests/shutdown/",
+				"          go run ./tools/ci/cigate test-filtered -min-passed 1 -require-pass '^TestE$' -- go test -asan ./tests/shutdown_incomplete/",
+			}),
+		},
+		{
+			"tsan job missing GUSSET_TSAN_EXPECT_RACE",
+			tsanNegativeControlViolations([]string{
+				"jobs:",
+				"  tsan:",
+				"    env:",
+				"      RUSTFLAGS: -Zsanitizer=thread",
+				"    steps:",
+				"      - name: neg",
+				"        run: |",
+				"          set -euo pipefail",
+				"          cargo test --locked -p gusset --test tsan_negative_control",
+			}),
+			tsanNegativeControlViolations([]string{
+				"jobs:",
+				"  tsan:",
+				"    env:",
+				"      RUSTFLAGS: -Zsanitizer=thread",
+				"    steps:",
+				"      - name: neg",
+				"        env:",
+				"          GUSSET_TSAN_EXPECT_RACE: '1'",
+				"        run: |",
+				"          set -euo pipefail",
+				"          cargo test --locked -p gusset --test tsan_negative_control | tee out.txt",
+				"          grep -qE '^test tsan_detects_planted_data_race \\.\\.\\. ok$' out.txt",
+			}),
+		},
 	}
 	for _, c := range cases {
 		if len(c.got) == 0 {

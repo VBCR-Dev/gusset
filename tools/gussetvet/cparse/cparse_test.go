@@ -291,3 +291,225 @@ extern void __attribute__((nothrow)) free(void *p);
 		}
 	}
 }
+
+func TestParsePreamble_LexicalScopesAndOrder(t *testing.T) {
+	t.Run("free_before_later_local", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+static void f(void *p) {
+	free(p);
+	int free = 0;
+	(void)free;
+}
+`
+		u := ParsePreamble("scope.go", src, ParseOptions{})
+		if u.UsedFallback {
+			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
+		}
+		if len(u.AllocRefs) != 1 || u.AllocRefs[0].Symbol != "free" {
+			t.Fatalf("expected 1 free violation before later local, got: %+v", u.AllocRefs)
+		}
+	})
+
+	t.Run("free_outside_inner_block_shadow", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+static void f(void *p) {
+	{
+		int free = 0;
+		(void)free;
+	}
+	free(p);
+}
+`
+		u := ParsePreamble("scope.go", src, ParseOptions{})
+		if u.UsedFallback {
+			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
+		}
+		if len(u.AllocRefs) != 1 || u.AllocRefs[0].Symbol != "free" {
+			t.Fatalf("expected 1 free violation after inner block, got: %+v", u.AllocRefs)
+		}
+	})
+
+	// The scope of a declared name starts after its declarator, before its
+	// initializer (C11 6.2.1p7), so each initializer below names the local.
+	t.Run("own_initializer_names_the_local", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+struct n { int v; };
+extern void gusset_submit(void);
+static void f(void *p) {
+	void (*free)(void *) = free;
+	free(p);
+}
+static void g(void) {
+	struct n *realloc = calloc(1, sizeof(*realloc));
+	int *gusset_submit = malloc(sizeof *gusset_submit);
+	(void)realloc;
+	(void)gusset_submit;
+}
+`
+		u := ParsePreamble("scope.go", src, ParseOptions{})
+		if u.UsedFallback {
+			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
+		}
+		if len(u.AllocRefs) != 0 {
+			t.Fatalf("expected 0 alloc violations, got: %+v", u.AllocRefs)
+		}
+		if tr := Merge(u).FindTrampolines(map[string]bool{"gusset_submit": true}); len(tr) != 0 {
+			t.Fatalf("expected 0 trampolines, got: %+v", tr)
+		}
+	})
+
+	t.Run("earlier_declarator_initializer_names_libc_free", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+static void f(void *p) {
+	void (*release)(void *) = free, (*free)(void *) = release;
+	free(p);
+}
+`
+		u := ParsePreamble("scope.go", src, ParseOptions{})
+		if u.UsedFallback {
+			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
+		}
+		if len(u.AllocRefs) != 1 || u.AllocRefs[0].Symbol != "free" {
+			t.Fatalf("expected 1 free violation, got: %+v", u.AllocRefs)
+		}
+	})
+
+	// GNU C does not put an __auto_type name in scope until its initializer ends.
+	t.Run("auto_type_initializer_names_libc_free", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+static void f(void *p) {
+	__auto_type free = free;
+	free(p);
+}
+`
+		u := ParsePreamble("scope.go", src, ParseOptions{})
+		if len(u.AllocRefs) == 0 {
+			t.Fatalf("expected a free violation (fallback=%v), got none", u.UsedFallback)
+		}
+	})
+
+	t.Run("params_of_function_returning_array_pointer", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+static int (*f(int free))[3] {
+	(void)free;
+	return 0;
+}
+`
+		u := ParsePreamble("scope.go", src, ParseOptions{})
+		if u.UsedFallback {
+			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
+		}
+		if len(u.AllocRefs) != 0 {
+			t.Fatalf("expected 0 alloc violations, got: %+v", u.AllocRefs)
+		}
+	})
+
+	t.Run("for_loop_scope", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+static void f(void *p) {
+	for (int free = 0; free < 1; free++) {
+		(void)free;
+	}
+	free(p);
+}
+`
+		u := ParsePreamble("scope.go", src, ParseOptions{})
+		if u.UsedFallback {
+			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
+		}
+		if len(u.AllocRefs) != 1 || u.AllocRefs[0].Symbol != "free" {
+			t.Fatalf("expected 1 free violation after for-loop scope, got: %+v", u.AllocRefs)
+		}
+	})
+
+	t.Run("extern_and_prototype_do_not_shadow", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+static void f(void *p) {
+	extern void free(void *);
+	free(p);
+}
+static void g(void *p) {
+	void realloc_unused(void);
+	void *realloc(void *, size_t);
+	(void)realloc(p, 16);
+}
+`
+		u := ParsePreamble("scope.go", src, ParseOptions{})
+		if u.UsedFallback {
+			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
+		}
+		found := map[string]string{}
+		for _, r := range u.AllocRefs {
+			found[r.Caller] = r.Symbol
+		}
+		if found["f"] != "free" || found["g"] != "realloc" {
+			t.Fatalf("expected extern/prototype not to shadow; got: %+v", u.AllocRefs)
+		}
+	})
+
+	t.Run("trampoline_before_later_or_inner_local", func(t *testing.T) {
+		src := `
+extern void gusset_submit(void);
+static void wrap_later(void) {
+	gusset_submit();
+	int gusset_submit = 1;
+	(void)gusset_submit;
+}
+static void wrap_inner(void) {
+	{
+		int gusset_submit = 1;
+		(void)gusset_submit;
+	}
+	gusset_submit();
+}
+`
+		u := ParsePreamble("tramp.go", src, ParseOptions{})
+		if u.UsedFallback {
+			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
+		}
+		tr := Merge(u).FindTrampolines(map[string]bool{"gusset_submit": true})
+		got := map[string]bool{}
+		for _, item := range tr {
+			got[item.Name] = true
+		}
+		if !got["wrap_later"] || !got["wrap_inner"] {
+			t.Fatalf("expected both wrap_later and wrap_inner trampolines, got: %+v", tr)
+		}
+	})
+
+	t.Run("valid_shadowing_stays_clean", func(t *testing.T) {
+		src := `
+#include <stdlib.h>
+extern void gusset_submit(void);
+static int clean_scopes(int free) {
+	int total = free;
+	{
+		int realloc = 2;
+		total += realloc;
+	}
+	for (int gusset_submit = 0; gusset_submit < 2; gusset_submit++) {
+		total += gusset_submit;
+	}
+	return total;
+}
+`
+		u := ParsePreamble("clean_scopes.go", src, ParseOptions{})
+		if u.UsedFallback {
+			t.Fatalf("expected cc/v4 parse, got fallback: %v", u.ParseErr)
+		}
+		if len(u.AllocRefs) != 0 {
+			t.Fatalf("expected 0 alloc violations for valid shadowing, got: %+v", u.AllocRefs)
+		}
+		if tr := Merge(u).FindTrampolines(map[string]bool{"gusset_submit": true}); len(tr) != 0 {
+			t.Fatalf("expected 0 trampolines for valid shadowing, got: %+v", tr)
+		}
+	})
+}

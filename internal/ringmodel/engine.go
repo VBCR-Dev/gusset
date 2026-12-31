@@ -49,6 +49,10 @@ const (
 	// FaultTakeBufferLeak: a Rust take() buffer ID was never freed.
 	FaultTakeBufferLeak FaultKind = "TAKE_BUFFER_LEAK"
 
+	// FaultWorkAfterPoison: a cgo/Rust operation entered Rust after Go latched
+	// handle poison (I2 / R10).
+	FaultWorkAfterPoison FaultKind = "WORK_AFTER_POISON"
+
 	// FaultDeadlock: no actor is enabled while at least one actor is not done.
 	FaultDeadlock FaultKind = "DEADLOCK"
 )

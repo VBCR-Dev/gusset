@@ -458,6 +458,139 @@ func TestArchiveMembersRefusesTruncatedAndLyingArchives(t *testing.T) {
 	}
 }
 
+// Crafted archives that disguise extra objects under special member names,
+// duplicate symbol or long-name tables, or BSD-encode GNU special names must be
+// refused by archiveMembers and archiveHoldsExactly.
+func TestArchiveMembersRefusesDisguisedAndMisplacedSpecialMembers(t *testing.T) {
+	obj := bytes.Repeat([]byte{1}, 64)
+	o := filepath.Join(t.TempDir(), "a.o")
+	if err := os.WriteFile(o, obj, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	elfPayload := append([]byte("\x7fELF"), make([]byte, 60)...)
+	machoPayload := append([]byte{0xcf, 0xfa, 0xed, 0xfe}, make([]byte, 60)...)
+	bitcodePayload := []byte("BC\xc0\xdebitcode")
+
+	type arEntry struct {
+		name string
+		data []byte
+	}
+	writeArchive := func(t *testing.T, entries ...arEntry) string {
+		t.Helper()
+		var buf bytes.Buffer
+		buf.WriteString("!<arch>\n")
+		for _, e := range entries {
+			fmt.Fprintf(&buf, "%-16s%-12s%-6s%-6s%-8s%-10d`\n", e.name, "0", "0", "0", "644", len(e.data))
+			buf.Write(e.data)
+			if len(e.data)%2 == 1 {
+				buf.WriteByte('\n')
+			}
+		}
+		p := filepath.Join(t.TempDir(), "crafted.a")
+		if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	cases := []struct {
+		name    string
+		entries []arEntry
+	}{
+		{
+			name: "trailing ELF object named __.SYMDEF",
+			entries: []arEntry{
+				{name: "a.o/", data: obj},
+				{name: "__.SYMDEF", data: elfPayload},
+			},
+		},
+		{
+			name: "trailing ELF object named /",
+			entries: []arEntry{
+				{name: "a.o/", data: obj},
+				{name: "/", data: elfPayload},
+			},
+		},
+		{
+			name: "trailing ELF object named /SYM64/",
+			entries: []arEntry{
+				{name: "a.o/", data: obj},
+				{name: "/SYM64/", data: elfPayload},
+			},
+		},
+		{
+			name: "trailing // long-name table",
+			entries: []arEntry{
+				{name: "a.o/", data: obj},
+				{name: "//", data: []byte("extra.o/\n")},
+			},
+		},
+		{
+			name: "duplicate symbol table",
+			entries: []arEntry{
+				{name: "/", data: []byte{0, 0, 0, 0}},
+				{name: "/", data: elfPayload},
+				{name: "a.o/", data: obj},
+			},
+		},
+		{
+			name: "duplicate // table",
+			entries: []arEntry{
+				{name: "//", data: []byte("long.o/\n")},
+				{name: "//", data: []byte("other.o/\n")},
+				{name: "a.o/", data: obj},
+			},
+		},
+		{
+			name: "ELF disguised as //",
+			entries: []arEntry{
+				{name: "//", data: elfPayload},
+				{name: "a.o/", data: obj},
+			},
+		},
+		{
+			name: "Mach-O disguised as //",
+			entries: []arEntry{
+				{name: "//", data: machoPayload},
+				{name: "a.o/", data: obj},
+			},
+		},
+		{
+			name: "LLVM bitcode disguised as //",
+			entries: []arEntry{
+				{name: "//", data: bitcodePayload},
+				{name: "a.o/", data: obj},
+			},
+		},
+		{
+			name: "BSD-encoded /",
+			entries: []arEntry{
+				{name: "#1/4", data: append([]byte("/\x00\x00\x00"), elfPayload...)},
+				{name: "a.o/", data: obj},
+			},
+		},
+		{
+			name: "BSD-encoded //",
+			entries: []arEntry{
+				{name: "#1/4", data: append([]byte("//\x00\x00"), []byte("long.o/\n")...)},
+				{name: "a.o/", data: obj},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := writeArchive(t, tc.entries...)
+			if _, err := archiveMembers(a); err == nil {
+				t.Errorf("%s: archiveMembers accepted crafted archive", tc.name)
+			}
+			if err := archiveHoldsExactly(a, o); err == nil {
+				t.Errorf("%s: archiveHoldsExactly accepted crafted archive", tc.name)
+			}
+		})
+	}
+}
+
 func assertNoArtifacts(t *testing.T, outDir, out string) {
 	t.Helper()
 	if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
@@ -693,23 +826,49 @@ func TestValidateELFSymbol(t *testing.T) {
 }
 
 func TestLinuxObjcopyArgs(t *testing.T) {
-	args, err := linuxObjcopyArgs("ea_", []string{"DW.ref.rust_eh_personality"}, []string{"helper_common", "___asan_globals_registered"}, "--obj.o")
+	args, err := linuxObjcopyArgs(
+		"ea_",
+		[]string{
+			"DW.ref.rust_eh_personality",
+			"DW.ref.rust_eh_personality",
+			"shared_group_common",
+		},
+		[]string{
+			"helper_common",
+			"helper_common",
+			"shared_group_common",
+			"already_owned.ea_",
+			"already_owned.ea_",
+			"___asan_globals_registered",
+			"___asan_globals_registered",
+		},
+		"--obj.o",
+	)
 	if err != nil {
 		t.Fatalf("linuxObjcopyArgs: %v", err)
 	}
 	if len(args) < 2 || args[len(args)-2] != "--" || !filepath.IsAbs(args[len(args)-1]) {
 		t.Fatalf("args = %q, want trailing \"--\" followed by absolute obj path", args)
 	}
-	wantSub := []string{
+	counts := make(map[string]int, len(args))
+	for _, a := range args {
+		counts[a]++
+	}
+	wantOnce := []string{
+		"--keep-global-symbol=ea_*",
 		"--redefine-sym=DW.ref.rust_eh_personality=DW.ref.rust_eh_personality.ea_",
 		"--redefine-sym=helper_common=helper_common.ea_",
+		"--keep-global-symbol=helper_common",
 		"--keep-global-symbol=helper_common.ea_",
+		"--redefine-sym=shared_group_common=shared_group_common.ea_",
+		"--keep-global-symbol=shared_group_common",
+		"--keep-global-symbol=shared_group_common.ea_",
+		"--keep-global-symbol=already_owned.ea_",
 		"--keep-global-symbol=___asan_globals_registered",
 	}
-	joined := "\n" + strings.Join(args, "\n") + "\n"
-	for _, w := range wantSub {
-		if !strings.Contains(joined, "\n"+w+"\n") {
-			t.Errorf("args %q missing %q", args, w)
+	for _, w := range wantOnce {
+		if counts[w] != 1 {
+			t.Errorf("flag %q appeared %d times in %q, want 1", w, counts[w], args)
 		}
 	}
 
