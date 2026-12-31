@@ -79,16 +79,16 @@ func openForResultSize(b *testing.B) *gusset.Handle {
 	return h
 }
 
+// callResultSizes extends resultSizes with larger auto-spill payloads (64 KiB
+// and 1 MiB) to measure Handle.Call's per-handle spill buffer reuse path.
+var callResultSizes = []int{0, 48, 49, 256, 1024, 4096, 4097, 64 << 10, 1 << 20}
+
 // BenchmarkGussetCallResult is Call with the result size as the variable: a
-// serial round trip whose request and result are both n bytes. There is no
-// 4097B case: Call refuses a []byte request over 4 KiB (ErrInputTooLarge), and
-// a result over 4 KiB needs a request that large for the echo to produce it.
-// BenchmarkGussetSubmitWaitResult covers 4097B through a Buffer request.
+// serial round trip whose request and result are both n bytes. Payloads up to
+// 4096B travel inline; larger payloads (4097B, 64 KiB, 1 MiB) exercise
+// Handle.Call's auto-spill path with per-handle reusable Rust spill buffers.
 func BenchmarkGussetCallResult(b *testing.B) {
-	for _, n := range resultSizes {
-		if n > maxInlineInput {
-			continue
-		}
+	for _, n := range callResultSizes {
 		b.Run(fmt.Sprintf("%dB", n), func(b *testing.B) {
 			h := openForResultSize(b)
 			ctx := context.Background()

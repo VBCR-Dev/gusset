@@ -22,7 +22,9 @@ extern "C" {
  *     above INT32_MAX (which a negative descriptor becomes when it is cast), or
  *     a descriptor that is not the write end of an open pipe;
  *   - gusset_submit: an inline input over GUSSET_MAX_INLINE_INPUT, a NULL
- *     input_ptr with a nonzero input_len, or CallHeader flag bits this library
+ *     input_ptr with a nonzero input_len when buffer_id == 0, a nonzero
+ *     input_len exceeding the buffer's allocated length when buffer_id > 0 and
+ *     input_ptr == NULL, or CallHeader flag bits this library
  *     does not know (checked after the handle's state: a poisoned, closed or
  *     shut-down handle reports that instead);
  *   - gusset_buf_alloc: len of 0 or above GUSSET_MAX_BUFFER_BYTES.

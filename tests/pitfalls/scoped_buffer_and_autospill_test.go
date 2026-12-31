@@ -486,9 +486,13 @@ func TestPitfall_AutoSpillCallOver4KiB(t *testing.T) {
 		}
 	}
 
-	// Verify temporary spill buffers were explicitly freed (no GC needed).
+	// Cached spill buffers stay pooled on the open handle for reuse and are
+	// explicitly freed on Close (no GC needed).
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
 	if finalLive, ok := livebytes.Settle(baseLive); !ok {
-		t.Fatalf("Rust LiveBytes leaked after auto-spill Calls: baseline=%d final=%d", baseLive, finalLive)
+		t.Fatalf("Rust LiveBytes leaked after auto-spill Calls + Close: baseline=%d final=%d", baseLive, finalLive)
 	}
 
 	// Verify WithBufferBudget is enforced and released on auto-spill Call.
@@ -558,5 +562,285 @@ func TestPitfall_AutoSpillCallOver4KiB(t *testing.T) {
 	}
 	if _, err := poisoned.Call(ctx, fits); !errors.Is(err, gusset.ErrPoisoned) {
 		t.Fatalf("auto-spill Call on poisoned handle = %v, want ErrPoisoned", err)
+	}
+}
+
+// TestPitfall_AutoSpillPermitFirstAndBudgetBounds verifies Experiments A1 and A2:
+// 64 concurrent 1 MiB Handle.Call requests on a 4-worker handle acquire permits
+// before borrowing/allocating spill buffers, keeping peak live Rust memory
+// bounded to PoolSize payloads and completing 64/64 calls with zero
+// ErrBufferBudget failures under WithBufferBudget(4 MiB).
+func TestPitfall_AutoSpillPermitFirstAndBudgetBounds(t *testing.T) {
+	const (
+		poolSize    = 4
+		payloadSize = 1 << 20 // 1 MiB
+		budget      = poolSize * payloadSize
+		callers     = 64
+	)
+
+	baseLive := livebytes.Quiesce(t)
+
+	h, err := gusset.Open(
+		gusset.WithPoolSize(poolSize),
+		gusset.WithDiagnosticEngine(),
+		gusset.WithBufferBudget(budget),
+	)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	// Mode 9 with 2 units (20ms) followed by mode 5 with 0 iterations returns
+	// a small 2-byte inline result, isolating input spill buffer memory from
+	// echo output buffers while holding workers busy long enough for all 64
+	// goroutines to contend on the 4 permits.
+	payload := make([]byte, payloadSize)
+	payload[0] = 9 // non-cooperative delay prefix
+	payload[1] = 2 // 20 ms
+	payload[2] = 5 // cooperative mode with 0 iterations -> 2-byte result
+	payload[3] = 0
+
+	var peakDelta atomic.Uint64
+	donePoll := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-donePoll:
+				return
+			default:
+				live := gusset.Stats().LiveBytes
+				if live > baseLive {
+					delta := live - baseLive
+					for {
+						cur := peakDelta.Load()
+						if delta <= cur || peakDelta.CompareAndSwap(cur, delta) {
+							break
+						}
+					}
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	var budgetErrs atomic.Int64
+	var otherErrs atomic.Int64
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, callErr := h.Call(ctx, payload)
+			if callErr != nil {
+				if errors.Is(callErr, gusset.ErrBufferBudget) {
+					budgetErrs.Add(1)
+				} else {
+					otherErrs.Add(1)
+				}
+				return
+			}
+			if len(got) != 2 {
+				otherErrs.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	close(donePoll)
+
+	if got := budgetErrs.Load(); got != 0 {
+		t.Fatalf("got %d ErrBufferBudget failures out of %d calls, want 0", got, callers)
+	}
+	if got := otherErrs.Load(); got != 0 {
+		t.Fatalf("got %d unexpected errors out of %d calls, want 0", got, callers)
+	}
+	// Peak live Rust bytes must stay bounded to PoolSize * payloadSize (4 MiB).
+	if peak := peakDelta.Load(); peak > budget {
+		t.Fatalf("peak live Rust memory delta = %d bytes, exceeds PoolSize*1MiB (%d bytes)", peak, budget)
+	}
+
+	// After the burst finishes, idle cached spill buffers must be evicted on
+	// demand so an explicit NewBuffer requesting the full budget succeeds.
+	fullBuf, err := h.NewBuffer(budget)
+	if err != nil {
+		t.Fatalf("NewBuffer(full budget %d) after auto-spill burst failed: %v", budget, err)
+	}
+	if err := fullBuf.Free(); err != nil {
+		t.Fatalf("fullBuf.Free failed: %v", err)
+	}
+
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if finalLive, ok := livebytes.Settle(baseLive); !ok {
+		t.Fatalf("Rust LiveBytes leaked after Close: baseline=%d final=%d", baseLive, finalLive)
+	}
+}
+
+// TestPitfall_AutoSpillCancelDefersBudgetUntilWorkerCompletes verifies
+// Experiments B1 and B2: cancelling a 1 MiB Handle.Call on a non-cooperative
+// worker returns context.Canceled immediately while keeping the spill buffer
+// checked out and charged against WithBufferBudget until the worker completes,
+// keeping Stats().LiveBytes at or below WithBufferBudget during follow-up calls.
+func TestPitfall_AutoSpillCancelDefersBudgetUntilWorkerCompletes(t *testing.T) {
+	const (
+		payloadSize = 1 << 20 // 1 MiB
+		budget      = payloadSize
+	)
+
+	baseLive := livebytes.Quiesce(t)
+
+	// PoolSize=2 with WithBufferBudget(1 MiB): while worker 1 is still executing
+	// a cancelled 1 MiB call, worker 2 is free to accept a follow-up Call or
+	// NewBuffer, which must observe the 1 MiB budget as still occupied.
+	h, err := gusset.Open(
+		gusset.WithPoolSize(2),
+		gusset.WithDiagnosticEngine(),
+		gusset.WithBufferBudget(budget),
+	)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	// Mode 9 sleeps 300ms non-cooperatively, then runs mode 5 (0 iters -> 2B).
+	payload := make([]byte, payloadSize)
+	payload[0] = 9
+	payload[1] = 30 // 300 ms
+	payload[2] = 5
+	payload[3] = 0
+
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	_, err = h.Call(cancelCtx, payload)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancelled non-cooperative Call = %v, want DeadlineExceeded", err)
+	}
+
+	// While the non-cooperative worker is still running, both NewBuffer(1 MiB)
+	// and a follow-up 1 MiB Call must fail with ErrBufferBudget instead of
+	// overshooting WithBufferBudget.
+	if buf, err := h.NewBuffer(payloadSize); !errors.Is(err, gusset.ErrBufferBudget) {
+		if buf != nil {
+			_ = buf.Free()
+		}
+		t.Fatalf("NewBuffer(1 MiB) while cancelled worker still running = %v, want ErrBufferBudget", err)
+	}
+	if _, err := h.Call(context.Background(), payload); !errors.Is(err, gusset.ErrBufferBudget) {
+		t.Fatalf("follow-up Call(1 MiB) while cancelled worker still running = %v, want ErrBufferBudget", err)
+	}
+	if live := gusset.Stats().LiveBytes; live > baseLive+budget {
+		t.Fatalf("Stats().LiveBytes = %d exceeded baseline(%d) + budget(%d)", live, baseLive, budget)
+	}
+
+	// Once the non-cooperative worker finishes, deliver/consumeAbandoned
+	// reclaims the spill buffer so a follow-up Call and NewBuffer both succeed.
+	fastPayload := make([]byte, payloadSize)
+	fastPayload[0] = 5
+	fastPayload[1] = 0
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got, callErr := h.Call(context.Background(), fastPayload)
+		if callErr == nil {
+			if len(got) != 2 {
+				t.Fatalf("follow-up Call got len %d, want 2", len(got))
+			}
+			break
+		}
+		if !errors.Is(callErr, gusset.ErrBufferBudget) {
+			t.Fatalf("follow-up Call unexpected error: %v", callErr)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for cancelled spill buffer to be reclaimed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Eviction on demand: NewBuffer(budget) must also succeed now.
+	buf, err := h.NewBuffer(budget)
+	if err != nil {
+		t.Fatalf("NewBuffer(budget) after worker completion failed: %v", err)
+	}
+	if err := buf.Free(); err != nil {
+		t.Fatalf("buf.Free failed: %v", err)
+	}
+
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if finalLive, ok := livebytes.Settle(baseLive); !ok {
+		t.Fatalf("Rust LiveBytes leaked after Close: baseline=%d final=%d", baseLive, finalLive)
+	}
+}
+
+// TestPitfall_AutoSpillPrefixSliceAndRetentionCap verifies that variable-size
+// payloads reuse cached spill buffers via prefix slicing with exact byte
+// fidelity, and outlier payloads above the 4 MiB retention cap are freed on
+// completion rather than pinned in spillPool.
+func TestPitfall_AutoSpillPrefixSliceAndRetentionCap(t *testing.T) {
+	baseLive := livebytes.Quiesce(t)
+
+	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	makeEcho := func(n int, seed byte) []byte {
+		p := make([]byte, n)
+		for i := range p {
+			p[i] = byte(i) ^ seed
+		}
+		p[0] = 0 // mode 0: echo
+		return p
+	}
+
+	// 1. 64 KiB allocates a 64 KiB spill buffer; 48 KiB and 32 KiB reuse it
+	// via prefix slicing (within 2x waste ratio) and must echo exact lengths.
+	for i, n := range []int{64 << 10, 48 << 10, 32 << 10, 64 << 10} {
+		in := makeEcho(n, byte(i+1))
+		got, err := h.Call(ctx, in)
+		if err != nil {
+			t.Fatalf("Call(%d bytes) failed: %v", n, err)
+		}
+		if !bytes.Equal(got, in) {
+			t.Fatalf("Call(%d bytes) echo mismatch: got len %d", n, len(got))
+		}
+	}
+
+	// 2. Outlier payload above 4 MiB (5 MiB) must be freed on completion, not
+	// retained in spillPool while the handle remains open.
+	const outlierSize = 5 << 20
+	outlier := make([]byte, outlierSize)
+	outlier[0] = 5 // cooperative mode with 0 iterations -> 2-byte result
+	outlier[1] = 0
+	got, err := h.Call(ctx, outlier)
+	if err != nil {
+		t.Fatalf("Call(5 MiB outlier) failed: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("Call(5 MiB outlier) got len %d, want 2", len(got))
+	}
+
+	// LiveBytes while handle is still open must NOT retain the 5 MiB outlier
+	// (only the retained 64 KiB spill buffer may remain).
+	if live, ok := livebytes.WaitUntil(func(live uint64) bool {
+		return live <= baseLive+(128<<10)
+	}); !ok {
+		t.Fatalf("5 MiB outlier was retained in spillPool while handle open: base=%d live=%d", baseLive, live)
+	}
+
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if finalLive, ok := livebytes.Settle(baseLive); !ok {
+		t.Fatalf("Rust LiveBytes leaked after Close: baseline=%d final=%d", baseLive, finalLive)
 	}
 }

@@ -66,18 +66,35 @@ func (s *handleState) passOnUncollected() {
 }
 
 // collectLocked ends a waiter's claim on a ticket whose outcome it holds: it
-// removes the waiter's pending entry, pops the take buffer id and returns the
-// permit, all in one critical section.
+// removes the waiter's pending entry, pops the take buffer id, reclaims any
+// deferred spill buffer, and removes the permit record, all in one critical
+// section. Callers must invoke finishCollect after releasing s.mu.
 //
 // These were separate steps under separate lock holds. Between them the
 // ticket was still live in semTickets with no pending entry and no completed
 // result, and a second Wait read that as "nobody is waiting": it registered and
 // parked, to its deadline or forever, on a completion already handed out.
-func (s *handleState) collectLocked(ticket uint64) uint64 {
+func (s *handleState) collectLocked(ticket uint64) (takeID uint64, spillToFree spillBuf, releasePerm bool) {
 	delete(s.pending, ticket)
-	takeID := s.popTakeIDLocked(ticket)
-	s.releaseSemLocked(ticket)
-	return takeID
+	takeID = s.popTakeIDLocked(ticket)
+	spillToFree = s.reclaimSpillLocked(ticket, false)
+	if _, ok := s.semTickets[ticket]; ok {
+		delete(s.semTickets, ticket)
+		releasePerm = true
+	}
+	return takeID, spillToFree, releasePerm
+}
+
+// finishCollect frees any non-retainable spill buffer and returns the pool
+// permit after s.mu has been unlocked, preserving the cgoMu -> mu lock order
+// and ensuring budget is released before waking the next submitter on s.sem.
+func (s *handleState) finishCollect(spillToFree spillBuf, releasePerm bool) {
+	if spillToFree.id != 0 {
+		s.freeSpillBuf(spillToFree)
+	}
+	if releasePerm {
+		<-s.sem // never blocks: this ticket's permit is held by definition
+	}
 }
 
 // discardTake releases a take() buffer nobody is going to consume.
