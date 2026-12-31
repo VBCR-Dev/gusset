@@ -73,6 +73,25 @@ func TestMultiTargetAndModuleWideR5(t *testing.T) {
 		}
 	})
 
+	t.Run("same file name in two packages is reported for both", func(t *testing.T) {
+		src := func(pkg string) string {
+			return "package " + pkg + "\n/*\n#cgo noescape eng_ok\n#cgo nocallback eng_ok\n" +
+				"#include <stdlib.h>\nvoid eng_ok(void);\n*/\nimport \"C\"\nimport \"unsafe\"\n" +
+				"func F(p unsafe.Pointer) { C.eng_ok(); C.free(p) }\n"
+		}
+		helper := "#include <stdlib.h>\nvoid drop(void *p) { free(p); }\n"
+		root := module(t, map[string]string{
+			"a/ffi.go": src("a"), "a/exports.txt": "eng_ok\n", "a/helper.c": helper,
+			"b/ffi.go": src("b"), "b/exports.txt": "eng_ok\n", "b/helper.c": helper,
+		})
+		code, out := vet(root, "a", "b")
+		for _, file := range []string{"a/ffi.go:10:", "b/ffi.go:10:", "a/helper.c:2:", "b/helper.c:2:"} {
+			if n := strings.Count(out, file+" R4:"); code != 3 || n != 1 {
+				t.Errorf("exit %d, %s reported %d times, want once:\n%s", code, file, n, out)
+			}
+		}
+	})
+
 	t.Run("membership needs an actual list", func(t *testing.T) {
 		src := "package a\n/*\n#include <math.h>\n#cgo noescape eng_a\n#cgo nocallback eng_a\n" +
 			"#cgo noescape floor\n#cgo nocallback floor\nvoid eng_a(void);\n*/\nimport \"C\"\n" +
@@ -86,4 +105,69 @@ func TestMultiTargetAndModuleWideR5(t *testing.T) {
 			t.Fatalf("exit %d, call missing from exports.txt not reported:\n%s", code, out)
 		}
 	})
+}
+
+// TestCallerPackageOutsideShimBufferAndTicketScan verifies that invoking
+// `gussetvet ./internal/ffi` scans caller packages elsewhere in the module for
+// buffer use-after-free, unfreed NewBuffer results, and ignored Submit tickets.
+func TestCallerPackageOutsideShimBufferAndTicketScan(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "go.mod", "module example.com/callercheck\n\ngo 1.27\n")
+
+	ffiDir := filepath.Join(root, "internal", "ffi")
+	if err := os.MkdirAll(ffiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, ffiDir, "exports.txt", "eng_ok\n")
+	write(t, ffiDir, "ffi.go", `package ffi
+/*
+#cgo noescape eng_ok
+#cgo nocallback eng_ok
+void eng_ok(void);
+*/
+import "C"
+
+func OK() { C.eng_ok() }
+`)
+
+	callerDir := filepath.Join(root, "caller")
+	if err := os.MkdirAll(callerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, callerDir, "caller.go", `package caller
+
+import (
+	"context"
+
+	"github.com/bharathvbcr/gusset"
+)
+
+func Misuse(ctx context.Context, h *gusset.Handle) {
+	buf, _ := h.NewBuffer(64)
+	buf.Free()
+	_ = buf.Bytes()
+
+	leaked, _ := h.NewBuffer(32)
+	_ = leaked
+
+	_, _ = h.Submit(ctx, []byte("hi"))
+}
+`)
+
+	t.Chdir(root)
+	var stdout, stderr strings.Builder
+	code := realMain([]string{"./internal/ffi"}, &stdout, &stderr)
+	out := stdout.String() + stderr.String()
+	if code != exitFindings {
+		t.Fatalf("gussetvet ./internal/ffi exited %d, want %d (findings):\n%s", code, exitFindings, out)
+	}
+	for _, want := range []string{
+		"Buffer.Bytes() called on buf after buf.Free()",
+		`NewBuffer result "leaked" is never freed`,
+		"Submit ticket ignored ('_')",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing expected diagnostic %q in:\n%s", want, out)
+		}
+	}
 }

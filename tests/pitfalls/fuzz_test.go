@@ -364,11 +364,184 @@ func TestFuzzDiagnosticTarget_FailureDoesNotStrandAClosedHandle(t *testing.T) {
 	}
 }
 
+type bufferLifecycleStats struct {
+	wrote          bool
+	readBeforeSeal bool
+	viewed         bool
+	bytesChecked   bool
+	sealed         bool
+	readAfterSeal  bool
+	freedRefusals  bool
+}
+
+func exerciseBufferLifecycle(t testing.TB, h *gusset.Handle, n int) bufferLifecycleStats {
+	t.Helper()
+	var st bufferLifecycleStats
+
+	buf, err := h.NewBuffer(n)
+	if err != nil {
+		// A refusal is a valid outcome (zero length is rejected by design);
+		// it just must not be a panic or a poisoned handle.
+		if errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned) {
+			t.Fatalf("NewBuffer(%d) panicked or poisoned: %v", n, err)
+		}
+		return st
+	}
+
+	// Safe write path (Buffer.Write): write both ends so a short allocation
+	// shows up under -race / ASan. When n == 1 both ends alias the same byte.
+	if err := buf.Write(func(p []byte) error {
+		if len(p) != n {
+			t.Fatalf("Write(%d) saw %d byte slice", n, len(p))
+		}
+		if n > 0 {
+			p[0] = 0xA5
+			p[n-1] = 0x5A
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Write(%d) failed: %v", n, err)
+	}
+	st.wrote = true
+
+	// Safe read path (Buffer.Read) before Seal.
+	if err := buf.Read(func(p []byte) error {
+		if len(p) != n {
+			t.Fatalf("Read(%d) saw %d byte slice", n, len(p))
+		}
+		if n > 0 {
+			if p[n-1] != 0x5A {
+				t.Fatalf("Read(%d): last byte = %#x, want 0x5A", n, p[n-1])
+			}
+			if n > 1 && p[0] != 0xA5 {
+				t.Fatalf("Read(%d): first byte = %#x, want 0xA5", n, p[0])
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Read(%d) before Seal failed: %v", n, err)
+	}
+	st.readBeforeSeal = true
+
+	// Safe mutable view path (Buffer.View) before Seal.
+	if err := buf.View(func(p []byte) error {
+		if len(p) != n {
+			t.Fatalf("View(%d) saw %d byte slice", n, len(p))
+		}
+		if n > 0 {
+			if p[n-1] != 0x5A {
+				t.Fatalf("View(%d): last byte = %#x, want 0x5A", n, p[n-1])
+			}
+			if n > 1 && p[0] != 0xA5 {
+				t.Fatalf("View(%d): first byte = %#x, want 0xA5", n, p[0])
+			}
+			p[0] = 0x3C
+			p[n-1] = 0xC3
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("View(%d) before Seal failed: %v", n, err)
+	}
+	st.viewed = true
+
+	// Deprecated Bytes() compatibility before Seal/Free.
+	b := buf.Bytes()
+	if len(b) != n {
+		t.Fatalf("NewBuffer(%d) returned a %d byte slice", n, len(b))
+	}
+	if n > 0 {
+		if b[n-1] != 0xC3 {
+			t.Fatalf("buffer of %d bytes did not retain View write at its last byte", n)
+		}
+		if n > 1 && b[0] != 0x3C {
+			t.Fatalf("buffer of %d bytes did not retain View write at its first byte", n)
+		}
+	}
+	st.bytesChecked = true
+
+	// Seal permanently makes Write and View return ErrBufferSealed while Read
+	// continues to succeed.
+	buf.Seal()
+	st.sealed = true
+
+	if err := buf.Write(func([]byte) error {
+		t.Fatalf("Write(%d) invoked callback after Seal", n)
+		return nil
+	}); !errors.Is(err, gusset.ErrBufferSealed) {
+		t.Fatalf("Write(%d) after Seal = %v, want ErrBufferSealed", n, err)
+	}
+	if err := buf.View(func([]byte) error {
+		t.Fatalf("View(%d) invoked callback after Seal", n)
+		return nil
+	}); !errors.Is(err, gusset.ErrBufferSealed) {
+		t.Fatalf("View(%d) after Seal = %v, want ErrBufferSealed", n, err)
+	}
+	if err := buf.Read(func(p []byte) error {
+		if len(p) != n {
+			t.Fatalf("Read(%d) after Seal saw %d byte slice", n, len(p))
+		}
+		if n > 0 {
+			if p[n-1] != 0xC3 {
+				t.Fatalf("Read(%d) after Seal: last byte = %#x, want 0xC3", n, p[n-1])
+			}
+			if n > 1 && p[0] != 0x3C {
+				t.Fatalf("Read(%d) after Seal: first byte = %#x, want 0x3C", n, p[0])
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Read(%d) after Seal failed: %v", n, err)
+	}
+	st.readAfterSeal = true
+
+	if err := buf.Free(); err != nil {
+		t.Fatalf("Free(%d) failed: %v", n, err)
+	}
+	// R4/I1: after Free the slice must not be handed back out, and Read/Write/View
+	// must refuse without invoking callbacks.
+	if got := buf.Bytes(); got != nil {
+		t.Fatalf("Bytes() returned %d bytes after Free; freed Rust memory must not be reachable", len(got))
+	}
+	if err := buf.Read(func([]byte) error {
+		t.Fatalf("Read(%d) invoked callback after Free", n)
+		return nil
+	}); err == nil {
+		t.Fatalf("Read(%d) after Free succeeded; want error", n)
+	}
+	if err := buf.Write(func([]byte) error {
+		t.Fatalf("Write(%d) invoked callback after Free", n)
+		return nil
+	}); err == nil {
+		t.Fatalf("Write(%d) after Free succeeded; want error", n)
+	}
+	if err := buf.View(func([]byte) error {
+		t.Fatalf("View(%d) invoked callback after Free", n)
+		return nil
+	}); err == nil {
+		t.Fatalf("View(%d) after Free succeeded; want error", n)
+	}
+	st.freedRefusals = true
+
+	// Free is idempotent by design: `freed.Swap(true)` returns before reaching
+	// Rust, so `defer buf.Free()` alongside an explicit Free is safe rather
+	// than a double free. The invariant is that the second call is a no-op —
+	// it must neither error nor release the same buffer id twice.
+	if err := buf.Free(); err != nil {
+		t.Fatalf("second Free(%d) returned %v; Free must be idempotent so that "+
+			"defer-plus-explicit-Free is safe", n, err)
+	}
+	if got := buf.Bytes(); got != nil {
+		t.Fatalf("Bytes() returned %d bytes after a second Free", len(got))
+	}
+	return st
+}
+
 // FuzzBufferLifecycle fuzzes the Rust-owned buffer path (I1, R4, R16).
 //
 // Lengths come from the fuzzer, so this covers zero, one, and allocations either
 // side of the alignment and inline thresholds. Every buffer must be freed by the
-// allocator that made it, and a slice must not outlive its Buffer.
+// allocator that made it, and safe accessors (Write, Read, View, Seal) must
+// enforce sealing and post-Free refusals alongside deprecated Bytes().
 func FuzzBufferLifecycle(f *testing.F) {
 	f.Add(uint32(0))
 	f.Add(uint32(1))
@@ -388,53 +561,28 @@ func FuzzBufferLifecycle(f *testing.F) {
 		// Bound the request: the fuzzer will happily ask for 4 GiB, and an OOM
 		// kill proves nothing about Gusset.
 		n := int(size % (1 << 20))
-
-		buf, err := h.NewBuffer(n)
-		if err != nil {
-			// A refusal is a valid outcome (zero length is rejected by design);
-			// it just must not be a panic or a poisoned handle.
-			if errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned) {
-				t.Fatalf("NewBuffer(%d) panicked or poisoned: %v", n, err)
-			}
-			return
-		}
-
-		b := buf.Bytes()
-		if len(b) != n {
-			t.Fatalf("NewBuffer(%d) returned a %d byte slice", n, len(b))
-		}
-		if n > 0 {
-			// Touch both ends: a wrong length or a short allocation shows up here
-			// under the race detector and ASan rather than as silent corruption.
-			// n == 1 aliases the two ends onto one byte, so the last write wins and
-			// checking for 0xA5 there would fail against correct code.
-			b[0] = 0xA5
-			b[n-1] = 0x5A
-			if b[n-1] != 0x5A {
-				t.Fatalf("buffer of %d bytes did not retain the write at its last byte", n)
-			}
-			if n > 1 && b[0] != 0xA5 {
-				t.Fatalf("buffer of %d bytes did not retain the write at its first byte", n)
-			}
-		}
-
-		if err := buf.Free(); err != nil {
-			t.Fatalf("Free(%d) failed: %v", n, err)
-		}
-		// R4/I1: after Free the slice must not be handed back out.
-		if got := buf.Bytes(); got != nil {
-			t.Fatalf("Bytes() returned %d bytes after Free; freed Rust memory must not be reachable", len(got))
-		}
-		// Free is idempotent by design: `freed.Swap(true)` returns before reaching
-		// Rust, so `defer buf.Free()` alongside an explicit Free is safe rather
-		// than a double free. The invariant is that the second call is a no-op —
-		// it must neither error nor release the same buffer id twice.
-		if err := buf.Free(); err != nil {
-			t.Fatalf("second Free(%d) returned %v; Free must be idempotent so that "+
-				"defer-plus-explicit-Free is safe", n, err)
-		}
-		if got := buf.Bytes(); got != nil {
-			t.Fatalf("Bytes() returned %d bytes after a second Free", len(got))
-		}
+		exerciseBufferLifecycle(t, h, n)
 	})
+}
+
+func TestBufferLifecycle_SealViewReadWrite(t *testing.T) {
+	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	for _, n := range []int{0, 1, 63, 64, 65, 4096} {
+		st := exerciseBufferLifecycle(t, h, n)
+		if n == 0 {
+			if st.wrote || st.sealed {
+				t.Fatalf("size 0 unexpectedly allocated and ran lifecycle: %+v", st)
+			}
+			continue
+		}
+		if !st.wrote || !st.readBeforeSeal || !st.viewed || !st.bytesChecked ||
+			!st.sealed || !st.readAfterSeal || !st.freedRefusals {
+			t.Fatalf("size %d did not exercise full safe buffer lifecycle: %+v", n, st)
+		}
+	}
 }

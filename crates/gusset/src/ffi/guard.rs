@@ -412,6 +412,13 @@ pub(crate) fn clear_panic_location() {
     let _ = PANIC_LOCATIONS.take_raw(thread::current().id());
 }
 
+/// Puts back a location taken with [`take_panic_location`], replacing any that
+/// is recorded now, for a panic about to be re-raised with `resume_unwind`
+/// (which runs no hook) or still in flight.
+pub(crate) fn restore_panic_location(location: PanicLocation) {
+    PANIC_LOCATIONS.record(thread::current().id(), location.file, location.line);
+}
+
 fn intern_file_string_guarded(file: &str) -> &'static str {
     match catch_unwind(AssertUnwindSafe(|| intern_file_string(file))) {
         Ok(interned) => interned,

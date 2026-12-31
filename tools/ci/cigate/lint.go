@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
 	"go/build/constraint"
 	"go/parser"
 	"go/token"
@@ -171,6 +172,16 @@ func buildLintConfig(rootFlag, versionsFlag string, stdout, stderr io.Writer) (*
 	if _, err := os.Stat(filepath.Join(toolRoot, "tools", "gussetvet", "main.go")); err != nil {
 		if _, err2 := os.Stat(filepath.Join(root, "tools", "gussetvet", "main.go")); err2 == nil {
 			toolRoot = root
+		} else {
+			for d := cwd; ; d = filepath.Dir(d) {
+				if _, err3 := os.Stat(filepath.Join(d, "tools", "gussetvet", "main.go")); err3 == nil {
+					toolRoot = d
+					break
+				}
+				if filepath.Dir(d) == d {
+					break
+				}
+			}
 		}
 	}
 
@@ -428,10 +439,12 @@ func discoverModuleBuildTags(root, modDir string, allModules []string) (moduleTa
 		if !belongsToModule(f, modDir, allModules) {
 			continue
 		}
-		tags, err := extractFileBuildTags(filepath.Join(root, filepath.FromSlash(f)))
-		if err != nil {
+		expr, err := extractFileBuildExpr(filepath.Join(root, filepath.FromSlash(f)))
+		if err != nil || expr == nil {
 			continue
 		}
+		var tags []string
+		collectConstraintTags(expr, &tags)
 		for _, tag := range tags {
 			switch {
 			// race, msan and asan are set by the toolchain flag of the same
@@ -452,6 +465,13 @@ func discoverModuleBuildTags(root, modDir string, allModules []string) (moduleTa
 				osFiles[tag] = append(osFiles[tag], f)
 			default:
 				customSet[tag] = true
+			}
+		}
+		// A file gated on `a && b` is in neither the -tags a nor the -tags b
+		// build, so the combination needs a run of its own.
+		for _, set := range constraintTagSets(expr, false) {
+			if len(set) > 1 && !slices.ContainsFunc(set, isToolchainTag) {
+				customSet[strings.Join(set, ",")] = true
 			}
 		}
 	}
@@ -485,13 +505,14 @@ func belongsToModule(relFile, modDir string, allModules []string) bool {
 	return true
 }
 
-func extractFileBuildTags(absPath string) ([]string, error) {
+// extractFileBuildExpr returns the //go:build expression of a Go file, or nil
+// when it has none.
+func extractFileBuildExpr(absPath string) (constraint.Expr, error) {
 	f, err := os.Open(absPath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	var tags []string
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -501,12 +522,12 @@ func extractFileBuildTags(absPath string) ([]string, error) {
 		if constraint.IsGoBuild(line) {
 			expr, err := constraint.Parse(line)
 			if err != nil {
-				continue
+				return nil, fmt.Errorf("%s: %w", absPath, err)
 			}
-			collectConstraintTags(expr, &tags)
+			return expr, nil
 		}
 	}
-	return tags, sc.Err()
+	return nil, sc.Err()
 }
 
 func collectConstraintTags(expr constraint.Expr, out *[]string) {
@@ -675,6 +696,37 @@ var modernizeAnalyzers = []string{
 	"-forvar", "-slicesbackward", "-stringscutprefix", "-slicescontains", "-mapsloop",
 }
 
+// gussetvetVetFlags returns the go vet -vettool=gussetvet analyzer flags for
+// mod. It enables the GateAnalyzers set (R4, R5, R6/R16) and omits R1 so
+// non-shim caller packages without exports.txt do not fail. Phase-0 seed
+// benchmarks under bench/seed/ intentionally include unannotated cgo calls
+// (for example bench/seed/esc comparing plain vs #cgo noescape), so they run
+// R4 and R6 without R5.
+func gussetvetVetFlags(mod string) []string {
+	if mod == "bench/seed" || strings.HasPrefix(mod, "bench/seed/") {
+		return []string{"-gussetr4", "-gussetr6"}
+	}
+	return []string{"-gussetr4", "-gussetr5", "-gussetr6"}
+}
+
+func (c *lintConfig) buildGussetvet() (string, func(), error) {
+	gussetvetPkg := filepath.Join(c.toolRoot, "tools", "gussetvet")
+	tmpDir, err := os.MkdirTemp("", "cigate-gussetvet-*")
+	if err != nil {
+		return "", nil, err
+	}
+	binName := "gussetvet"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(tmpDir, binName)
+	if err := c.runCmd(c.root, c.env, "go", "-C", gussetvetPkg, "build", "-o", binPath, "."); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, err
+	}
+	return binPath, func() { _ = os.RemoveAll(tmpDir) }, nil
+}
+
 func (c *lintConfig) stepGoVet() error {
 	mods, err := discoverGoModules(c.root)
 	if err != nil {
@@ -689,6 +741,13 @@ func (c *lintConfig) stepGoVet() error {
 		fmt.Fprintln(c.stderr, "go tool -n fix failed; the modernize analyzers did not run")
 		failed = true
 	}
+	gussetvetBin, cleanupGussetvet, err := c.buildGussetvet()
+	if err != nil {
+		fmt.Fprintf(c.stderr, "building gussetvet failed; gussetvet vettool analyzers did not run: %v\n", err)
+		failed = true
+	} else {
+		defer cleanupGussetvet()
+	}
 	for _, mod := range mods {
 		modAbs := filepath.Join(c.root, filepath.FromSlash(mod))
 		fmt.Fprintf(c.stdout, "  go vet [%s] (default)\n", mod)
@@ -698,6 +757,14 @@ func (c *lintConfig) stepGoVet() error {
 		if fixTool != "" {
 			fmt.Fprintf(c.stdout, "  go vet [%s] (modernize analyzers)\n", mod)
 			args := append([]string{"vet", "-vettool=" + fixTool}, modernizeAnalyzers...)
+			if err := c.runCmd(modAbs, c.env, "go", append(args, "./...")...); err != nil {
+				failed = true
+			}
+		}
+		if gussetvetBin != "" {
+			flags := gussetvetVetFlags(mod)
+			fmt.Fprintf(c.stdout, "  go vet [%s] (gussetvet)\n", mod)
+			args := append([]string{"vet", "-vettool=" + gussetvetBin}, flags...)
 			if err := c.runCmd(modAbs, c.env, "go", append(args, "./...")...); err != nil {
 				failed = true
 			}
@@ -712,12 +779,28 @@ func (c *lintConfig) stepGoVet() error {
 			if err := c.runCmd(modAbs, c.env, "go", "vet", "-tags", tag, "./..."); err != nil {
 				failed = true
 			}
+			if gussetvetBin != "" {
+				flags := gussetvetVetFlags(mod)
+				fmt.Fprintf(c.stdout, "  go vet [%s] (gussetvet -tags %s)\n", mod, tag)
+				args := append([]string{"vet", "-vettool=" + gussetvetBin, "-tags", tag}, flags...)
+				if err := c.runCmd(modAbs, c.env, "go", append(args, "./...")...); err != nil {
+					failed = true
+				}
+			}
 		}
 		for _, exp := range tags.experimentTags {
 			fmt.Fprintf(c.stdout, "  go vet [%s] (GOEXPERIMENT=%s)\n", mod, exp)
 			expEnv := setEnv(c.env, "GOEXPERIMENT", exp)
 			if err := c.runCmd(modAbs, expEnv, "go", "vet", "./..."); err != nil {
 				failed = true
+			}
+			if gussetvetBin != "" {
+				flags := gussetvetVetFlags(mod)
+				fmt.Fprintf(c.stdout, "  go vet [%s] (gussetvet GOEXPERIMENT=%s)\n", mod, exp)
+				args := append([]string{"vet", "-vettool=" + gussetvetBin}, flags...)
+				if err := c.runCmd(modAbs, expEnv, "go", append(args, "./...")...); err != nil {
+					failed = true
+				}
 			}
 		}
 		for _, osTag := range tags.osTags {
@@ -864,7 +947,12 @@ func (c *lintConfig) stepGussetvet() error {
 	failed := false
 	for _, dir := range exportDirs {
 		absDir := filepath.Join(c.root, filepath.FromSlash(dir))
-		defaultCgo, taggedCgo := discoverCgoShimTags(absDir)
+		defaultCgo, taggedCgo, err := discoverCgoShimTags(absDir)
+		if err != nil {
+			fmt.Fprintf(c.stderr, "  gussetvet [%s]: finding build tags: %v\n", dir, err)
+			failed = true
+			continue
+		}
 		if defaultCgo || len(taggedCgo) == 0 {
 			fmt.Fprintf(c.stdout, "  gussetvet [%s] (default)\n", dir)
 			if err := runGussetvet(absDir); err != nil {
@@ -920,61 +1008,136 @@ func nestedModulesWithoutShim(mods, exportDirs []string) []string {
 	return out
 }
 
-// discoverCgoShimTags inspects non-test .go files in dir that import "C" and
-// reports whether any are compiled with default tags plus any custom build tags
-// gating cgo files or #cgo directives in dir.
-func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string) {
+// discoverCgoShimTags inspects the non-test .go files of dir that import "C"
+// and reports whether any are compiled with default tags, plus every custom tag
+// set (comma-separated, as -tags takes it) that a file or a #cgo directive is
+// gated on. It does not descend: gussetvet judges only the directory it is
+// given, so a tag from elsewhere would add a run that checks nothing new.
+func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return true, nil
+		return false, nil, err
 	}
 	tagSet := map[string]bool{}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
 			continue
 		}
-		p := filepath.Join(dir, e.Name())
-		data, err := os.ReadFile(p)
-		if err != nil || !bytes.Contains(data, []byte(`import "C"`)) {
+		path := filepath.Join(dir, e.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return false, nil, err
+		}
+		importsC, err := goFileImportsC(path, data)
+		if err != nil {
+			return false, nil, err
+		}
+		if !importsC {
 			continue
 		}
-		tags, _ := extractFileBuildTags(p)
-		var fileCustom []string
-		ignored := false
-		for _, t := range tags {
-			if t == "ignore" {
-				ignored = true
-				break
-			}
-			if t == "cgo" || t == "unix" || knownGOOS[t] || knownGOARCH[t] || goReleaseTagRe.MatchString(t) {
-				continue
-			}
-			fileCustom = append(fileCustom, t)
+		expr, err := extractFileBuildExpr(path)
+		if err != nil {
+			return false, nil, err
 		}
-		if ignored {
-			continue
+		fileSets := [][]string{nil}
+		if expr != nil {
+			fileSets = constraintTagSets(expr, false)
 		}
-		if len(fileCustom) == 0 {
-			hasDefault = true
-		} else {
-			for _, t := range fileCustom {
-				tagSet[t] = true
+		directiveSets := extractCgoDirectiveTagSets(data)
+		for _, fileSet := range fileSets {
+			if len(fileSet) == 0 {
+				hasDefault = true
+			} else {
+				tagSet[strings.Join(fileSet, ",")] = true
 			}
-		}
-		for _, t := range extractCgoDirectiveTags(data) {
-			if t == "ignore" || t == "cgo" || t == "unix" || knownGOOS[t] || knownGOARCH[t] || goReleaseTagRe.MatchString(t) {
-				continue
+			for _, directiveSet := range directiveSets {
+				tagSet[strings.Join(mergeTagSets(fileSet, directiveSet), ",")] = true
 			}
-			tagSet[t] = true
 		}
 	}
-	return hasDefault, sortedKeys(tagSet)
+	return hasDefault, sortedKeys(tagSet), nil
 }
 
-// extractCgoDirectiveTags extracts build tags referenced in `#cgo <constraint> <key>:`
-// directive lines (for example `#cgo gusset_pkgconfig pkg-config: gusset`).
-func extractCgoDirectiveTags(data []byte) []string {
-	var tags []string
+func goFileImportsC(filename string, data []byte) (bool, error) {
+	file, err := parser.ParseFile(token.NewFileSet(), filename, data, parser.ImportsOnly)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(file.Imports, func(imp *ast.ImportSpec) bool {
+		return imp.Path.Value == `"C"`
+	}), nil
+}
+
+// isStandardBuildTag reports a tag that the target platform or Go release sets,
+// so a run never has to pass it with -tags.
+func isStandardBuildTag(tag string) bool {
+	return tag == "cgo" || tag == "unix" || knownGOOS[tag] || knownGOARCH[tag] || goReleaseTagRe.MatchString(tag)
+}
+
+// isToolchainTag reports a tag that only a go command flag or GOEXPERIMENT may
+// set. gussetvet, which only reads files, can still select on one with -tags.
+func isToolchainTag(tag string) bool {
+	return tag == "race" || tag == "msan" || tag == "asan" || strings.HasPrefix(tag, "goexperiment.")
+}
+
+// constraintTagSets returns the sets of custom tags that satisfy expr, or its
+// negation. Standard tags are taken as satisfied. An empty set means the
+// default build satisfies it; no set at all means nothing does (`ignore`).
+func constraintTagSets(expr constraint.Expr, negated bool) [][]string {
+	either := func(x, y constraint.Expr) [][]string {
+		return dedupTagSets(append(constraintTagSets(x, negated), constraintTagSets(y, negated)...))
+	}
+	both := func(x, y constraint.Expr) [][]string {
+		var out [][]string
+		right := constraintTagSets(y, negated)
+		for _, l := range constraintTagSets(x, negated) {
+			for _, r := range right {
+				out = append(out, mergeTagSets(l, r))
+			}
+		}
+		return dedupTagSets(out)
+	}
+	switch e := expr.(type) {
+	case *constraint.TagExpr:
+		switch {
+		case negated || isStandardBuildTag(e.Tag):
+			return [][]string{nil}
+		case e.Tag == "ignore":
+			return nil
+		}
+		return [][]string{{e.Tag}}
+	case *constraint.NotExpr:
+		return constraintTagSets(e.X, !negated)
+	case *constraint.AndExpr:
+		if negated {
+			return either(e.X, e.Y)
+		}
+		return both(e.X, e.Y)
+	case *constraint.OrExpr:
+		if negated {
+			return both(e.X, e.Y)
+		}
+		return either(e.X, e.Y)
+	}
+	return [][]string{nil}
+}
+
+func mergeTagSets(a, b []string) []string {
+	out := slices.Concat(a, b)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func dedupTagSets(sets [][]string) [][]string {
+	slices.SortFunc(sets, slices.Compare)
+	return slices.CompactFunc(sets, slices.Equal)
+}
+
+// extractCgoDirectiveTagSets extracts custom build-tag conjunctions referenced
+// in `#cgo <constraint> <key>:` directive lines (for example
+// `#cgo gusset_pkgconfig pkg-config: gusset` or `#cgo linux,feat_a,feat_b LDFLAGS: -lfoo`).
+func extractCgoDirectiveTagSets(data []byte) [][]string {
+	var sets [][]string
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -997,15 +1160,28 @@ func extractCgoDirectiveTags(data []byte) []string {
 			continue
 		}
 		for _, expr := range fields[:colonIdx] {
+			clauseSet := map[string]bool{}
+			ignored := false
 			for _, part := range strings.Split(expr, ",") {
-				tag := strings.TrimPrefix(strings.TrimSpace(part), "!")
-				if tag != "" {
-					tags = append(tags, tag)
+				p := strings.TrimSpace(part)
+				if p == "" || strings.HasPrefix(p, "!") {
+					continue
 				}
+				if p == "ignore" {
+					ignored = true
+					break
+				}
+				if isStandardBuildTag(p) {
+					continue
+				}
+				clauseSet[p] = true
+			}
+			if !ignored && len(clauseSet) > 0 {
+				sets = append(sets, sortedKeys(clauseSet))
 			}
 		}
 	}
-	return tags
+	return dedupTagSets(sets)
 }
 
 func (c *lintConfig) stepStaticcheck() error {

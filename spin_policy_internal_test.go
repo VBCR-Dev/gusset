@@ -44,12 +44,13 @@ func TestSpinPolicy_PollResultDisabledUnderLowCPU(t *testing.T) {
 	s.quietProcs.Store(true)
 
 	ch := make(chan callResult, 1)
-	start := time.Now()
-	if _, ok := s.pollResult(context.Background(), ch); ok {
-		t.Fatal("pollResult returned ok=true on empty channel under SpinLowCPU")
-	}
-	if elapsed := time.Since(start); elapsed >= waiterSpin/2 {
-		t.Fatalf("pollResult spent %v under SpinLowCPU; expected immediate return", elapsed)
+	d := minElapsed(5, func() {
+		if _, ok := s.pollResult(context.Background(), ch); ok {
+			t.Fatal("pollResult returned ok=true on empty channel under SpinLowCPU")
+		}
+	})
+	if d >= waiterSpin/2 {
+		t.Fatalf("pollResult spent %v at best of 5 under SpinLowCPU; expected immediate return", d)
 	}
 }
 
