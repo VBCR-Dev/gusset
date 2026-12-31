@@ -55,10 +55,15 @@ type CallStats struct {
 	// Rust worker into the ring slot (valid when TelemetryAvailable is true).
 	OutcomeFlags uint32
 
+	// SpillDuration is the time spent allocating and copying a temporary
+	// Rust buffer before submission for spilled Call/CallBytes inputs above
+	// MaxInlineBytes (0 for inline, CallBuffer, and Submit calls).
+	SpillDuration time.Duration
 	// SemWait is the time the submitter waited to be admitted: for a free
 	// worker, and under WithMaxUncollected for results to be collected.
 	SemWait time.Duration
-	// TotalDuration is the end-to-end Go-side duration from submit start to
+	// TotalDuration is the end-to-end Go-side duration from call start
+	// (including pre-submit spill allocation and copy when spilled) to
 	// completion delivery.
 	TotalDuration time.Duration
 

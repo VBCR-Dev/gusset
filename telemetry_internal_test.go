@@ -329,3 +329,369 @@ func TestTelemetry_ObserverPanicDoesNotKillDrainPipe(t *testing.T) {
 		t.Fatalf("observer invoked %d times, want 3", got)
 	}
 }
+
+func TestTelemetry_SerialInFlightIsZeroAndInlineSpillDurationIsZero(t *testing.T) {
+	obsCh := make(chan CallStats, 64)
+	h, err := Open(
+		WithPoolSize(2),
+		WithDiagnosticEngine(),
+		WithCallObserver(func(st CallStats) {
+			obsCh <- st
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	waitObs := func() CallStats {
+		t.Helper()
+		select {
+		case st := <-obsCh:
+			return st
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for CallStats observation")
+			return CallStats{}
+		}
+	}
+
+	ctx := context.Background()
+	for i := range 20 {
+		out, err := h.Call(ctx, []byte{0, byte(i)})
+		if err != nil || len(out) != 2 || out[1] != byte(i) {
+			t.Fatalf("Call %d: out=%v err=%v", i, out, err)
+		}
+		st := waitObs()
+		if st.InFlight != 0 {
+			t.Fatalf("serial Call %d: InFlight = %d, want 0", i, st.InFlight)
+		}
+		if st.SpillDuration != 0 {
+			t.Fatalf("serial inline Call %d: SpillDuration = %v, want 0", i, st.SpillDuration)
+		}
+	}
+
+	// Verify CallBuffer and Submit also report SpillDuration == 0.
+	inBuf, err := h.NewBuffer(64 << 10)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	defer inBuf.Free()
+	inBuf.Bytes()[0] = 0
+	outBuf, err := h.CallBuffer(ctx, inBuf)
+	if err != nil {
+		t.Fatalf("CallBuffer: %v", err)
+	}
+	defer outBuf.Free()
+	st := waitObs()
+	if st.InFlight != 0 {
+		t.Fatalf("serial CallBuffer: InFlight = %d, want 0", st.InFlight)
+	}
+	if st.SpillDuration != 0 {
+		t.Fatalf("CallBuffer: SpillDuration = %v, want 0", st.SpillDuration)
+	}
+
+	tk, err := h.Submit(ctx, []byte{0, 7})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	st = waitObs()
+	if st.InFlight != 0 {
+		t.Fatalf("serial Submit: InFlight = %d, want 0", st.InFlight)
+	}
+	if st.SpillDuration != 0 {
+		t.Fatalf("Submit: SpillDuration = %v, want 0", st.SpillDuration)
+	}
+	if _, err := h.Wait(ctx, tk); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+
+	h.state.mu.Lock()
+	pc := h.state.pendingCollect
+	h.state.mu.Unlock()
+	if pc != 0 {
+		t.Fatalf("pendingCollect = %d after all collections, want 0", pc)
+	}
+}
+
+func TestTelemetry_SpillDurationAndTotalDurationOnCallBytes(t *testing.T) {
+	obsCh := make(chan CallStats, 16)
+	h, err := Open(
+		WithPoolSize(2),
+		WithDiagnosticEngine(),
+		WithCallObserver(func(st CallStats) {
+			obsCh <- st
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	waitObs := func() CallStats {
+		t.Helper()
+		select {
+		case st := <-obsCh:
+			return st
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for CallStats observation")
+			return CallStats{}
+		}
+	}
+
+	ctx := context.Background()
+	for _, size := range []int{64 << 10, 1 << 20, 4 << 20} {
+		in := make([]byte, size)
+		in[0] = 0 // diagnostic echo
+		in[size-1] = 0x5A
+
+		out, err := h.CallBytes(ctx, in)
+		if err != nil {
+			t.Fatalf("CallBytes(%d): %v", size, err)
+		}
+		if len(out) != size || out[size-1] != 0x5A {
+			t.Fatalf("CallBytes(%d): len=%d last=%#x", size, len(out), out[len(out)-1])
+		}
+
+		st := waitObs()
+		if st.InFlight != 0 {
+			t.Fatalf("CallBytes(%d): InFlight = %d, want 0", size, st.InFlight)
+		}
+		if st.SpillDuration <= 0 {
+			t.Fatalf("CallBytes(%d): SpillDuration = %v, want > 0", size, st.SpillDuration)
+		}
+		if st.TotalDuration < st.SpillDuration+st.SemWait {
+			t.Fatalf("CallBytes(%d): TotalDuration (%v) < SpillDuration (%v) + SemWait (%v)",
+				size, st.TotalDuration, st.SpillDuration, st.SemWait)
+		}
+	}
+}
+
+func TestTelemetry_PendingCollectBackToBackAndConcurrent(t *testing.T) {
+	obsCh := make(chan CallStats, 16)
+	h, err := Open(
+		WithPoolSize(2),
+		WithDiagnosticEngine(),
+		WithCallObserver(func(st CallStats) {
+			obsCh <- st
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	s := h.state
+	const t1, t2 uint64 = 1_000_001, 1_000_002
+	ch1 := make(chan callResult, 1)
+	ch2 := make(chan callResult, 1)
+
+	// Simulate two concurrent waited calls finishing back to back before
+	// either waiter runs collectLocked.
+	s.sem <- struct{}{}
+	s.sem <- struct{}{}
+	now := time.Now()
+	s.mu.Lock()
+	s.semTickets[t1] = struct{}{}
+	s.semTickets[t2] = struct{}{}
+	s.pending[t1] = ch1
+	s.pending[t2] = ch2
+	s.callTimings[t1] = callTiming{start: now}
+	s.callTimings[t2] = callTiming{start: now}
+	s.mu.Unlock()
+
+	s.deliver(t1, callResult{data: []byte{1}}, 0, slotTelemetry{}, false)
+	st1 := <-obsCh
+	if st1.InFlight != 1 {
+		t.Fatalf("first back-to-back completion: InFlight = %d, want 1", st1.InFlight)
+	}
+
+	s.deliver(t2, callResult{data: []byte{2}}, 0, slotTelemetry{}, false)
+	st2 := <-obsCh
+	if st2.InFlight != 0 {
+		t.Fatalf("second back-to-back completion: InFlight = %d, want 0", st2.InFlight)
+	}
+
+	s.mu.Lock()
+	if s.pendingCollect != 2 {
+		s.mu.Unlock()
+		t.Fatalf("pendingCollect = %d before collection, want 2", s.pendingCollect)
+	}
+	s.collectLocked(t1)
+	if s.pendingCollect != 1 {
+		s.mu.Unlock()
+		t.Fatalf("pendingCollect = %d after collecting t1, want 1", s.pendingCollect)
+	}
+	s.collectLocked(t2)
+	if s.pendingCollect != 0 {
+		s.mu.Unlock()
+		t.Fatalf("pendingCollect = %d after collecting t2, want 0", s.pendingCollect)
+	}
+	s.mu.Unlock()
+
+	// Concurrent live load across multiple goroutines (mixing inline and spilled
+	// calls) under -race: InFlight must never reach poolSize, and pendingCollect
+	// must settle back to 0.
+	const poolSize = 4
+	const workers = 8
+	const callsPerWorker = 25
+	var maxObservedInFlight atomic.Int64
+	var observedCount atomic.Int64
+
+	h2, err := Open(
+		WithPoolSize(poolSize),
+		WithDiagnosticEngine(),
+		WithCallObserver(func(st CallStats) {
+			observedCount.Add(1)
+			for {
+				cur := maxObservedInFlight.Load()
+				if int64(st.InFlight) <= cur {
+					break
+				}
+				if maxObservedInFlight.CompareAndSwap(cur, int64(st.InFlight)) {
+					break
+				}
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Open h2: %v", err)
+	}
+	defer h2.Close()
+
+	spillPayload := make([]byte, 8<<10)
+	spillPayload[0] = 0
+	var wg sync.WaitGroup
+	ctx := context.Background()
+	for g := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range callsPerWorker {
+				var err error
+				if (id+i)%4 == 0 {
+					_, err = h2.CallBytes(ctx, spillPayload)
+				} else {
+					_, err = h2.Call(ctx, []byte{0, byte(i)})
+				}
+				if err != nil {
+					t.Errorf("worker %d call %d: %v", id, i, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	wantObs := int64(workers * callsPerWorker)
+	for deadline := time.Now().Add(5 * time.Second); observedCount.Load() < wantObs && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	if got := observedCount.Load(); got != wantObs {
+		t.Fatalf("observed %d calls, want %d", got, wantObs)
+	}
+	if got := maxObservedInFlight.Load(); got >= poolSize {
+		t.Fatalf("max observed InFlight = %d, want < poolSize (%d)", got, poolSize)
+	}
+	h2.state.mu.Lock()
+	pc := h2.state.pendingCollect
+	h2.state.mu.Unlock()
+	if pc != 0 {
+		t.Fatalf("h2 pendingCollect = %d after drain, want 0", pc)
+	}
+}
+
+func TestTelemetry_PendingObserveReportsZeroInFlightAndSpillDuration(t *testing.T) {
+	obsCh := make(chan CallStats, 8)
+	h, err := Open(
+		WithPoolSize(2),
+		WithDiagnosticEngine(),
+		WithCallObserver(func(st CallStats) {
+			obsCh <- st
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	waitObs := func() CallStats {
+		t.Helper()
+		select {
+		case st := <-obsCh:
+			return st
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for CallStats observation")
+			return CallStats{}
+		}
+	}
+
+	ctx := context.Background()
+	// Warm up one call to learn the current monotonic ticket counter.
+	if _, err := h.Call(ctx, []byte{0, 1}); err != nil {
+		t.Fatalf("warm-up Call: %v", err)
+	}
+	warmObs := waitObs()
+	nextTicket := warmObs.Ticket + 1
+
+	s := h.state
+	in := make([]byte, 64<<10)
+	in[0] = 0 // diagnostic echo
+
+	// Perform the exact callSpill allocation + copy timing before submitPrepared.
+	if !s.enterCgo() {
+		t.Fatal("enterCgo failed on open handle")
+	}
+	callStart := time.Now()
+	bufID, slice, err := bufAllocFn(s.ptr, len(in))
+	if err != nil {
+		s.cgoMu.RUnlock()
+		t.Fatalf("bufAllocFn: %v", err)
+	}
+	copy(slice, in)
+	s.cgoMu.RUnlock()
+	spillDur := time.Since(callStart)
+	if spillDur <= 0 {
+		t.Fatalf("expected spillDur > 0, got %v", spillDur)
+	}
+
+	// Simulate the fast-worker race: deliver runs for nextTicket while its
+	// permit is in s.sem, before submitPrepared inserts into semTickets or
+	// callTimings.
+	s.sem <- struct{}{}
+	s.deliver(nextTicket, callResult{data: []byte{0}}, 0, slotTelemetry{available: true}, false)
+	<-s.sem
+
+	s.mu.Lock()
+	pending, ok := s.pendingObserve[nextTicket]
+	s.mu.Unlock()
+	if !ok {
+		t.Fatalf("expected pendingObserve entry for ticket %d", nextTicket)
+	}
+	if pending.stats.InFlight != 0 {
+		t.Fatalf("pendingObserve InFlight = %d, want 0", pending.stats.InFlight)
+	}
+
+	// Now run submitPrepared with the spill timing; it matches pendingObserve
+	// and invokes the observer with SpillDuration and TotalDuration populated.
+	gotTicket, _, _, _, _, err := s.submitPrepared(ctx, nil, bufID, nil, &callTiming{start: callStart, spillDur: spillDur}, false)
+	if err != nil {
+		t.Fatalf("submitPrepared: %v", err)
+	}
+	if gotTicket != nextTicket {
+		t.Fatalf("submitPrepared ticket = %d, want %d", gotTicket, nextTicket)
+	}
+
+	st := waitObs()
+	if st.Ticket != nextTicket {
+		t.Fatalf("observed ticket = %d, want %d", st.Ticket, nextTicket)
+	}
+	if st.InFlight != 0 {
+		t.Fatalf("pendingObserve delivered InFlight = %d, want 0", st.InFlight)
+	}
+	if st.SpillDuration != spillDur {
+		t.Fatalf("pendingObserve SpillDuration = %v, want %v", st.SpillDuration, spillDur)
+	}
+	if st.TotalDuration < st.SpillDuration {
+		t.Fatalf("pendingObserve TotalDuration (%v) < SpillDuration (%v)", st.TotalDuration, st.SpillDuration)
+	}
+}
