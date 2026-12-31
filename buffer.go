@@ -17,27 +17,42 @@ import (
 // belong in Phase 4 isolation, not in-process posix_memalign.
 const MaxBufferBytes = 1 << 30
 
+// Buffer.access bit layout:
+//   - bit 63:      sealed (set permanently on first Submit/CallBuffer; blocks View)
+//   - bits 32..62: activeWriters (incremented by View/Write when inFlight == 0)
+//   - bits 0..31:  inFlight (incremented by submitPrepared across ffi.Submit until ticket registration)
+const (
+	bufferSealedBit          uint64 = 1 << 63
+	bufferActiveWritersShift        = 32
+	bufferActiveWriterOne    uint64 = 1 << bufferActiveWritersShift
+	bufferActiveWritersMask  uint64 = ((uint64(1) << 31) - 1) << bufferActiveWritersShift
+	bufferInFlightOne        uint64 = 1
+	bufferInFlightMask       uint64 = (uint64(1) << 32) - 1
+)
+
 // Buffer wraps a 64-byte aligned buffer (R16): Rust-owned memory (ID is
 // non-zero), or, for a WaitBuffer or CallBuffer result of 4 KiB or less that
 // the engine returned as bytes, Go memory (ID is 0).
 type Buffer struct {
-	// mu covers freed and data together. Free writes both; Bytes reads both.
-	// An atomic on freed alone still races the slice header: Bytes can load
-	// freed==false and then read data while Free nils it.
-	mu    sync.Mutex
-	id    uint64
-	state *handleState
-	data  []byte
-	freed atomic.Bool
-	// sealed stops View. Submit sets it before the engine answers, so it is
-	// also set after a refused Submit.
-	sealed atomic.Bool
-	// inFlight guards the brief window between entering ffi.Submit and
-	// publishing the ticket in handleState.inFlightIDs. Placed after freed so
-	// it fits in the existing alignment padding without growing Buffer.
-	inFlight atomic.Int32
+	// mu covers freed, readOnly, and Rust data together. Free writes both;
+	// Bytes reads both. An atomic on freed alone still races the slice header:
+	// Bytes can load freed==false and then read data while Free nils it.
+	mu sync.Mutex
+	id uint64
+	// trackID is the handle-local key stored in handleState.inFlightIDs for
+	// Go-backed (id == 0) buffers. It carries the high bit (1<<63) so it is
+	// disjoint from Rust buffer IDs (< 1<<62) and is never passed to Rust.
+	trackID uint64
+	state   *handleState
+	data    []byte
+	// access packs sealed (bit 63), activeWriters (bits 32..62), and inFlight
+	// submit window count (bits 0..31) into one lock-free atomic word so
+	// submitPrepared synchronizes against Buffer.View and Buffer.Write without
+	// locking mu (which would cause *Buffer to escape on Submit).
+	access atomic.Uint64
+	freed  atomic.Bool
 	// readOnly is set by an explicit Seal only, and stops Write as well as
-	// View. Guarded by mu; it fits in the same padding.
+	// View. Guarded by mu.
 	readOnly bool
 	cleanup  runtime.Cleanup
 	// owner keeps the Handle reachable for as long as this Buffer is. The
@@ -56,6 +71,10 @@ type Buffer struct {
 // caller-allocated buffers would exceed WithBufferBudget.
 var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
 
+// ErrBufferBusy is returned by Handle.Submit and Handle.CallBuffer when a
+// Buffer.Write or Buffer.View callback is currently active on the buffer.
+var ErrBufferBusy = errors.New("gusset: buffer is currently being written")
+
 // ErrBufferSealed is returned by Buffer.Write once Buffer.Seal has been called,
 // and by Buffer.View once Buffer.Seal has been called or the buffer has been
 // submitted. Submitting alone does not make Write return it.
@@ -64,6 +83,68 @@ var ErrBufferSealed = errors.New("gusset: buffer is sealed and cannot be mutated
 // ErrBufferInFlight is returned by Buffer.Write when a job submitted with this
 // buffer as input is still in flight.
 var ErrBufferInFlight = errors.New("gusset: buffer has an in-flight job")
+
+func (b *Buffer) trackingID() uint64 {
+	if b == nil {
+		return 0
+	}
+	if b.id != 0 {
+		return b.id
+	}
+	return b.trackID
+}
+
+func (b *Buffer) isSealed() bool {
+	return b.access.Load()&bufferSealedBit != 0
+}
+
+func (b *Buffer) hasActiveWriter() bool {
+	return b.access.Load()&bufferActiveWritersMask != 0
+}
+
+// beginSubmit atomically sets the sealed bit and increments the in-flight
+// submit count if no Buffer.View or Buffer.Write callback is currently active.
+func (b *Buffer) beginSubmit() bool {
+	for {
+		cur := b.access.Load()
+		if cur&bufferActiveWritersMask != 0 {
+			return false
+		}
+		if cur&bufferInFlightMask == bufferInFlightMask {
+			return false
+		}
+		next := (cur | bufferSealedBit) + bufferInFlightOne
+		if b.access.CompareAndSwap(cur, next) {
+			return true
+		}
+	}
+}
+
+func (b *Buffer) endSubmit() {
+	b.access.Add(^uint64(bufferInFlightOne - 1))
+}
+
+func (b *Buffer) acquireActiveWriter(requireUnsealed bool) error {
+	for {
+		cur := b.access.Load()
+		if requireUnsealed && cur&bufferSealedBit != 0 {
+			return ErrBufferSealed
+		}
+		if cur&bufferInFlightMask != 0 {
+			return ErrBufferInFlight
+		}
+		if cur&bufferActiveWritersMask == bufferActiveWritersMask {
+			return ErrBufferBusy
+		}
+		if b.access.CompareAndSwap(cur, cur+bufferActiveWriterOne) {
+			return nil
+		}
+	}
+}
+
+func (b *Buffer) releaseActiveWriter() {
+	b.access.Add(^uint64(bufferActiveWriterOne - 1))
+}
 
 type bufferCleanupInfo struct {
 	state *handleState
@@ -180,8 +261,13 @@ func newBufferFromRaw(s *handleState, id uint64, slice []byte) *Buffer {
 }
 
 func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Buffer {
+	var trackID uint64
+	if id == 0 && s != nil {
+		trackID = s.nextSyntheticBufID()
+	}
 	buf := &Buffer{
 		id:       id,
+		trackID:  trackID,
 		state:    s,
 		data:     slice,
 		budgeted: charge,
@@ -212,7 +298,7 @@ func newHeapBuffer(s *handleState, data []byte) *Buffer {
 	}
 	view := backing[off : off+len(data) : off+len(data)]
 	copy(view, data)
-	return &Buffer{state: s, data: view}
+	return &Buffer{state: s, trackID: s.nextSyntheticBufID(), data: view}
 }
 
 // adoptHeapBuffer is newHeapBuffer without the copy when data can serve as the
@@ -233,7 +319,7 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 	n := len(data)
 	//gosree:unsafe inspect slice backing address for 64-byte alignment; pointer is never dereferenced or retained
 	if n > 0 && uintptr(unsafe.Pointer(unsafe.SliceData(data)))%heapBufferAlign == 0 {
-		return &Buffer{state: s, data: data[:n:n]}
+		return &Buffer{state: s, trackID: s.nextSyntheticBufID(), data: data[:n:n]}
 	}
 	return newHeapBuffer(s, data)
 }
@@ -382,9 +468,13 @@ func (b *Buffer) View(fn func([]byte) error) error {
 	if b.freed.Load() {
 		return errors.New("gusset: buffer is freed")
 	}
-	if b.readOnly || b.sealed.Load() {
+	if b.readOnly {
 		return ErrBufferSealed
 	}
+	if err := b.acquireActiveWriter(true); err != nil {
+		return err
+	}
+	defer b.releaseActiveWriter()
 	return fn(b.data)
 }
 
@@ -464,7 +554,15 @@ func (b *Buffer) Write(fn func([]byte) error) error {
 	if b.readOnly {
 		return ErrBufferSealed
 	}
-	if b.inFlight.Load() > 0 || (b.id != 0 && b.state.isBufInFlight(b.id)) {
+	if err := b.acquireActiveWriter(false); err != nil {
+		return err
+	}
+	defer b.releaseActiveWriter()
+	// Check handleState.inFlightIDs after publishing activeWriters so any
+	// submitPrepared that decremented b.access's inFlight count before our CAS
+	// has already registered its ticket in inFlightIDs, and no new submission
+	// can start while activeWriters > 0.
+	if trackID := b.trackingID(); trackID != 0 && b.state.isBufInFlight(trackID) {
 		return ErrBufferInFlight
 	}
 	defer runtime.KeepAlive(b)
