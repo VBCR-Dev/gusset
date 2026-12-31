@@ -390,9 +390,6 @@ func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel
 	if !waited {
 		inFlight--
 	}
-	if inFlight < 0 {
-		inFlight = 0
-	}
 	stats := CallStats{
 		Ticket:             ticket,
 		Err:                callErr,

@@ -744,7 +744,12 @@ func TestTelemetry_InFlightReturnsToZeroOnEveryPath(t *testing.T) {
 		h, err := Open(append([]Option{
 			WithPoolSize(4),
 			WithDiagnosticEngine(),
-			WithCallObserver(func(st CallStats) { obsCh <- st }),
+			WithCallObserver(func(st CallStats) {
+				if st.InFlight < 0 || st.InFlight > 3 {
+					t.Errorf("InFlight = %d with a pool of 4, want 0 to 3", st.InFlight)
+				}
+				obsCh <- st
+			}),
 		}, opts...)...)
 		if err != nil {
 			t.Fatalf("Open: %v", err)
