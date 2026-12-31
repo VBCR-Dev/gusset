@@ -90,7 +90,8 @@ type CallStats struct {
 	Uncollected int
 	Abandoned   int
 	BufBytes int64
-	Poisoned bool
+	ResultBufBytes int64
+	Poisoned       bool
 }
 type Error = ffi.Error
 type Handle struct {

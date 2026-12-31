@@ -10,6 +10,7 @@
 - **`WithTraceExtractor` supplies trace and span ids from a context without a tracing dependency.** Calls whose ids it supplies are marked unsampled, whatever carrier the context holds. To send the sampled bit, have it return false and use a `TraceFlagsCarrier`.
 - **`LogDrainer` (`NewLogDrainer`) forwards the Rust log to a `slog.Handler`.**
 - **`LogDrainer.FlushContext` and `CloseContext` take a context, and `WithMaxDrainBytes` and `WithMaxDrainRounds` bound what one call drains (`log_drainer.go`, I3).** By default a flush or a close now makes one read of up to 64 KiB, the whole log ring, instead of repeating until the ring is empty. The byte limit is soft, so a record is never split. A handler may flush or close the drainer that is running it.
+- **`CallStats.ResultBufBytes` reports the bytes of Rust-backed `WaitBuffer` and `CallBuffer` results not yet freed, and a ring completion of 81 to 4096 bytes carries its length, so the reader copies it once instead of twice (`internal/ffi/gusset.h`, `drain.go`).** The length is word 1 of a bare ticket in a ring slot and only a hint; bare tickets in the pipe stay one word. `BufBytes` and `WithBufferBudget` are unchanged.
 - **TLA+ models of ring wake tokens, submit backpressure and handle poisoning run in CI with the Kani proofs (`make check-formal`).**
 
 ### ABI version 3

@@ -351,6 +351,7 @@ const (
 	InlineResultMax             = int(C.GUSSET_INLINE_RESULT_MAX)
 	InlineRecordMax             = int(C.GUSSET_INLINE_RECORD_MAX)
 	RingRecordMax               = int(C.GUSSET_RING_RECORD_MAX)
+	MaxInlineInput              = int(C.GUSSET_MAX_INLINE_INPUT)
 	InlineCancelExplicit uint64 = C.GUSSET_INLINE_CANCEL_EXPLICIT
 	InlineCancelDeadline uint64 = C.GUSSET_INLINE_CANCEL_DEADLINE
 	InlineCancelShutdown uint64 = C.GUSSET_INLINE_CANCEL_SHUTDOWN
@@ -726,20 +727,27 @@ func (r *Ring) SetTelemetryForTest(idx uint64, t SlotTelemetry) {
 // Record is one decoded completion record, from a ring slot or the pipe. Data
 // aliases the reader's buffer and holds the result, or the message when IsErr.
 // For an inline cancel sentinel, CancelTag is non-zero and Data is nil.
+// For a non-inline ring completion of an 81..=4096 byte Ok result, TakeLen
+// carries the payload byte length hint so drainPipe can allocate an exact-sized
+// destination slice for TakeCopy; pipe-only records and other outcomes leave
+// TakeLen == 0.
 type Record struct {
 	Ticket     uint64
 	Data       []byte
 	DomainCode uint32
 	CancelTag  uint64
+	TakeLen    int
 	Inline     bool
 	IsErr      bool
 }
 
-// DecodeRecordHeader reads a record's two header words (word1 is meaningless,
-// and may be 0, for a bare ticket) and returns the record without its data, and
-// the data's length. It refuses a length over InlineResultMax and an error flag
-// on a bare ticket, which Rust never writes. What ticket 0 means is the
-// caller's to say: bare, it is a wake token on the pipe of a ring reader.
+// DecodeRecordHeader reads a record's two header words (for a bare ticket,
+// word1 is 0 on the pipe and may hold an optional payload length hint in
+// 1..=MaxInlineInput on the completion ring) and returns the record without its
+// data, and the data's length. It refuses an inline length over InlineResultMax
+// and an error flag on a bare ticket, which Rust never writes. What ticket 0
+// means is the caller's to say: bare, it is a wake token on the pipe of a ring
+// reader.
 func DecodeRecordHeader(word0, word1 uint64) (Record, int, error) {
 	rec := Record{
 		Ticket: word0 &^ (InlineRecordFlag | InlineErrorFlag),
@@ -749,6 +757,9 @@ func DecodeRecordHeader(word0, word1 uint64) (Record, int, error) {
 	if !rec.Inline {
 		if rec.IsErr {
 			return Record{}, 0, errCorruptBareError
+		}
+		if word1 > 0 && word1 <= uint64(MaxInlineInput) {
+			rec.TakeLen = int(word1)
 		}
 		return rec, 0, nil
 	}
@@ -773,10 +784,7 @@ func (r *Ring) Pop(head, mask uint64, dst []byte) (Record, error) {
 	slot := r.slot(head, mask)
 	src := unsafe.Add(slot, RingSlotOffRecord)
 	word0 := atomic.LoadUint64((*uint64)(src))
-	var word1 uint64
-	if word0&InlineRecordFlag != 0 {
-		word1 = atomic.LoadUint64((*uint64)(unsafe.Add(src, 8)))
-	}
+	word1 := atomic.LoadUint64((*uint64)(unsafe.Add(src, 8)))
 	rec, n, err := DecodeRecordHeader(word0, word1)
 	if err != nil {
 		return Record{}, err

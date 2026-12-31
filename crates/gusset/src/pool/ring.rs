@@ -88,9 +88,10 @@ pub struct SlotTelemetry {
     pub outcome_flags: u32,
 }
 
-/// One slot. `words` holds a completion record exactly as the pipe protocol
-/// would carry it: `[ticket | INLINE_RECORD_FLAG][len][data padded to 8]`, or a
-/// bare ticket in word 0.
+/// One slot. `words` holds an inline record exactly as the pipe protocol would
+/// carry it, `[ticket | INLINE_RECORD_FLAG][len][data padded to 8]`, or a bare
+/// ticket in word 0 with a length hint in word 1, 0 when there is none (see
+/// `GussetRing` in `gusset.h`).
 #[repr(C, align(128))]
 pub struct Slot {
     /// Sequence number synchronizing producer and consumer.
@@ -104,7 +105,7 @@ pub struct Slot {
     pub worker_id: AtomicU32,
     /// See [`SlotTelemetry::outcome_flags`].
     pub outcome_flags: AtomicU32,
-    /// Completion record words in the pipe protocol format.
+    /// Completion record words, as described above.
     pub words: [AtomicU64; RECORD_WORDS],
 }
 

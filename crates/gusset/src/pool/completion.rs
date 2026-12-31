@@ -324,12 +324,25 @@ impl Handle {
             }
             _ => None,
         };
-        let (len, stored) = if let Some(len) = inline_len {
+        let (len, ring_len, stored) = if let Some(len) = inline_len {
             if let Some(ref mut t) = telemetry {
                 t.outcome_flags |= ring::TELEMETRY_OUTCOME_INLINE;
             }
-            (len, Some(result))
+            (len, len, Some(result))
         } else {
+            // For non-inline JobResult::Ok of 81..=4096 bytes published to the
+            // ring, carry the payload byte length in word 1 so the Go reader
+            // can allocate one exact-sized slice for gusset_take copy-out. Always publish 16 bytes to the ring
+            // (word 1 = 0 otherwise) so reused slots never expose a stale hint,
+            // while keeping pipe-only and overflow records as 8-byte tickets.
+            let take_len = match &result {
+                JobResult::Ok(data)
+                    if data.len() > INLINE_RESULT_MAX && data.len() <= super::MAX_INLINE_INPUT =>
+                {
+                    data.len() as u64
+                }
+                _ => 0,
+            };
             lock_recover(&self.results).insert(
                 ticket,
                 StoredResult {
@@ -338,7 +351,8 @@ impl Handle {
                 },
             );
             record[..8].copy_from_slice(&ticket.to_ne_bytes());
-            (8, None)
+            record[8..16].copy_from_slice(&take_len.to_ne_bytes());
+            (8, 16, None)
         };
         let Some(r) = ring else {
             if self.publish_completion(ticket, &record[..len], log_ctx) {
@@ -346,7 +360,7 @@ impl Handle {
             }
             return;
         };
-        if r.try_publish(&record[..len], telemetry) {
+        if r.try_publish(&record[..ring_len], telemetry) {
             published.store(true, Ordering::Release);
             if r.take_waiter() {
                 // Ticket 0 is never issued: the reader drops it as a wake.

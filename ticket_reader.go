@@ -143,7 +143,8 @@ func isInlineCancelTag(n uint64) bool {
 // (GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_INLINE_ERROR), the result bytes,
 // error message (which alias the reader's buffers and are valid only until the
 // following call), or a non-zero CancelTag. A bare ticket's outcome is
-// collected with gusset_take.
+// collected with gusset_take; when read from the completion ring, TakeLen may
+// carry the stored payload length hint (81..=4096) for exact-sized copy-out.
 func (tr *ticketReader) next() (ffi.Record, error) {
 	if !tr.ring.Attached() {
 		return tr.nextPipe()

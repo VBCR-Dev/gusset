@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1021,4 +1022,116 @@ func TestTelemetry_ReaderExitKeepsUncollectedCount(t *testing.T) {
 		checkCollectAccounting(t, s, "after a collect")
 	}
 	waitTelemetryIdle(t, s, "after both collect")
+}
+
+func TestTelemetry_ResultBufBytesTracksLiveRustResultBuffersSeparatelyFromBufBytes(t *testing.T) {
+	obsCh := make(chan CallStats, 16)
+	h, err := Open(
+		WithPoolSize(2),
+		WithDiagnosticEngine(),
+		WithBufferBudget(8192),
+		WithCallObserver(func(st CallStats) {
+			obsCh <- st
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	waitObs := func() CallStats {
+		t.Helper()
+		select {
+		case st := <-obsCh:
+			return st
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for CallStats observation")
+			return CallStats{}
+		}
+	}
+
+	ctx := context.Background()
+	const resultSize = MaxInlineBytes + 1 // 4097B -> promoted to Rust-owned Buffer
+
+	// Allocate a caller-owned input buffer (charged to BufBytes).
+	inBuf, err := h.NewBuffer(resultSize)
+	if err != nil {
+		t.Fatalf("NewBuffer(%d): %v", resultSize, err)
+	}
+	defer inBuf.Free()
+	inData := echoInput(resultSize)
+	copy(inBuf.Bytes(), inData)
+
+	// Submit and collect a >4096B WaitBuffer result.
+	tk, err := h.Submit(ctx, inBuf)
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	_ = waitObs() // observation for the large job itself (before WaitBuffer wraps it)
+
+	resBuf, err := h.WaitBuffer(ctx, tk)
+	if err != nil {
+		t.Fatalf("WaitBuffer: %v", err)
+	}
+	if resBuf.ID() == 0 {
+		t.Fatalf("expected Rust-backed result buffer (ID > 0) for %dB result", resultSize)
+	}
+
+	// Trigger a probe call while holding resBuf: ResultBufBytes must reflect
+	// resultSize while BufBytes remains unchanged (only inBuf).
+	if _, err := h.Call(ctx, []byte{0, 1}); err != nil {
+		t.Fatalf("probe Call while holding resBuf: %v", err)
+	}
+	stHeld := waitObs()
+	if stHeld.ResultBufBytes != resultSize {
+		t.Fatalf("ResultBufBytes while holding WaitBuffer = %d, want %d", stHeld.ResultBufBytes, resultSize)
+	}
+	if stHeld.BufBytes != resultSize {
+		t.Fatalf("BufBytes while holding WaitBuffer = %d, want %d (caller input buffer only)", stHeld.BufBytes, resultSize)
+	}
+
+	// Free resBuf and verify ResultBufBytes returns to 0 while BufBytes stays intact.
+	if err := resBuf.Free(); err != nil {
+		t.Fatalf("resBuf.Free: %v", err)
+	}
+	if _, err := h.Call(ctx, []byte{0, 2}); err != nil {
+		t.Fatalf("probe Call after Free: %v", err)
+	}
+	stFreed := waitObs()
+	if stFreed.ResultBufBytes != 0 {
+		t.Fatalf("ResultBufBytes after Free = %d, want 0", stFreed.ResultBufBytes)
+	}
+	if stFreed.BufBytes != resultSize {
+		t.Fatalf("BufBytes after resBuf.Free = %d, want %d", stFreed.BufBytes, resultSize)
+	}
+}
+
+func TestTelemetry_ResultBufBytesReturnsWhenABufferIsForgotten(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	ctx := context.Background()
+	in, err := h.NewBuffer(MaxInlineBytes + 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Free()
+	copy(in.Bytes(), echoInput(MaxInlineBytes+1))
+
+	func() {
+		out, err := h.CallBuffer(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := h.state.resultBufBytes.Load(); got != MaxInlineBytes+1 {
+			t.Fatalf("gauge holds %d bytes, want %d", got, MaxInlineBytes+1)
+		}
+		runtime.KeepAlive(out)
+	}()
+	eventually(t, "the forgotten result to leave the gauge", func() bool {
+		runtime.GC()
+		return h.state.resultBufBytes.Load() == 0
+	})
 }
