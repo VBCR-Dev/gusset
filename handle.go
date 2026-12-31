@@ -150,10 +150,10 @@ type handleState struct {
 	// Nil on unobserved handles, keeping GUSSET_FLAG_TELEMETRY clear.
 	observer func(CallStats)
 	// callTimings, pendingObserve, and pendingCollect are allocated and
-	// accessed only when observer != nil (guarded by mu). pendingCollect
-	// counts waited tickets whose completion was delivered (s.pending[ticket]
-	// transitioned to nil) and whose permit has not yet been returned by
-	// collectLocked.
+	// accessed only when observer != nil (guarded by mu). pendingCollect is
+	// the number of nil entries in pending: calls whose waiter has been sent
+	// its result and has not collected it. It goes up where an entry is set
+	// to nil (deliver, exitDrain) and down in collectLocked, nowhere else.
 	callTimings    map[uint64]callTiming
 	pendingObserve map[uint64]pendingObservation
 	pendingCollect int
@@ -489,9 +489,6 @@ func (s *handleState) finishClose() error {
 	}
 	if s.pendingObserve != nil {
 		clear(s.pendingObserve)
-	}
-	if s.observer != nil {
-		s.pendingCollect = 0
 	}
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)

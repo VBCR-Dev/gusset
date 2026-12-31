@@ -205,6 +205,9 @@ func (s *handleState) exitDrain(err error) {
 	for t, ch := range s.pending {
 		if ch != nil { // nil: already delivered, its waiter is collecting
 			s.pending[t] = nil
+			if s.observer != nil {
+				s.pendingCollect++
+			}
 			ch <- callResult{err: waiterErr}
 		}
 	}
@@ -220,9 +223,6 @@ func (s *handleState) exitDrain(err error) {
 	s.clearAbandonedLocked()
 	clear(s.callTimings)
 	clear(s.pendingObserve)
-	if s.observer != nil {
-		s.pendingCollect = 0
-	}
 	s.mu.Unlock()
 
 	if exit != nil {
@@ -380,13 +380,13 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 // is held. If submitInput has not yet registered this ticket in callTimings,
 // it stashes the observation in pendingObserve for submitInput to invoke.
 //
-// waited is true when deliver already incremented pendingCollect for this
-// ticket (the waited s.pending[ticket] != nil branch); false for abandoned,
-// unwaited s.completed, and fast-worker pendingObserve completions whose
-// completing permit is still in s.sem and not counted in pendingCollect.
+// InFlight is every permit taken, less those of finished calls: the ones a
+// waiter has yet to collect (pendingCollect), the ones whose submitter has yet
+// to register them (pendingObserve), and this ticket's own. waited is true
+// when deliver has already counted this ticket in pendingCollect.
 func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel slotTelemetry, waited bool) (CallStats, bool) {
 	now := time.Now()
-	inFlight := len(s.sem) - s.pendingCollect
+	inFlight := len(s.sem) - s.pendingCollect - len(s.pendingObserve)
 	if !waited {
 		inFlight--
 	}

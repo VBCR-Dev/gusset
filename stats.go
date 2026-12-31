@@ -68,6 +68,10 @@ type CallStats struct {
 	TotalDuration time.Duration
 
 	// Per-handle gauge snapshot taken when the completion is delivered.
+
+	// InFlight is the number of other calls admitted and not yet finished. A
+	// finished call whose result is not collected yet is not counted, nor is
+	// the call being reported.
 	InFlight    int
 	Uncollected int
 	Abandoned   int

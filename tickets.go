@@ -76,7 +76,9 @@ func (s *handleState) passOnUncollected() {
 // parked, to its deadline or forever, on a completion already handed out.
 func (s *handleState) collectLocked(ticket uint64) uint64 {
 	if s.observer != nil {
-		if ch, ok := s.pending[ticket]; ok && ch == nil && s.pendingCollect > 0 {
+		// Only a delivered ticket has a nil entry: one claimed from completed
+		// never had a waiter registered, and was never counted.
+		if ch, ok := s.pending[ticket]; ok && ch == nil {
 			s.pendingCollect--
 		}
 	}

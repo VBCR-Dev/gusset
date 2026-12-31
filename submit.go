@@ -558,11 +558,13 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 			s.callTimings[ticket] = timing
 		}
 	}
-	s.mu.Unlock()
-	s.cgoMu.RUnlock()
 	if releaseNow {
+		// Under mu, with the pendingObserve entry above: the observer's InFlight
+		// must see both or neither. Never blocks, this call holds the permit.
 		<-s.sem
 	}
+	s.mu.Unlock()
+	s.cgoMu.RUnlock()
 	if hasDeferredObs {
 		deferredObs.stats.SpillDuration = timing.spillDur
 		deferredObs.stats.SemWait = timing.semWait

@@ -3,6 +3,7 @@ package gusset
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -694,4 +695,325 @@ func TestTelemetry_PendingObserveReportsZeroInFlightAndSpillDuration(t *testing.
 	if st.TotalDuration < st.SpillDuration {
 		t.Fatalf("pendingObserve TotalDuration (%v) < SpillDuration (%v)", st.TotalDuration, st.SpillDuration)
 	}
+}
+
+// checkCollectAccounting fails unless pendingCollect is exactly the number of
+// delivered tickets whose waiter has not collected.
+func checkCollectAccounting(t *testing.T, s *handleState, when string) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delivered := 0
+	for _, ch := range s.pending {
+		if ch == nil {
+			delivered++
+		}
+	}
+	if s.pendingCollect != delivered {
+		t.Errorf("%s: pendingCollect = %d, want %d (delivered, uncollected tickets)", when, s.pendingCollect, delivered)
+	}
+}
+
+// waitTelemetryIdle fails unless the handle settles with no permit held and
+// every map and count the observer keeps back at zero.
+func waitTelemetryIdle(t *testing.T, s *handleState, when string) {
+	t.Helper()
+	var got string
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		checkCollectAccounting(t, s, when)
+		s.mu.Lock()
+		sem, pc := len(s.sem), s.pendingCollect
+		timings, observe, pending := len(s.callTimings), len(s.pendingObserve), len(s.pending)
+		s.mu.Unlock()
+		if sem == 0 && pc == 0 && timings == 0 && observe == 0 && pending == 0 {
+			return
+		}
+		got = fmt.Sprintf("permits=%d pendingCollect=%d callTimings=%d pendingObserve=%d pending=%d",
+			sem, pc, timings, observe, pending)
+	}
+	t.Fatalf("%s: handle never settled: %s", when, got)
+}
+
+// Every way a ticket can end returns the InFlight accounting to zero: fused
+// calls, Submit with each collector, calls and tickets abandoned at a
+// deadline, Discard before and after completion, then poison and Close.
+func TestTelemetry_InFlightReturnsToZeroOnEveryPath(t *testing.T) {
+	open := func(t *testing.T, opts ...Option) (*Handle, chan CallStats) {
+		t.Helper()
+		obsCh := make(chan CallStats, 4096)
+		h, err := Open(append([]Option{
+			WithPoolSize(4),
+			WithDiagnosticEngine(),
+			WithCallObserver(func(st CallStats) { obsCh <- st }),
+		}, opts...)...)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+		return h, obsCh
+	}
+	// expectZero makes one serial call on an idle handle and reads its gauge.
+	// Reports of earlier calls can still be arriving, so it goes by ticket.
+	expectZero := func(t *testing.T, h *Handle, obsCh chan CallStats, when string) {
+		t.Helper()
+		waitTelemetryIdle(t, h.state, when)
+		tk, err := h.Submit(context.Background(), []byte{0, 1})
+		if err != nil {
+			t.Fatalf("%s: probe Submit: %v", when, err)
+		}
+		if _, err := h.Wait(context.Background(), tk); err != nil {
+			t.Fatalf("%s: probe Wait: %v", when, err)
+		}
+		timeout := time.After(10 * time.Second)
+		for {
+			select {
+			case st := <-obsCh:
+				if st.Ticket != tk {
+					continue
+				}
+				if st.InFlight != 0 {
+					t.Fatalf("%s: InFlight = %d on an idle handle, want 0", when, st.InFlight)
+				}
+			case <-timeout:
+				t.Fatalf("%s: no report for the probe call", when)
+			}
+			break
+		}
+		waitTelemetryIdle(t, h.state, when+" (after probe)")
+	}
+	bg := context.Background()
+	spill := make([]byte, MaxInlineBytes+1)
+	slow := []byte{5, 5} // about 50 ms, stops early when cancelled
+
+	paths := []struct {
+		name string
+		run  func(h *Handle) error
+	}{
+		{"Call", func(h *Handle) error { _, err := h.Call(bg, []byte{0, 1}); return err }},
+		{"Call spilled", func(h *Handle) error { _, err := h.Call(bg, spill); return err }},
+		{"CallBuffer", func(h *Handle) error {
+			in, err := h.NewBuffer(MaxInlineBytes + 1)
+			if err != nil {
+				return err
+			}
+			defer in.Free()
+			in.Bytes()[0] = 0
+			out, err := h.CallBuffer(bg, in)
+			if err == nil {
+				out.Free()
+			}
+			return err
+		}},
+		{"Call engine error", func(h *Handle) error {
+			if _, err := h.Call(ContextWithOpcode(bg, 99999), []byte{0}); err == nil {
+				return errors.New("unregistered opcode succeeded")
+			}
+			return nil
+		}},
+		{"Submit then Wait", func(h *Handle) error {
+			tk, err := h.Submit(bg, []byte{0, 1})
+			if err != nil {
+				return err
+			}
+			_, err = h.Wait(bg, tk)
+			return err
+		}},
+		{"Submit then WaitBuffer", func(h *Handle) error {
+			tk, err := h.Submit(bg, []byte{0, 1})
+			if err != nil {
+				return err
+			}
+			out, err := h.WaitBuffer(bg, tk)
+			if err == nil {
+				out.Free()
+			}
+			return err
+		}},
+		{"Wait on a running job", func(h *Handle) error {
+			tk, err := h.Submit(bg, []byte{5, 1})
+			if err != nil {
+				return err
+			}
+			_, err = h.Wait(bg, tk)
+			return err
+		}},
+		{"Call abandoned at its deadline", func(h *Handle) error {
+			ctx, cancel := context.WithTimeout(bg, 2*time.Millisecond)
+			defer cancel()
+			if _, err := h.Call(ctx, slow); !errors.Is(err, context.DeadlineExceeded) {
+				return fmt.Errorf("got %v, want DeadlineExceeded", err)
+			}
+			return nil
+		}},
+		{"Wait with an ended context", func(h *Handle) error {
+			tk, err := h.Submit(bg, slow)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithCancel(bg)
+			cancel()
+			if _, err := h.Wait(ctx, tk); err != nil && !errors.Is(err, context.Canceled) {
+				return err
+			}
+			return nil
+		}},
+		{"Discard while running", func(h *Handle) error {
+			tk, err := h.Submit(bg, []byte{5, 1})
+			if err != nil {
+				return err
+			}
+			return h.Discard(tk)
+		}},
+		{"Discard after completion", func(h *Handle) error {
+			tk, err := h.Submit(bg, []byte{0, 1})
+			if err != nil {
+				return err
+			}
+			for {
+				h.state.mu.Lock()
+				_, done := h.state.completed[tk]
+				h.state.mu.Unlock()
+				if done {
+					return h.Discard(tk)
+				}
+				time.Sleep(50 * time.Microsecond)
+			}
+		}},
+	}
+
+	for _, p := range paths {
+		t.Run(p.name, func(t *testing.T) {
+			h, obsCh := open(t)
+			for range 3 {
+				if err := p.run(h); err != nil {
+					t.Fatal(err)
+				}
+				expectZero(t, h, obsCh, p.name)
+			}
+		})
+	}
+
+	// All of them at once, where a fast worker also beats its submitter to mu.
+	t.Run("mixed load", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts []Option
+		}{{"ring", nil}, {"pipe", []Option{withPipeOnly()}}} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, obsCh := open(t, tc.opts...)
+				var wg sync.WaitGroup
+				for g := range 8 {
+					wg.Go(func() {
+						for i := range 5 * len(paths) {
+							p := paths[(g+i)%len(paths)]
+							if err := p.run(h); err != nil {
+								t.Errorf("%s: %v", p.name, err)
+							}
+							checkCollectAccounting(t, h.state, p.name)
+						}
+					})
+				}
+				wg.Wait()
+				expectZero(t, h, obsCh, "mixed load")
+			})
+		}
+	})
+
+	for _, end := range []struct {
+		name string
+		run  func(h *Handle)
+	}{
+		{"poison", func(h *Handle) {
+			if _, err := h.Call(bg, []byte{1}); !errors.Is(err, ErrPanic) {
+				t.Errorf("panic Call: %v, want ErrPanic", err)
+			}
+		}},
+		{"close", func(h *Handle) { _ = h.Close() }},
+	} {
+		t.Run(end.name, func(t *testing.T) {
+			h, _ := open(t)
+			var wg sync.WaitGroup
+			for range 3 {
+				wg.Go(func() { _, _ = h.Call(bg, slow) })
+			}
+			for deadline := time.Now().Add(10 * time.Second); len(h.state.sem) < 3 && time.Now().Before(deadline); {
+				time.Sleep(100 * time.Microsecond)
+			}
+			end.run(h)
+			wg.Wait()
+			waitTelemetryIdle(t, h.state, end.name)
+		})
+	}
+}
+
+// A job can finish before its submitter registers the ticket. Until the
+// submitter returns that permit, other calls must not report it as in flight.
+func TestTelemetry_InFlightSkipsFinishedUnregisteredCall(t *testing.T) {
+	obsCh := make(chan CallStats, 4)
+	h, err := Open(WithPoolSize(3), WithDiagnosticEngine(), WithCallObserver(func(st CallStats) { obsCh <- st }))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+	s := h.state
+
+	const fast, waited uint64 = 1_000_001, 1_000_002
+	s.sem <- struct{}{}
+	s.sem <- struct{}{}
+	s.mu.Lock()
+	s.semTickets[waited] = struct{}{}
+	s.pending[waited] = make(chan callResult, 1)
+	s.callTimings[waited] = callTiming{start: time.Now()}
+	s.mu.Unlock()
+
+	s.deliver(fast, callResult{}, 0, slotTelemetry{}, false)
+	s.deliver(waited, callResult{}, 0, slotTelemetry{}, false)
+	if st := <-obsCh; st.Ticket != waited || st.InFlight != 0 {
+		t.Errorf("ticket %d InFlight = %d, want ticket %d with 0: both calls have finished", st.Ticket, st.InFlight, waited)
+	}
+
+	s.mu.Lock()
+	s.collectLocked(waited)
+	delete(s.pendingObserve, fast)
+	delete(s.completed, fast)
+	s.uncollectedCount.Store(0)
+	<-s.sem
+	s.mu.Unlock()
+	waitTelemetryIdle(t, s, "after both are collected")
+}
+
+// The completion reader stopping hands every waiter an error. Those waiters,
+// and any already holding a result, still collect one by one.
+func TestTelemetry_ReaderExitKeepsUncollectedCount(t *testing.T) {
+	h, err := Open(WithPoolSize(2), WithDiagnosticEngine(), WithCallObserver(func(CallStats) {}))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+	s := h.state
+
+	const done, running uint64 = 1_000_001, 1_000_002
+	s.sem <- struct{}{}
+	s.sem <- struct{}{}
+	s.mu.Lock()
+	for _, tk := range []uint64{done, running} {
+		s.semTickets[tk] = struct{}{}
+		s.pending[tk] = make(chan callResult, 1)
+		s.callTimings[tk] = callTiming{start: time.Now()}
+	}
+	s.mu.Unlock()
+	s.deliver(done, callResult{}, 0, slotTelemetry{}, false)
+
+	if err := s.pipe.SetReadDeadline(time.Now()); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	<-s.drainDone
+	checkCollectAccounting(t, s, "after the reader exits")
+	for _, tk := range []uint64{done, running} {
+		s.mu.Lock()
+		s.collectLocked(tk)
+		s.mu.Unlock()
+		checkCollectAccounting(t, s, "after a collect")
+	}
+	waitTelemetryIdle(t, s, "after both collect")
 }
