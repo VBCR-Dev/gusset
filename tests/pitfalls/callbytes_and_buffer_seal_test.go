@@ -495,3 +495,454 @@ func TestPitfall_BufferSealRacesWrite(t *testing.T) {
 		}
 	}
 }
+
+// newTestBufferOfKind creates either an id==0 Go-backed buffer (64 B, via
+// CallBuffer) or an id!=0 Rust-backed buffer (8192 B, via NewBuffer) and
+// verifies its ID matches wantZeroID.
+func newTestBufferOfKind(t *testing.T, h *gusset.Handle, wantZeroID bool) *gusset.Buffer {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if !wantZeroID {
+		buf, err := h.NewBuffer(8192)
+		if err != nil {
+			t.Fatalf("NewBuffer(8192) failed: %v", err)
+		}
+		if buf.ID() == 0 {
+			_ = buf.Free()
+			t.Fatalf("expected Rust-backed buffer (id != 0), got 0")
+		}
+		return buf
+	}
+	seed, err := h.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer(64) failed: %v", err)
+	}
+	defer seed.Free()
+	if err := seed.Write(func(dst []byte) error {
+		dst[0] = 0 // mode 0: echo
+		return nil
+	}); err != nil {
+		t.Fatalf("seed.Write failed: %v", err)
+	}
+	buf, err := h.CallBuffer(ctx, seed)
+	if err != nil {
+		t.Fatalf("CallBuffer(64) failed: %v", err)
+	}
+	if buf.ID() != 0 {
+		_ = buf.Free()
+		t.Fatalf("expected Go-backed buffer (id == 0), got %d", buf.ID())
+	}
+	return buf
+}
+
+func assertUniformPayload(t *testing.T, label string, payload []byte) {
+	t.Helper()
+	if len(payload) < 2 {
+		t.Errorf("%s: short payload len=%d", label, len(payload))
+		return
+	}
+	if payload[0] != 0 {
+		t.Errorf("%s: unexpected mode byte %#x, want 0", label, payload[0])
+		return
+	}
+	want := payload[1]
+	for i := 2; i < len(payload); i++ {
+		if payload[i] != want {
+			t.Errorf("%s: torn payload at index %d: got %#x, want %#x (first=%#x)", label, i, payload[i], want, want)
+			return
+		}
+	}
+}
+
+// TestPitfall_BufferWriteRacesSubmitAndCallBuffer proves that racing
+// Buffer.Write against Handle.Submit and Handle.CallBuffer produces zero torn
+// payloads and zero data races for both Go-backed (id == 0) and Rust-backed
+// (id != 0) buffers.
+func TestPitfall_BufferWriteRacesSubmitAndCallBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wantZeroID bool
+	}{
+		{name: "go_backed_id0", wantZeroID: true},
+		{name: "rust_backed_id_nonzero", wantZeroID: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+			if err != nil {
+				t.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+
+			buf := newTestBufferOfKind(t, h, tc.wantZeroID)
+			defer buf.Free()
+
+			if err := buf.Write(func(dst []byte) error {
+				dst[0] = 0
+				for i := 1; i < len(dst); i++ {
+					dst[i] = 0x11
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("initial Write failed: %v", err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			var stop atomic.Bool
+			var writeOK, writeInFlight atomic.Int64
+			var submitOK, submitBusy atomic.Int64
+			var callBufOK, callBufBusy atomic.Int64
+
+			var writerWG, submitWG sync.WaitGroup
+
+			// Writer goroutine continuously refills the buffer with a uniform generation byte.
+			writerWG.Go(func() {
+				for gen := 1; !stop.Load() && ctx.Err() == nil; gen++ {
+					fill := byte(gen%251 + 1)
+					err := buf.Write(func(dst []byte) error {
+						dst[0] = 0
+						half := len(dst) / 2
+						for i := 1; i < half; i++ {
+							dst[i] = fill
+						}
+						runtime.Gosched()
+						for i := half; i < len(dst); i++ {
+							dst[i] = fill
+						}
+						return nil
+					})
+					switch {
+					case err == nil:
+						n := writeOK.Add(1)
+						// Yield outside Write so concurrent submitters regularly interleave.
+						if n%4 == 0 {
+							time.Sleep(50 * time.Microsecond)
+						} else {
+							runtime.Gosched()
+						}
+					case errors.Is(err, gusset.ErrBufferInFlight):
+						writeInFlight.Add(1)
+						runtime.Gosched()
+					default:
+						t.Errorf("unexpected Write error: %v", err)
+						return
+					}
+				}
+			})
+
+			// Submitter goroutine racing Handle.Submit + Handle.Wait.
+			submitWG.Go(func() {
+				for attempts := 0; (submitOK.Load() < 40 || writeOK.Load() < 10) && ctx.Err() == nil; attempts++ {
+					ticket, err := h.Submit(ctx, buf)
+					if err != nil {
+						if errors.Is(err, gusset.ErrBufferBusy) {
+							submitBusy.Add(1)
+							runtime.Gosched()
+							continue
+						}
+						t.Errorf("attempt %d: unexpected Submit error: %v", attempts, err)
+						return
+					}
+					out, err := h.Wait(ctx, ticket)
+					if err != nil {
+						t.Errorf("attempt %d: Wait failed: %v", attempts, err)
+						return
+					}
+					assertUniformPayload(t, "Submit+Wait", out)
+					if n := submitOK.Add(1); n >= 40 || n%8 == 0 {
+						// Periodically leave an idle window outside in-flight jobs so
+						// Buffer.Write is not starved on low-core runners.
+						time.Sleep(100 * time.Microsecond)
+					}
+				}
+			})
+
+			// Submitter goroutine racing Handle.CallBuffer.
+			submitWG.Go(func() {
+				for attempts := 0; (callBufOK.Load() < 40 || writeOK.Load() < 10) && ctx.Err() == nil; attempts++ {
+					outBuf, err := h.CallBuffer(ctx, buf)
+					if err != nil {
+						if errors.Is(err, gusset.ErrBufferBusy) {
+							callBufBusy.Add(1)
+							runtime.Gosched()
+							continue
+						}
+						t.Errorf("attempt %d: unexpected CallBuffer error: %v", attempts, err)
+						return
+					}
+					if err := outBuf.Read(func(src []byte) error {
+						assertUniformPayload(t, "CallBuffer", src)
+						return nil
+					}); err != nil {
+						t.Errorf("attempt %d: outBuf.Read failed: %v", attempts, err)
+					}
+					_ = outBuf.Free()
+					if n := callBufOK.Add(1); n >= 40 || n%8 == 0 {
+						time.Sleep(100 * time.Microsecond)
+					}
+				}
+			})
+
+			submitWG.Wait()
+			stop.Store(true)
+			writerWG.Wait()
+			if submitOK.Load() == 0 || callBufOK.Load() == 0 || writeOK.Load() == 0 {
+				t.Fatalf("%s: insufficient interleaving: writeOK=%d writeInFlight=%d submitOK=%d submitBusy=%d callBufOK=%d callBufBusy=%d",
+					tc.name, writeOK.Load(), writeInFlight.Load(), submitOK.Load(), submitBusy.Load(), callBufOK.Load(), callBufBusy.Load())
+			}
+			t.Logf("%s: writeOK=%d writeInFlight=%d submitOK=%d submitBusy=%d callBufOK=%d callBufBusy=%d",
+				tc.name, writeOK.Load(), writeInFlight.Load(), submitOK.Load(), submitBusy.Load(), callBufOK.Load(), callBufBusy.Load())
+		})
+	}
+}
+
+// TestPitfall_BufferViewRacesSubmitAndCallBuffer proves that racing
+// Buffer.View against Handle.Submit and Handle.CallBuffer produces zero torn
+// payloads and zero data races for both Go-backed (id == 0) and Rust-backed
+// (id != 0) buffers.
+func TestPitfall_BufferViewRacesSubmitAndCallBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wantZeroID bool
+	}{
+		{name: "go_backed_id0", wantZeroID: true},
+		{name: "rust_backed_id_nonzero", wantZeroID: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+			if err != nil {
+				t.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			for iter := range 60 {
+				buf := newTestBufferOfKind(t, h, tc.wantZeroID)
+				if err := buf.View(func(dst []byte) error {
+					dst[0] = 0
+					for i := 1; i < len(dst); i++ {
+						dst[i] = 0x22
+					}
+					return nil
+				}); err != nil {
+					_ = buf.Free()
+					t.Fatalf("iter %d: initial View failed: %v", iter, err)
+				}
+
+				var start atomic.Bool
+				var wg sync.WaitGroup
+
+				wg.Go(func() {
+					for !start.Load() {
+						runtime.Gosched()
+					}
+					fill := byte(iter%250 + 3)
+					err := buf.View(func(dst []byte) error {
+						dst[0] = 0
+						half := len(dst) / 2
+						for i := 1; i < half; i++ {
+							dst[i] = fill
+						}
+						runtime.Gosched()
+						for i := half; i < len(dst); i++ {
+							dst[i] = fill
+						}
+						return nil
+					})
+					if err != nil && !errors.Is(err, gusset.ErrBufferSealed) {
+						t.Errorf("iter %d: unexpected View error: %v", iter, err)
+					}
+				})
+
+				wg.Go(func() {
+					for !start.Load() {
+						runtime.Gosched()
+					}
+					if iter%2 == 0 {
+						ticket, err := h.Submit(ctx, buf)
+						if err != nil {
+							if !errors.Is(err, gusset.ErrBufferBusy) {
+								t.Errorf("iter %d: unexpected Submit error: %v", iter, err)
+							}
+							return
+						}
+						out, err := h.Wait(ctx, ticket)
+						if err != nil {
+							t.Errorf("iter %d: Wait failed: %v", iter, err)
+							return
+						}
+						assertUniformPayload(t, "View-vs-Submit", out)
+					} else {
+						outBuf, err := h.CallBuffer(ctx, buf)
+						if err != nil {
+							if !errors.Is(err, gusset.ErrBufferBusy) {
+								t.Errorf("iter %d: unexpected CallBuffer error: %v", iter, err)
+							}
+							return
+						}
+						if err := outBuf.Read(func(src []byte) error {
+							assertUniformPayload(t, "View-vs-CallBuffer", src)
+							return nil
+						}); err != nil {
+							t.Errorf("iter %d: outBuf.Read failed: %v", iter, err)
+						}
+						_ = outBuf.Free()
+					}
+				})
+
+				start.Store(true)
+				wg.Wait()
+				_ = buf.Free()
+			}
+		})
+	}
+}
+
+// TestPitfall_HeapBufferInFlightBlocksWrite verifies that a Go-backed (id == 0)
+// buffer tracks in-flight jobs via handle-local synthetic keys so Buffer.Write
+// returns ErrBufferInFlight during a 200 ms diagnostic sleep job, Buffer.Read
+// remains allowed, and Buffer.Write succeeds again after Wait completes.
+func TestPitfall_HeapBufferInFlightBlocksWrite(t *testing.T) {
+	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	buf := newTestBufferOfKind(t, h, true)
+	defer buf.Free()
+
+	// Mode 9 sleeps 200ms (20 * 10ms) without checking cancellation, then echoes the suffix.
+	if err := buf.Write(func(dst []byte) error {
+		dst[0] = 9
+		dst[1] = 20 // 200ms
+		dst[2] = 0  // mode 0 echo
+		dst[3] = 0x5A
+		return nil
+	}); err != nil {
+		t.Fatalf("initial Write failed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ticket, err := h.Submit(ctx, buf)
+	if err != nil {
+		t.Fatalf("Submit(id==0) failed: %v", err)
+	}
+
+	// While in flight: Write must return ErrBufferInFlight without invoking fn.
+	writeCalled := atomic.Bool{}
+	if err := buf.Write(func([]byte) error {
+		writeCalled.Store(true)
+		return nil
+	}); !errors.Is(err, gusset.ErrBufferInFlight) {
+		t.Fatalf("Write on in-flight id==0 buffer = %v, want ErrBufferInFlight", err)
+	}
+	if writeCalled.Load() {
+		t.Fatal("Write callback was invoked while id==0 buffer was in flight")
+	}
+
+	// While in flight: Read must still be allowed.
+	var magic byte
+	if err := buf.Read(func(src []byte) error {
+		magic = src[3]
+		return nil
+	}); err != nil {
+		t.Fatalf("Read on in-flight id==0 buffer failed: %v", err)
+	}
+	if magic != 0x5A {
+		t.Fatalf("Read on in-flight id==0 buffer got %#x, want 0x5A", magic)
+	}
+
+	if _, err := h.Wait(ctx, ticket); err != nil {
+		t.Fatalf("Wait failed: %v", err)
+	}
+
+	// After completion: Write must succeed immediately.
+	if err := buf.Write(func(dst []byte) error {
+		dst[0] = 0
+		dst[3] = 0xA5
+		return nil
+	}); err != nil {
+		t.Fatalf("Write after Wait on id==0 buffer failed: %v", err)
+	}
+}
+
+// TestPitfall_ReentrantSubmitInsideBufferCallbackReturnsBusy proves that
+// calling Handle.Submit or Handle.CallBuffer on a buffer from inside its own
+// Buffer.Write or Buffer.View callback fails fast with ErrBufferBusy without
+// blocking or deadlocking.
+func TestPitfall_ReentrantSubmitInsideBufferCallbackReturnsBusy(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wantZeroID bool
+	}{
+		{name: "go_backed_id0", wantZeroID: true},
+		{name: "rust_backed_id_nonzero", wantZeroID: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
+			if err != nil {
+				t.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			// 1. Inside Buffer.View: Submit and CallBuffer return ErrBufferBusy
+			//    and do not seal the buffer.
+			bufView := newTestBufferOfKind(t, h, tc.wantZeroID)
+			defer bufView.Free()
+			if err := bufView.View(func(dst []byte) error {
+				dst[0] = 0
+				if _, err := h.Submit(ctx, bufView); !errors.Is(err, gusset.ErrBufferBusy) {
+					t.Errorf("re-entrant Submit inside View = %v, want ErrBufferBusy", err)
+				}
+				if _, err := h.CallBuffer(ctx, bufView); !errors.Is(err, gusset.ErrBufferBusy) {
+					t.Errorf("re-entrant CallBuffer inside View = %v, want ErrBufferBusy", err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("View failed: %v", err)
+			}
+			// Rejected Submit/CallBuffer must not have sealed bufView.
+			if err := bufView.View(func(dst []byte) error {
+				dst[1] = 0x77
+				return nil
+			}); err != nil {
+				t.Fatalf("View after rejected re-entrant Submit failed: %v", err)
+			}
+
+			// 2. Inside Buffer.Write: Submit and CallBuffer return ErrBufferBusy.
+			bufWrite := newTestBufferOfKind(t, h, tc.wantZeroID)
+			defer bufWrite.Free()
+			if err := bufWrite.Write(func(dst []byte) error {
+				dst[0] = 0
+				if _, err := h.Submit(ctx, bufWrite); !errors.Is(err, gusset.ErrBufferBusy) {
+					t.Errorf("re-entrant Submit inside Write = %v, want ErrBufferBusy", err)
+				}
+				if _, err := h.CallBuffer(ctx, bufWrite); !errors.Is(err, gusset.ErrBufferBusy) {
+					t.Errorf("re-entrant CallBuffer inside Write = %v, want ErrBufferBusy", err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("Write failed: %v", err)
+			}
+
+			// After Write returns, normal Submit + Wait succeeds.
+			ticket, err := h.Submit(ctx, bufWrite)
+			if err != nil {
+				t.Fatalf("Submit after Write failed: %v", err)
+			}
+			if _, err := h.Wait(ctx, ticket); err != nil {
+				t.Fatalf("Wait after Write failed: %v", err)
+			}
+		})
+	}
+}
