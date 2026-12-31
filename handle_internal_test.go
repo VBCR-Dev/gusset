@@ -1307,3 +1307,188 @@ func TestWaitInternalFastPathSkipsCancelWhenResultReady(t *testing.T) {
 		}
 	})
 }
+
+func TestCallAtMaxUncollectedCeiling(t *testing.T) {
+	t.Run("maxUncollected backpressure still blocks with ErrTooManyUncollected", func(t *testing.T) {
+		h, err := Open(WithPoolSize(2), WithMaxUncollected(1), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		tk, err := h.Submit(context.Background(), []byte{0})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		discardTestWait(t, h.state, "uncollected completion stored", func() bool {
+			return len(h.state.completed) == 1 && len(h.state.sem) == 0
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if _, err := h.Call(ctx, []byte{0}); !errors.Is(err, ErrTooManyUncollected) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Call at maxUncollected ceiling = %v, want ErrTooManyUncollected + DeadlineExceeded", err)
+		}
+
+		// Collecting the uncollected ticket must allow Call to proceed immediately.
+		if _, err := h.Wait(context.Background(), tk); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		if _, err := h.Call(context.Background(), []byte{0}); err != nil {
+			t.Fatalf("Call after collecting uncollected ticket = %v, want nil", err)
+		}
+	})
+}
+
+// A synchronous call registers its waiter in the critical section that records
+// its ticket (submitPreparedAndWait). While only Call is in use, a live ticket
+// therefore always has a pending entry. With separate critical sections the
+// sampler below sees tickets that nobody waits on yet.
+func TestCallRegistersWaiterWithTicket(t *testing.T) {
+	h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	s := h.state
+
+	const callers, calls = 4, 5000
+	errs := make(chan error, callers)
+	for range callers {
+		go func() {
+			for range calls {
+				if _, err := h.Call(context.Background(), []byte{0}); err != nil {
+					errs <- err
+					return
+				}
+			}
+			errs <- nil
+		}()
+	}
+	unregistered := 0
+	for finished := 0; finished < callers; {
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Errorf("Call: %v", err)
+			}
+			finished++
+		default:
+			s.mu.Lock()
+			for ticket := range s.semTickets {
+				if _, ok := s.pending[ticket]; !ok {
+					unregistered++
+				}
+			}
+			s.mu.Unlock()
+			// With one P this loop would otherwise starve the callers.
+			runtime.Gosched()
+		}
+	}
+	if unregistered > 0 {
+		t.Fatalf("saw %d live tickets with no waiter while only Call was running", unregistered)
+	}
+}
+
+// errAfterCtx reports context.Canceled from its nth Err call on, without ever
+// closing Done, so a test can end the context at each check a call makes.
+type errAfterCtx struct {
+	context.Context
+	left int
+}
+
+func (c *errAfterCtx) Err() error {
+	if c.left > 0 {
+		c.left--
+		return nil
+	}
+	return context.Canceled
+}
+
+// Wherever a synchronous call notices that its context ended, including after
+// the job was submitted, the caller gets the context's error and the pool
+// permit comes back once the work stops (I4).
+func TestCallContextEndsAtEachCheckReturnsPermit(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	s := h.state
+
+	abandoned, succeeded := false, false
+	for checks := 0; checks < 32 && !succeeded; checks++ {
+		// Mode 9 sleeps 10 ms, so the job is still running at the last check.
+		_, err := h.Call(&errAfterCtx{Context: context.Background(), left: checks}, []byte{9, 1})
+		switch {
+		case err == nil:
+			succeeded = true
+		case !errors.Is(err, context.Canceled):
+			t.Fatalf("Call ended at check %d = %v, want context.Canceled", checks, err)
+		}
+		s.mu.Lock()
+		if len(s.abandoned) > 0 {
+			abandoned = true
+			if len(s.sem) != 1 {
+				t.Errorf("check %d: abandoned job holds %d permits, want 1", checks, len(s.sem))
+			}
+		}
+		s.mu.Unlock()
+		discardTestWait(t, s, "ticket state drained", func() bool {
+			return len(s.sem) == 0 && len(s.semTickets) == 0 && len(s.pending) == 0 &&
+				len(s.abandoned) == 0 && len(s.completed) == 0
+		})
+	}
+	if !abandoned {
+		t.Error("no check ran after the job was submitted")
+	}
+	if !succeeded {
+		t.Error("Call never succeeded")
+	}
+}
+
+// uncollectedCount decides whether submitPrepared may skip mu, so it must match
+// the completed map after every way a result enters or leaves it.
+func TestUncollectedCountMatchesCompleted(t *testing.T) {
+	h, err := Open(WithPoolSize(2), WithMaxUncollected(8), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	s := h.state
+	check := func(step string, want int) {
+		t.Helper()
+		discardTestWait(t, s, step, func() bool { return len(s.completed) == want })
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if got := int(s.uncollectedCount.Load()); got != len(s.completed) {
+			t.Fatalf("%s: uncollectedCount = %d, completed holds %d", step, got, len(s.completed))
+		}
+	}
+	ctx := context.Background()
+	var tickets [4]uint64
+	for i := range tickets {
+		if tickets[i], err = h.Submit(ctx, []byte{0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("four stored", 4)
+	if _, err := h.Wait(ctx, tickets[0]); err != nil {
+		t.Fatal(err)
+	}
+	check("one waited", 3)
+	if err := h.Discard(tickets[1]); err != nil {
+		t.Fatal(err)
+	}
+	check("one discarded", 2)
+	for range 2000 {
+		if _, err := h.Call(ctx, []byte{0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("after synchronous calls", 2)
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check("closed", 0)
+}

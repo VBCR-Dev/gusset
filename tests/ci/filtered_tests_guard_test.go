@@ -67,10 +67,10 @@ func TestEveryFilteredWorkflowTestUsesCigate(t *testing.T) {
 			t.Error(v)
 		}
 	}
-	// All 12 previously unguarded filtered test steps across matrix.yml (6),
-	// nightly.yml (5), and tip.yml (1) must be wired through cigate test-filtered.
-	if totalCigate < 12 {
-		t.Errorf("found %d `cigate test-filtered` invocations across workflows, want at least 12", totalCigate)
+	// Filtered test steps across workflows (24 existing + 5 nightly Go ASan
+	// FFI suites) must be wired through cigate test-filtered.
+	if totalCigate < 29 {
+		t.Errorf("found %d `cigate test-filtered` invocations across workflows, want at least 29", totalCigate)
 	}
 }
 

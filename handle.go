@@ -131,6 +131,14 @@ type handleState struct {
 	hasInFlightIDs   atomic.Bool
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
+	// uncollectedCount mirrors len(completed) under mu so submitPrepared can
+	// fast-path the maxUncollected check without acquiring mu when no submitter
+	// is parked waiting on uncollectedCh.
+	uncollectedCount atomic.Int32
+	// uncollectedWaiters counts submitters currently parked on maxUncollected
+	// backpressure so admitted submitters only lock mu to pass on wakeups when
+	// waiters exist.
+	uncollectedWaiters atomic.Int32
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
 	// stopCh is closed once as soon as the handle is closed or poisoned, waking

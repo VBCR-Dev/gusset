@@ -40,6 +40,8 @@ func TestCalibratedFromName(t *testing.T) {
 		// the loop took somewhere in [709, 710) µs.
 		{"BenchmarkCrossoverSerial/RawCgo/1000000it-709us", 1000000, 709000, 710000, true},
 		{"BenchmarkCrossoverSerial/Gusset/1000it-708ns", 1000, 708, 709, true},
+		{"BenchmarkCrossoverSerial/Gusset/1000it-1290ns", 1000, 1290, 1291, true},
+		{"BenchmarkCrossoverSerial/Gusset/1450it-1890ns", 1450, 1890, 1891, true},
 		{"BenchmarkCrossoverSerial/RawCgo/noop", 0, 0, 0, false},
 		{"BenchmarkThreadScaling/RawCgo/conc512", 0, 0, 0, false},
 	} {
@@ -47,6 +49,26 @@ func TestCalibratedFromName(t *testing.T) {
 		if ok != tc.wantOK || iters != tc.wantIters || c.lo != tc.wantLo || c.hi != tc.wantHi {
 			t.Errorf("calibratedFromName(%q) = (%d, [%v,%v), %v), want (%d, [%v,%v), %v)",
 				tc.name, iters, c.lo, c.hi, ok, tc.wantIters, tc.wantLo, tc.wantHi, tc.wantOK)
+		}
+	}
+}
+
+func TestHumanDurationFormatsSub10usNanosecondsAndLegacyUs(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"708ns", "708 ns"},
+		{"999ns", "999 ns"},
+		{"1000ns", "1.0 µs"},
+		{"1290ns", "1.3 µs"},
+		{"1890ns", "1.9 µs"},
+		{"9999ns", "10.0 µs"},
+		{"7us", "7 µs"},
+		{"12us", "12 µs"},
+		{"1250us", "1.2 ms"},
+	} {
+		if got := humanDuration(tc.in); got != tc.want {
+			t.Errorf("humanDuration(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
@@ -165,5 +187,44 @@ func TestTransportOrderingAcceptsRealMeasurement(t *testing.T) {
 	works := []workPoint{{iters: 1000000, label: "709 µs"}}
 	if err := checkTransportOrdering(m, works); err != nil {
 		t.Fatalf("real measurement rejected: %v", err)
+	}
+}
+
+// A half-thread median growth used to print as "0 extra OS threads" beside a
+// per-thread figure divided by the unrounded half.
+func TestAddressSpaceSentence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		arms []threadGrowth
+		want string
+	}{
+		{
+			"every arm divides",
+			[]threadGrowth{{"blocking cgo", 226, 14464}, {"Gusset", 10, 643}},
+			"Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by " +
+				"**14.1 GiB** for blocking cgo and **643 MiB** for Gusset, over 226 and 10 extra OS threads — " +
+				"**64 MiB and 64 MiB per thread** respectively.\n",
+		},
+		{
+			"some arms add too few threads",
+			[]threadGrowth{{"blocking cgo", 32, 344}, {"SemCgo", 1, 104}, {"Gusset", 0.5, 68}},
+			"Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by " +
+				"**344 MiB** for blocking cgo, **104 MiB** for SemCgo, and **68 MiB** for Gusset, over 32, 1, and 0.5 " +
+				"extra OS threads respectively — **11 MiB per thread** for blocking cgo. " +
+				"SemCgo and Gusset added too few threads to divide by.\n",
+		},
+		{
+			"no arm divides",
+			[]threadGrowth{{"blocking cgo", 0, 4}, {"Gusset", -1, 2}},
+			"Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by " +
+				"**4 MiB** for blocking cgo and **2 MiB** for Gusset, over 0 and -1 extra OS threads respectively. " +
+				"blocking cgo and Gusset added too few threads to divide by.\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := addressSpaceSentence(32, 2048, tc.arms); got != tc.want {
+				t.Errorf("got  %q\nwant %q", got, tc.want)
+			}
+		})
 	}
 }

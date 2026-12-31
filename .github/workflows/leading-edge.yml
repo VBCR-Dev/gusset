@@ -56,13 +56,33 @@ jobs:
       timeout_minutes: 90
 
   rust-leading-edge:
-    name: Rust ${{ matrix.channel }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Rust ${{ matrix.channel }} (${{ matrix.target.label }})
+    runs-on: ${{ matrix.target.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        target:
+          - os: ubuntu-latest
+            label: ubuntu-latest
+            artifact_suffix: ubuntu-latest
+            rust_target: ''
+            goarch: ''
+          - os: ubuntu-24.04-arm
+            label: ubuntu-24.04-arm
+            artifact_suffix: ubuntu-24.04-arm
+            rust_target: ''
+            goarch: ''
+          - os: macos-latest
+            label: macos-latest, aarch64-apple-darwin
+            artifact_suffix: macos-latest-aarch64
+            rust_target: ''
+            goarch: ''
+          - os: macos-latest
+            label: macos-latest, x86_64-apple-darwin Rosetta
+            artifact_suffix: macos-latest-x86_64
+            rust_target: x86_64-apple-darwin
+            goarch: amd64
         channel: [beta, nightly]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,6 +102,14 @@ jobs:
           toolchain: ${{ matrix.channel }}
           components: llvm-tools, rust-src
 
+      - name: Verify Rosetta and add x86_64-apple-darwin Rust target
+        if: matrix.target.rust_target == 'x86_64-apple-darwin'
+        run: |
+          set -euo pipefail
+          arch -x86_64 /usr/bin/true || { echo "::error::Rosetta is not available"; exit 1; }
+          rustup target add x86_64-apple-darwin
+          rustup target add --toolchain 1.97 x86_64-apple-darwin
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -89,21 +117,37 @@ jobs:
           cache: false
 
       - name: Build Rust static library and stage archive
+        env:
+          TARGET_TRIPLE: ${{ matrix.target.rust_target }}
         run: |
           set -euo pipefail
           rustc --version
+          if [ -n "$TARGET_TRIPLE" ]; then
+            export CARGO_BUILD_TARGET="$TARGET_TRIPLE"
+          fi
           cargo build --locked --release
           go generate ./internal/ffi
 
       - name: Run Rust tests
+        env:
+          TARGET_TRIPLE: ${{ matrix.target.rust_target }}
         run: |
           set -euo pipefail
+          if [ -n "$TARGET_TRIPLE" ]; then
+            export CARGO_BUILD_TARGET="$TARGET_TRIPLE"
+            export CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER="arch -x86_64"
+          fi
           cargo test --locked --workspace
           cargo test --locked --workspace --release
 
       - name: Refuse panic=abort profile overrides (R2)
+        env:
+          TARGET_TRIPLE: ${{ matrix.target.rust_target }}
         run: |
           set -euo pipefail
+          if [ -n "$TARGET_TRIPLE" ]; then
+            export CARGO_BUILD_TARGET="$TARGET_TRIPLE"
+          fi
           if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
             echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
             exit 1
@@ -127,9 +171,11 @@ jobs:
 
       - name: Refuse panic=immediate-abort on nightly (R2)
         if: matrix.channel == 'nightly'
+        env:
+          TARGET_TRIPLE: ${{ matrix.target.rust_target }}
         run: |
           set -euo pipefail
-          HOST_TARGET="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          HOST_TARGET="${TARGET_TRIPLE:-$(rustc -vV | awk '/^host:/ { print $2 }')}"
           if [ -z "$HOST_TARGET" ]; then
             echo "::error::failed to determine host target triple from rustc -vV"
             exit 1
@@ -155,14 +201,27 @@ jobs:
         if: success() || failure()
         env:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
-        run: go test -v -timeout 20m ./...
+          TARGET_GOARCH: ${{ matrix.target.goarch }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TARGET_GOARCH" ]; then
+            CGO_ENABLED=1 GOARCH="$TARGET_GOARCH" go test -v -exec "arch -x86_64" -timeout 20m ./...
+          else
+            go test -v -timeout 20m ./...
+          fi
 
       - name: R14 sealed staticlibs harness
         if: success() || failure()
         env:
           R14_NO_ASAN: 'leading-edge checks beta/nightly without pinned ASan nightly'
+          TARGET_TRIPLE: ${{ matrix.target.rust_target }}
+          TARGET_GOARCH: ${{ matrix.target.goarch }}
         run: |
           set -euo pipefail
+          if [ -n "$TARGET_TRIPLE" ]; then
+            export R14_TARGET="$TARGET_TRIPLE"
+            export GOARCH="$TARGET_GOARCH"
+          fi
           bench/r14/run.sh | tee r14.txt
           if grep '^SKIPPED' r14.txt | grep -vxF "SKIPPED: $R14_NO_ASAN"; then
             echo "::error::an R14 scenario other than ASan skipped"; exit 1
@@ -172,7 +231,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: r14-leading-edge-stderr-${{ matrix.os }}-${{ matrix.channel }}
+          name: r14-leading-edge-stderr-${{ matrix.target.artifact_suffix }}-${{ matrix.channel }}
           path: bench/r14/target/**/*.stderr
           if-no-files-found: ignore
 

@@ -20,9 +20,9 @@
  *     tokensOwed returns to 0 (no permanent drift or readNow spin).
  *)
 
-EXTENDS Naturals
+EXTENDS Integers
 
-CONSTANTS CAPACITY, MAX_JOBS
+CONSTANTS CAPACITY, MAX_JOBS, FAULT_SKIP_TOKENS_OWED_INC
 
 VARIABLES
     jobsRemaining,
@@ -31,13 +31,18 @@ VARIABLES
     failedWakes,
     inFlightWakes,
     pipeTokens,
+    pipeOverflows,
     bufTokens,
+    bufOverflows,
+    overflowCount,
+    overflowSeen,
     tokensOwed,
     pipeBroken,
     readerState
 
 vars == <<jobsRemaining, ringCount, waitingBit, failedWakes, inFlightWakes,
-          pipeTokens, bufTokens, tokensOwed, pipeBroken, readerState>>
+          pipeTokens, pipeOverflows, bufTokens, bufOverflows,
+          overflowCount, overflowSeen, tokensOwed, pipeBroken, readerState>>
 
 ReaderStates == {"Loop", "Announced", "Parked", "AfterPark", "Exited"}
 
@@ -50,22 +55,35 @@ Init ==
     /\ failedWakes = 0
     /\ inFlightWakes = 0
     /\ pipeTokens = 0
+    /\ pipeOverflows = 0
     /\ bufTokens = 0
+    /\ bufOverflows = 0
+    /\ overflowCount = 0
+    /\ overflowSeen = 0
     /\ tokensOwed = 0
     /\ pipeBroken = FALSE
     /\ readerState = "Loop"
 
-(* Worker publishes a completion into the ring and checks Ring::take_waiter(). *)
+(* Worker publishes a completion into the ring and checks Ring::take_waiter().
+   When the ring is full, spills the completion into the pipe and increments
+   RingShared.overflow (completion.rs:L173-L189). *)
 WorkerPublish ==
     /\ jobsRemaining > 0
-    /\ ringCount < CAPACITY
     /\ jobsRemaining' = jobsRemaining - 1
-    /\ ringCount' = ringCount + 1
-    /\ IF waitingBit = 1
-       THEN /\ waitingBit' = 0
-            /\ inFlightWakes' = inFlightWakes + 1
-       ELSE UNCHANGED <<waitingBit, inFlightWakes>>
-    /\ UNCHANGED <<failedWakes, pipeTokens, bufTokens, tokensOwed, pipeBroken, readerState>>
+    /\ IF ringCount < CAPACITY
+       THEN /\ ringCount' = ringCount + 1
+            /\ IF waitingBit = 1
+               THEN /\ waitingBit' = 0
+                    /\ inFlightWakes' = inFlightWakes + 1
+               ELSE UNCHANGED <<waitingBit, inFlightWakes>>
+            /\ UNCHANGED <<pipeOverflows, overflowCount>>
+       ELSE /\ IF ~pipeBroken
+               THEN /\ pipeOverflows' = pipeOverflows + 1
+                    /\ overflowCount' = overflowCount + 1
+               ELSE UNCHANGED <<pipeOverflows, overflowCount>>
+            /\ UNCHANGED <<ringCount, waitingBit, inFlightWakes>>
+    /\ UNCHANGED <<failedWakes, pipeTokens, bufTokens, bufOverflows,
+                   overflowSeen, tokensOwed, pipeBroken, readerState>>
 
 (* Worker's publish_completion(0) succeeds: wake token lands in the pipe. *)
 WorkerWakeSucceed ==
@@ -74,7 +92,8 @@ WorkerWakeSucceed ==
     /\ inFlightWakes' = inFlightWakes - 1
     /\ pipeTokens' = pipeTokens + 1
     /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, failedWakes,
-                   bufTokens, tokensOwed, pipeBroken, readerState>>
+                   pipeOverflows, bufTokens, bufOverflows, overflowCount,
+                   overflowSeen, tokensOwed, pipeBroken, readerState>>
 
 (* Worker's publish_completion(0) fails (closed/EPIPE): calls Ring::note_failed_wake(). *)
 WorkerWakeFail ==
@@ -83,14 +102,16 @@ WorkerWakeFail ==
     /\ failedWakes' = failedWakes + 1
     /\ pipeBroken' = TRUE
     /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, pipeTokens,
-                   bufTokens, tokensOwed, readerState>>
+                   pipeOverflows, bufTokens, bufOverflows, overflowCount,
+                   overflowSeen, tokensOwed, readerState>>
 
 (* Pipe closes externally while idle or active. *)
 BreakPipe ==
     /\ ~pipeBroken
     /\ pipeBroken' = TRUE
     /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, failedWakes,
-                   inFlightWakes, pipeTokens, bufTokens, tokensOwed, readerState>>
+                   inFlightWakes, pipeTokens, pipeOverflows, bufTokens,
+                   bufOverflows, overflowCount, overflowSeen, tokensOwed, readerState>>
 
 (* Reader pops a ready ring slot in next(). *)
 ReaderPopRing ==
@@ -98,7 +119,8 @@ ReaderPopRing ==
     /\ ringCount > 0
     /\ ringCount' = ringCount - 1
     /\ UNCHANGED <<jobsRemaining, waitingBit, failedWakes, inFlightWakes,
-                   pipeTokens, bufTokens, tokensOwed, pipeBroken, readerState>>
+                   pipeTokens, pipeOverflows, bufTokens, bufOverflows,
+                   overflowCount, overflowSeen, tokensOwed, pipeBroken, readerState>>
 
 (* Reader parses a buffered wake token (ticket 0) in next(). *)
 ReaderParseBufferedToken ==
@@ -106,68 +128,107 @@ ReaderParseBufferedToken ==
     /\ ringCount = 0
     /\ bufTokens > 0
     /\ bufTokens' = bufTokens - 1
-    /\ tokensOwed' = IF tokensOwed > 0 THEN tokensOwed - 1 ELSE 0
+    /\ tokensOwed' = tokensOwed - 1
     /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, failedWakes,
-                   inFlightWakes, pipeTokens, pipeBroken, readerState>>
+                   inFlightWakes, pipeTokens, pipeOverflows, bufOverflows,
+                   overflowCount, overflowSeen, pipeBroken, readerState>>
+
+(* Reader parses a buffered overflow completion record in next(). *)
+ReaderParseBufferedOverflow ==
+    /\ readerState = "Loop"
+    /\ ringCount = 0
+    /\ bufOverflows > 0
+    /\ bufOverflows' = bufOverflows - 1
+    /\ overflowSeen' = overflowSeen + 1
+    /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, failedWakes,
+                   inFlightWakes, pipeTokens, pipeOverflows, bufTokens,
+                   overflowCount, tokensOwed, pipeBroken, readerState>>
 
 (* Reader reconciles failed wake writes from bits 1..31 in next(). *)
 ReaderReconcileFailedWakes ==
     /\ readerState = "Loop"
     /\ ringCount = 0
     /\ bufTokens = 0
+    /\ bufOverflows = 0
     /\ tokensOwed > 0
     /\ failedWakes > 0
-    /\ tokensOwed' = IF tokensOwed > failedWakes THEN tokensOwed - failedWakes ELSE 0
+    /\ tokensOwed' = tokensOwed - failedWakes
     /\ failedWakes' = 0
     /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, inFlightWakes,
-                   pipeTokens, bufTokens, pipeBroken, readerState>>
+                   pipeTokens, pipeOverflows, bufTokens, bufOverflows,
+                   overflowCount, overflowSeen, pipeBroken, readerState>>
 
-(* Reader performs non-blocking fillMode(readNow) when tokensOwed > 0. *)
+(* Reader performs non-blocking fillMode(readNow) for a wake token when
+   tokensOwed > 0 or overflowPending. *)
 ReaderReadNowToken ==
     /\ readerState = "Loop"
     /\ ringCount = 0
     /\ bufTokens = 0
-    /\ tokensOwed > 0
+    /\ bufOverflows = 0
+    /\ (tokensOwed > 0 \/ overflowCount > overflowSeen)
     /\ failedWakes = 0
     /\ pipeTokens > 0
     /\ pipeTokens' = pipeTokens - 1
     /\ bufTokens' = bufTokens + 1
     /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, failedWakes,
-                   inFlightWakes, tokensOwed, pipeBroken, readerState>>
+                   inFlightWakes, pipeOverflows, bufOverflows, overflowCount,
+                   overflowSeen, tokensOwed, pipeBroken, readerState>>
 
-(* fillMode(readNow) sees EOF/error on a broken empty pipe and resets tokensOwed. *)
+(* Reader performs non-blocking fillMode(readNow) for an overflow record. *)
+ReaderReadNowOverflow ==
+    /\ readerState = "Loop"
+    /\ ringCount = 0
+    /\ bufTokens = 0
+    /\ bufOverflows = 0
+    /\ (tokensOwed > 0 \/ overflowCount > overflowSeen)
+    /\ failedWakes = 0
+    /\ pipeOverflows > 0
+    /\ pipeOverflows' = pipeOverflows - 1
+    /\ bufOverflows' = bufOverflows + 1
+    /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, failedWakes,
+                   inFlightWakes, pipeTokens, bufTokens, overflowCount,
+                   overflowSeen, tokensOwed, pipeBroken, readerState>>
+
+(* fillMode(readNow) sees EOF/error on a broken empty pipe and resets non-negative tokensOwed. *)
 ReaderReadNowError ==
     /\ readerState = "Loop"
     /\ ringCount = 0
     /\ bufTokens = 0
-    /\ tokensOwed > 0
+    /\ bufOverflows = 0
+    /\ (tokensOwed > 0 \/ overflowCount > overflowSeen)
     /\ failedWakes = 0
     /\ pipeTokens = 0
+    /\ pipeOverflows = 0
     /\ pipeBroken
-    /\ tokensOwed' = 0
+    /\ tokensOwed' = IF tokensOwed >= 0 THEN 0 ELSE tokensOwed
     /\ readerState' = "Exited"
     /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, failedWakes,
-                   inFlightWakes, pipeTokens, bufTokens, pipeBroken>>
+                   inFlightWakes, pipeTokens, pipeOverflows, bufTokens,
+                   bufOverflows, overflowCount, overflowSeen, pipeBroken>>
 
 (* Reader enters waitRing(): atomic.OrUint32(waiting, 1). *)
 ReaderAnnounceWait ==
     /\ readerState = "Loop"
     /\ ringCount = 0
     /\ bufTokens = 0
-    /\ (tokensOwed = 0 \/ (pipeTokens = 0 /\ failedWakes = 0 /\ ~pipeBroken))
+    /\ bufOverflows = 0
+    /\ ((tokensOwed = 0 /\ overflowCount = overflowSeen)
+        \/ (pipeTokens = 0 /\ pipeOverflows = 0 /\ failedWakes = 0 /\ ~pipeBroken))
     /\ waitingBit' = 1
     /\ readerState' = "Announced"
     /\ UNCHANGED <<jobsRemaining, ringCount, failedWakes, inFlightWakes,
-                   pipeTokens, bufTokens, tokensOwed, pipeBroken>>
+                   pipeTokens, pipeOverflows, bufTokens, bufOverflows,
+                   overflowCount, overflowSeen, tokensOwed, pipeBroken>>
 
-(* Reader re-checks ringReady() before parking in fillMode(readPark). *)
+(* Reader re-checks ringReady() and overflowPending() before parking in fillMode(readPark). *)
 ReaderCheckRingBeforePark ==
     /\ readerState = "Announced"
-    /\ IF ringCount > 0
+    /\ IF ringCount > 0 \/ overflowCount > overflowSeen
        THEN readerState' = "AfterPark"
        ELSE readerState' = "Parked"
     /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, failedWakes,
-                   inFlightWakes, pipeTokens, bufTokens, tokensOwed, pipeBroken>>
+                   inFlightWakes, pipeTokens, pipeOverflows, bufTokens,
+                   bufOverflows, overflowCount, overflowSeen, tokensOwed, pipeBroken>>
 
 (* Parked reader wakes from fillMode(readPark) on a wake token in the pipe. *)
 ReaderWakeFromParkToken ==
@@ -177,31 +238,46 @@ ReaderWakeFromParkToken ==
     /\ bufTokens' = bufTokens + 1
     /\ readerState' = "AfterPark"
     /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, failedWakes,
-                   inFlightWakes, tokensOwed, pipeBroken>>
+                   inFlightWakes, pipeOverflows, bufOverflows, overflowCount,
+                   overflowSeen, tokensOwed, pipeBroken>>
 
-(* Parked reader wakes from fillMode(readPark) with EOF/error: clears waiting and tokensOwed. *)
+(* Parked reader wakes from fillMode(readPark) on an overflow completion in the pipe. *)
+ReaderWakeFromParkOverflow ==
+    /\ readerState = "Parked"
+    /\ pipeOverflows > 0
+    /\ pipeOverflows' = pipeOverflows - 1
+    /\ bufOverflows' = bufOverflows + 1
+    /\ readerState' = "AfterPark"
+    /\ UNCHANGED <<jobsRemaining, ringCount, waitingBit, failedWakes,
+                   inFlightWakes, pipeTokens, bufTokens, overflowCount,
+                   overflowSeen, tokensOwed, pipeBroken>>
+
+(* Parked reader wakes from fillMode(readPark) with EOF/error: clears waiting and non-negative tokensOwed. *)
 ReaderWakeFromParkError ==
     /\ readerState = "Parked"
     /\ pipeTokens = 0
+    /\ pipeOverflows = 0
     /\ pipeBroken
     /\ waitingBit' = 0
     /\ failedWakes' = 0
-    /\ tokensOwed' = 0
+    /\ tokensOwed' = IF tokensOwed >= 0 THEN 0 ELSE tokensOwed
     /\ readerState' = "Exited"
     /\ UNCHANGED <<jobsRemaining, ringCount, inFlightWakes,
-                   pipeTokens, bufTokens, pipeBroken>>
+                   pipeTokens, pipeOverflows, bufTokens, bufOverflows,
+                   overflowCount, overflowSeen, pipeBroken>>
 
 (* Reader finishes waitRing(): atomic.SwapUint32(waiting, 0) and reconciles tokensOwed. *)
 ReaderFinishWaitRing ==
     /\ readerState = "AfterPark"
-    /\ LET added == IF waitingBit = 0 THEN 1 ELSE 0
+    /\ LET added == IF (~FAULT_SKIP_TOKENS_OWED_INC /\ waitingBit = 0) THEN 1 ELSE 0
            nextOwed == tokensOwed + added
-       IN tokensOwed' = IF nextOwed > failedWakes THEN nextOwed - failedWakes ELSE 0
+       IN tokensOwed' = nextOwed - failedWakes
     /\ waitingBit' = 0
     /\ failedWakes' = 0
     /\ readerState' = "Loop"
     /\ UNCHANGED <<jobsRemaining, ringCount, inFlightWakes,
-                   pipeTokens, bufTokens, pipeBroken>>
+                   pipeTokens, pipeOverflows, bufTokens, bufOverflows,
+                   overflowCount, overflowSeen, pipeBroken>>
 
 Next ==
     \/ WorkerPublish
@@ -210,12 +286,15 @@ Next ==
     \/ BreakPipe
     \/ ReaderPopRing
     \/ ReaderParseBufferedToken
+    \/ ReaderParseBufferedOverflow
     \/ ReaderReconcileFailedWakes
     \/ ReaderReadNowToken
+    \/ ReaderReadNowOverflow
     \/ ReaderReadNowError
     \/ ReaderAnnounceWait
     \/ ReaderCheckRingBeforePark
     \/ ReaderWakeFromParkToken
+    \/ ReaderWakeFromParkOverflow
     \/ ReaderWakeFromParkError
     \/ ReaderFinishWaitRing
 
@@ -230,14 +309,18 @@ TypeOK ==
     /\ failedWakes \in 0..MaxTokens
     /\ inFlightWakes \in 0..MaxTokens
     /\ pipeTokens \in 0..MaxTokens
+    /\ pipeOverflows \in 0..MAX_JOBS
     /\ bufTokens \in 0..MaxTokens
-    /\ tokensOwed \in 0..MaxTokens
+    /\ bufOverflows \in 0..MAX_JOBS
+    /\ overflowCount \in 0..MAX_JOBS
+    /\ overflowSeen \in 0..MAX_JOBS
+    /\ tokensOwed \in (-MaxTokens)..MaxTokens
     /\ pipeBroken \in BOOLEAN
     /\ readerState \in ReaderStates
 
 NoLostWake ==
-    (readerState = "Parked" /\ ringCount > 0) =>
-        (pipeTokens > 0 \/ inFlightWakes > 0 \/ pipeBroken)
+    (readerState = "Parked" /\ (ringCount > 0 \/ overflowCount > overflowSeen)) =>
+        (pipeTokens > 0 \/ pipeOverflows > 0 \/ inFlightWakes > 0 \/ pipeBroken)
 
 TokensOwedNonNegative == tokensOwed >= 0
 

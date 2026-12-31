@@ -19,6 +19,7 @@ var linuxVmFiles = []string{
 	"bench/results/linux-amd64-vm/ring-main-after.txt",
 	"bench/results/linux-amd64-vm/ring-main-before-907ecb1.txt",
 	"bench/results/linux-amd64-vm/seed-micro.txt",
+	"bench/results/linux-amd64-vm/simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt",
 	"bench/results/linux-amd64-vm/simd-native.txt",
 	"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
 	"bench/results/linux-amd64-vm/simd-sse2.txt",
@@ -118,6 +119,7 @@ func TestAdversarial_StructurallyContiguousFilesPassFullParse(t *testing.T) {
 	contiguousFiles := []string{
 		"bench/results/linux-amd64-vm/completion-transport.txt",
 		"bench/results/linux-amd64-vm/seed-micro.txt",
+		"bench/results/linux-amd64-vm/simd-cgo-linux-amd64-go1.27.5-rust1.100.1.txt",
 		"bench/results/linux-amd64-vm/simd-native.txt",
 		"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
 		"bench/results/linux-amd64-vm/simd-sse2.txt",

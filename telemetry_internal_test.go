@@ -673,7 +673,7 @@ func TestTelemetry_PendingObserveReportsZeroInFlightAndSpillDuration(t *testing.
 
 	// Now run submitPrepared with the spill timing; it matches pendingObserve
 	// and invokes the observer with SpillDuration and TotalDuration populated.
-	gotTicket, err := s.submitPrepared(ctx, nil, bufID, nil, callStart, spillDur)
+	gotTicket, _, _, _, _, err := s.submitPrepared(ctx, nil, bufID, nil, false, callStart, spillDur)
 	if err != nil {
 		t.Fatalf("submitPrepared: %v", err)
 	}

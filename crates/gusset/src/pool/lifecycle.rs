@@ -147,7 +147,7 @@ impl Handle {
             workers.drain(..).collect()
         };
         let res = self.join_workers(handles, budget);
-        self.continuations.close_and_clear();
+        self.continuations.close_and_discard();
         res
     }
 

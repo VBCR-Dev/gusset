@@ -3,6 +3,7 @@ package ci_test
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -58,7 +59,7 @@ var (
 // entry that matches no command; delete the entry, and add --locked, once a
 // dispatched nightly shows the combination builds.
 var buildStdExempt = map[string]string{
-	"nightly.yml\x00cargo test -p gusset -Zbuild-std --target x86_64-unknown-linux-gnu": "the ASan Rust suite under -Zbuild-std; --locked together with the build-std sysroot lockfile has not been run on this runner",
+	"nightly.yml\x00cargo test -p gusset -Zbuild-std --target ${{ matrix.target }}": "the ASan Rust suite under -Zbuild-std; --locked together with the build-std sysroot lockfile has not been run on this runner",
 }
 
 // buildStdExemptions returns the buildStdExempt keys that cover seg. Whitespace
@@ -497,28 +498,99 @@ func TestNightlyHammerJobsTakeTheReplaySeed(t *testing.T) {
 	}
 }
 
+// B/op includes one-time setup divided by b.N, so a busy machine that finishes
+// few iterations reports more of it with no code change. The Makefile's bounds
+// must accept real samples of that kind.
+func TestAllocBoundsAcceptLowIterationRuns(t *testing.T) {
+	file, err := filepath.Abs("../../tools/ci/benchgate/testdata/allocs_low_n.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("make", "-C", "../..", "alloc-gate", "ALLOC_FILE="+file)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("make alloc-gate rejected unchanged code: %v\n%s", err, out)
+	}
+}
+
 // The gates that used to pass without looking. These assert the wiring; the
 // parsing itself is tested in tools/ci/benchgate.
 func TestGateWiring(t *testing.T) {
-	mk := strings.Join(readLines(t, "../../Makefile"), "\n")
+	mkLines := readLines(t, "../../Makefile")
+	mk := strings.Join(mkLines, "\n")
 	matrix := strings.Join(workflows(t)["matrix.yml"], "\n")
 
-	bounds := regexp.MustCompile(`(?m)^ALLOC_BOUNDS \?=(.*)$`).FindStringSubmatch(mk)
-	if bounds == nil {
+	var allocBoundsLine string
+	for _, ll := range logicalLines(mkLines) {
+		if v, ok := strings.CutPrefix(ll.text, "ALLOC_BOUNDS ?="); ok {
+			allocBoundsLine = v
+			break
+		}
+	}
+	if allocBoundsLine == "" {
 		t.Fatal("Makefile has no ALLOC_BOUNDS")
 	}
-	var benchSrc strings.Builder
-	for _, f := range []string{"../../bench/bench_test.go", "../../handle_internal_test.go"} {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatal(err)
+
+	found := discoverBenchmarks(t, "../..")
+	gatedFuncs := map[string]bool{}
+	for _, g := range gatedBenchmarks {
+		if _, ok := found[g]; !ok {
+			continue
 		}
-		benchSrc.Write(b)
+		_, fn, _ := strings.Cut(g, ":")
+		gatedFuncs[fn] = true
 	}
-	for _, m := range regexp.MustCompile(`-max (\w+)=`).FindAllStringSubmatch(bounds[1], -1) {
-		if !strings.Contains(benchSrc.String(), "func Benchmark"+m[1]+"(") {
-			t.Errorf("ALLOC_BOUNDS names %s, which neither bench/bench_test.go nor handle_internal_test.go defines: the gate would fail forever or, worse, be edited away", m[1])
+
+	maxCount := 0
+	maxBytesCount := 0
+	for _, m := range regexp.MustCompile(`-(max(?:-bytes)?)\s+([^\s=]+)=`).FindAllStringSubmatch(allocBoundsLine, -1) {
+		if m[1] == "max" {
+			maxCount++
+		} else {
+			maxBytesCount++
 		}
+		top, _, _ := strings.Cut(m[2], "/")
+		if !gatedFuncs["Benchmark"+top] {
+			t.Errorf("ALLOC_BOUNDS names %s (-%s), whose top-level Benchmark%s is not a discovered gated benchmark: the gate would fail forever or, worse, be edited away", m[2], m[1], top)
+		}
+	}
+	if maxCount == 0 || maxBytesCount == 0 {
+		t.Errorf("ALLOC_BOUNDS must specify both -max (%d) and -max-bytes (%d) entries", maxCount, maxBytesCount)
+	}
+
+	if !strings.Contains(mk, "GOEXPERIMENT=simd go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench") {
+		t.Error("Makefile ci-local does not run ./bench with GOEXPERIMENT=simd")
+	}
+
+	// bench-spin-policy must build ffibench without fat LTO into bench/seed/rs/target,
+	// write into $(CROSS_DIR), and include CrossoverConcurrency/RawCgo.
+	var spinPolicyRecipe strings.Builder
+	inSpinPolicy := false
+	for _, ll := range logicalLines(mkLines) {
+		if strings.HasPrefix(ll.text, "bench-spin-policy:") {
+			inSpinPolicy = true
+			continue
+		}
+		if inSpinPolicy {
+			if strings.HasPrefix(ll.text, "\t") {
+				spinPolicyRecipe.WriteString(ll.text)
+				spinPolicyRecipe.WriteByte('\n')
+			} else if strings.TrimSpace(ll.text) != "" {
+				break
+			}
+		}
+	}
+	spinRecipe := spinPolicyRecipe.String()
+	for _, want := range []string{
+		"CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p ffibench --target-dir bench/seed/rs/target",
+		"bench/record.sh $(CROSS_DIR)/spin-policy-$(CROSS_SUFFIX)",
+		"CrossoverConcurrency/RawCgo",
+	} {
+		if !strings.Contains(spinRecipe, want) {
+			t.Errorf("Makefile bench-spin-policy recipe missing %q", want)
+		}
+	}
+	if strings.Contains(spinRecipe, "bench/results/crossover/spin-policy-") {
+		t.Error("Makefile bench-spin-policy still hardcodes bench/results/crossover/ instead of $(CROSS_DIR)/")
 	}
 	if !strings.Contains(matrix, "make alloc-gate ALLOC_FILE=new.txt") {
 		t.Error("the bench job does not run the allocation gate")
@@ -1098,7 +1170,7 @@ func TestPlantedViolationsAreCaught(t *testing.T) {
 			t.Errorf("%s: the compliant form was flagged: %v", c.name, c.good)
 		}
 	}
-	const buildStd = "  cargo test -p gusset -Zbuild-std --target x86_64-unknown-linux-gnu --test a"
+	const buildStd = "  cargo test -p gusset -Zbuild-std --target ${{ matrix.target }} --test a"
 	if len(lockedViolations("nightly.yml", []string{buildStd})) != 0 {
 		t.Error("the listed -Zbuild-std exemption stopped working")
 	}
