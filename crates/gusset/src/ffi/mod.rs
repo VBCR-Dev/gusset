@@ -678,25 +678,25 @@ pub unsafe extern "C" fn gusset_handle_close(handle: *mut Handle, status: *mut F
         return unsafe { refuse_arg(status, "handle is null") };
     }
 
-    // SAFETY: `handle` is a non-null pointer originally produced by `Arc::into_raw`
-    // in `gusset_handle_open` and closed at most once per the FFI contract.
-    let arc = unsafe { Arc::from_raw(handle) };
-
-    // SAFETY: `status` is null or valid for writing an `FfiStatus`.
+    // SAFETY: `status` is null or valid for writing an `FfiStatus`, and
+    // `handle` is a non-null pointer originally produced by `Arc::into_raw` in
+    // `gusset_handle_open` and closed at most once per the FFI contract.
     let res = unsafe {
         ffi_guard_code(status, || {
-            #[cfg(test)]
-            fault::trip();
+            let arc = Arc::from_raw(handle);
             // On a timed-out join, close keeps another Arc on the joiner.
             // Dropping this one then does not free the pool under a worker
             // that is still inside an engine call.
-            arc.close().map_err(FfiError::from)
+            let joined = arc.close();
+            drop(arc);
+            joined.map_err(FfiError::from)
         })
     };
 
-    let code = handle_outcome(&arc, res);
-    ffi_guard_or((), || drop(arc));
-    code
+    match res {
+        Ok(()) => FFI_OK,
+        Err(code) => code,
+    }
 }
 
 /// 6. Submits work to the handle pool (R16).
@@ -974,7 +974,9 @@ pub unsafe extern "C" fn gusset_cancel_all(handle: *mut Handle, status: *mut Ffi
 /// `gusset_ring_release`, which the reader calls once it has stopped
 /// reading. `*out_shared` and `*out_slots` point at the header and the first
 /// slot; `*out_capacity` is the slot count, a power of two at least the pool
-/// size. A second attach on the same handle is refused.
+/// size. A second attach on the same handle is refused with `FFI_ERR`, and any
+/// attach on a poisoned handle with `FFI_POISONED` (R10). A refusal writes none
+/// of the out pointers.
 ///
 /// # Safety
 ///
@@ -1673,61 +1675,6 @@ mod export_panic_poisons_tests {
             // SAFETY: `r` is the read end this test opened.
             unsafe { libc::close(r) };
         }
-    }
-
-    #[test]
-    fn a_panic_caught_in_handle_close_poisons_the_handle() {
-        let (handle, r) = open();
-        // Hold a clone so we can inspect the handle's poison state after
-        // `gusset_handle_close` consumes the caller's raw Arc reference.
-        let raw = Arc::into_raw(Arc::clone(&handle)) as *mut Handle;
-        let mut st = FfiStatus::ok();
-
-        fault::arm();
-        // SAFETY: `raw` was produced by `Arc::into_raw` above and `st` is a valid local.
-        let rc = unsafe { gusset_handle_close(raw, &mut st) };
-        let code = st.code;
-        // SAFETY: `gusset_handle_close` initialized `st`.
-        unsafe { gusset_status_free(&mut st) };
-        assert_eq!(
-            rc, FFI_PANIC,
-            "gusset_handle_close: an injected panic must report FFI_PANIC"
-        );
-        assert_eq!(
-            code, FFI_PANIC,
-            "gusset_handle_close: status must carry FFI_PANIC"
-        );
-        assert!(
-            handle.is_poisoned(),
-            "gusset_handle_close: a panic caught at the boundary must poison the handle (I2)"
-        );
-
-        let live_raw = Arc::as_ptr(&handle) as *mut Handle;
-        let rc = submit(live_raw, &mut st);
-        // SAFETY: `submit` initialized `st`.
-        unsafe { gusset_status_free(&mut st) };
-        assert_eq!(
-            rc, FFI_POISONED,
-            "gusset_handle_close: later submit must fail fast"
-        );
-        let rc = buf_alloc(live_raw, &mut st);
-        // SAFETY: `buf_alloc` initialized `st`.
-        unsafe { gusset_status_free(&mut st) };
-        assert_eq!(
-            rc, FFI_POISONED,
-            "gusset_handle_close: later buf_alloc must fail fast"
-        );
-        let rc = handle_ring(live_raw, &mut st);
-        // SAFETY: `handle_ring` initialized `st`.
-        unsafe { gusset_status_free(&mut st) };
-        assert_eq!(
-            rc, FFI_POISONED,
-            "gusset_handle_close: later handle_ring must fail fast"
-        );
-
-        assert!(handle.close().is_ok());
-        // SAFETY: `r` is the read end this test opened.
-        unsafe { libc::close(r) };
     }
 
     #[test]

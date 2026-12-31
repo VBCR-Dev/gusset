@@ -541,10 +541,13 @@ pub fn extract_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
     msg
 }
 
+/// Test-only fault point inside [`log_caught_ffi_panic`], armed per thread so
+/// parallel tests cannot consume each other's fault.
 #[cfg(test)]
 mod guard_fault {
     use super::*;
 
+    /// The threads whose next guard log panics. A list, not a `thread_local!` (R7).
     static ARMED_LOG_BY: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
 
     pub(super) fn arm_log() {
