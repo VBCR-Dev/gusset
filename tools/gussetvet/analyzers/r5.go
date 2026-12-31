@@ -50,9 +50,18 @@ func runR5(pass *analysis.Pass) (any, error) {
 		return nil, err
 	}
 
+	cfgMu.RLock()
+	enforceListedOverride := r5EnforceListed
+	cfgMu.RUnlock()
+
+	enforceListed := listed
+	if enforceListedOverride != nil {
+		enforceListed = *enforceListedOverride
+	}
+
 	// 2. Check #cgo noescape and #cgo nocallback for every Go C call (and every
 	//    reference to an exported symbol), and flag unlisted C calls when an
-	//    export list is present, matching CLI mode.
+	//    export list is active, matching CLI mode.
 	type missingKey struct {
 		file string
 		sym  string
@@ -72,7 +81,7 @@ func runR5(pass *analysis.Pass) (any, error) {
 			if IsExemptCSymbol(ref.Name) {
 				continue
 			}
-			if listed && !exportSet[ref.Name] {
+			if enforceListed && !exportSet[ref.Name] {
 				uk := unlistedKey{file: ref.Filename, sym: ref.Name}
 				if !reportedUnlisted[uk] {
 					reportedUnlisted[uk] = true

@@ -1056,7 +1056,7 @@ func reassignAfterFree(h *gusset.Handle, n int) error {
 	return nil
 }
 `)
-		v, err := checkBufferAndTicketUsage(buildContext(nil), []string{dir})
+		v, err := runBufferTicketAnalyzer(buildContext(nil), []string{dir})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1278,5 +1278,57 @@ func TestScanModuleFlag(t *testing.T) {
 	stderr.Reset()
 	if code := realMain([]string{"-scan-module", "-exports", "x", cleanDir}, &stdout, &stderr); code != 2 {
 		t.Fatalf("-scan-module + -exports: exit %d, want 2", code)
+	}
+}
+
+func TestFailClosedOnUnreadableSiblingCFile(t *testing.T) {
+	mod := t.TempDir()
+	write(t, mod, "go.mod", "module example.com/unreadablec\n\ngo 1.27\n")
+	ffi := filepath.Join(mod, "internal", "ffi")
+	if err := os.MkdirAll(ffi, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, ffi, "exports.txt", "gusset_a\n")
+	write(t, ffi, "ffi.go", `package ffi
+/*
+#cgo noescape gusset_a
+#cgo nocallback gusset_a
+*/
+import "C"
+func A() { C.gusset_a() }
+`)
+	// A dangling symlink is a non-directory .c entry whose os.ReadFile fails
+	// regardless of UID (including root).
+	brokenC := filepath.Join(ffi, "broken.c")
+	if err := os.Symlink(filepath.Join(ffi, "does_not_exist.c"), brokenC); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := checkDirectives(buildContext(nil), ffi, []string{"gusset_a"}); err == nil {
+		t.Fatalf("checkDirectives (R5) passed silently on unreadable sibling C file %s", brokenC)
+	}
+	if _, err := checkAllocatorSymmetry(mod); err == nil {
+		t.Fatalf("checkAllocatorSymmetry (R4) passed silently on unreadable sibling C file %s", brokenC)
+	}
+
+	var stdout, stderr strings.Builder
+	if code := run(ffi, &stdout, &stderr); code != 1 {
+		t.Fatalf("run() on unreadable sibling C file: exit %d, want 1; stdout:\n%s\nstderr:\n%s",
+			code, stdout.String(), stderr.String())
+	}
+}
+
+// go build ignores files whose name starts with "." or "_". An Emacs lock file
+// is a dangling symlink of that kind and must not fail the R4 scan.
+func TestModuleScanIgnoresHiddenCFiles(t *testing.T) {
+	mod := t.TempDir()
+	write(t, mod, "go.mod", "module example.com/hiddenc\n\ngo 1.27\n")
+	write(t, mod, "a.go", "package hiddenc\n")
+	write(t, mod, "_draft.c", "#include <stdlib.h>\nvoid f(void *p) { free(p); }\n")
+	if err := os.Symlink("user@host.123:456", filepath.Join(mod, ".#shim.c")); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := checkAllocatorSymmetry(mod); err != nil || len(v) != 0 {
+		t.Fatalf("R4 scan = %v, %v; want no findings and no error", v, err)
 	}
 }

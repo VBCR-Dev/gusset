@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -104,6 +105,7 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/adversarial:BenchmarkAdversarialPanicFirewall":       "Tier 1 adversarial stress benchmark (concurrent Rust panic containment, poisoning, and fresh handle recovery); excluded from PR CI and recorded via `make bench-adversarial`.",
 	"bench/adversarial:BenchmarkAdversarialLargePayload":        "Tier 1 adversarial stress benchmark (1 MiB to 64 MiB round-trip, mode 16, and chunked streaming transfers); excluded from PR CI and recorded via `make bench-adversarial`.",
 	"bench/adversarial:BenchmarkAdversarialMemLimitGC":          "Tier 1 adversarial stress benchmark (GOMEMLIMIT and AdviseMemoryLimit pacing under concurrent Go+Rust churn); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"internal/loadharness:BenchmarkSubprocessHelperProbe":       "unit-test subprocess probe invoked only by TestRunIsolatedBenchmark_DistinctPIDAndMetrics via RunIsolatedBenchmark; not a performance benchmark.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a
@@ -335,11 +337,35 @@ func TestGatedBenchmarksAreWhatTheJobRuns(t *testing.T) {
 	run["."] = append(run["."], jobEnvPattern(t, bench, "ROOT_BENCH")...)
 	run["internal/isolate"] = append(run["internal/isolate"], jobEnvPattern(t, bench, "ISOLATE_BENCH")...)
 
+	// Extract GOEXPERIMENT from the bench job's ./bench compile commands so we
+	// verify that every `bench:` entry in gatedBenchmarks actually compiles under
+	// the workflow's build tags (e.g. BenchmarkSumSquares under GOEXPERIMENT=simd).
+	newExpRe := regexp.MustCompile(`(?m)^\s*(?:GOEXPERIMENT=(\S+)\s+)?go test -c -o "\$RUNNER_TEMP/new\.test" \./bench\b`)
+	oldExpRe := regexp.MustCompile(`(?m)(?:^|\s|&&\s*)(?:GOEXPERIMENT=(\S+)\s+)?go test -c -o "\$RUNNER_TEMP/old\.test" \./bench\b`)
+	noBaseExpRe := regexp.MustCompile(`(?m)^\s*(?:GOEXPERIMENT=(\S+)\s+)?go test [^\n]*\./bench/\.\.\.`)
+	newExpM := newExpRe.FindStringSubmatch(bench)
+	oldExpM := oldExpRe.FindStringSubmatch(bench)
+	noBaseExpM := noBaseExpRe.FindStringSubmatch(bench)
+	if newExpM == nil || oldExpM == nil || noBaseExpM == nil {
+		t.Fatalf("matrix.yml bench job missing ./bench build/run commands (new=%v old=%v noBase=%v)", newExpM != nil, oldExpM != nil, noBaseExpM != nil)
+	}
+	goExp := newExpM[1]
+	if oldExpM[1] != goExp {
+		t.Errorf("matrix.yml bench job compiles new.test with GOEXPERIMENT=%q but old.test with GOEXPERIMENT=%q", goExp, oldExpM[1])
+	}
+	if noBaseExpM[1] != goExp {
+		t.Errorf("matrix.yml bench job compiles new.test with GOEXPERIMENT=%q but no-base ./bench/... with GOEXPERIMENT=%q", goExp, noBaseExpM[1])
+	}
+	compiledBench := compiledBenchmarks(t, "../..", "bench", goExp)
+
 	gated := map[string]bool{}
 	for _, g := range gatedBenchmarks {
 		gated[g] = true
 		dir, fn, _ := strings.Cut(g, ":")
 		if dir == "bench" {
+			if !compiledBench[fn] {
+				t.Errorf("%s is on gatedBenchmarks but does not compile under the bench job's GOEXPERIMENT=%q", g, goExp)
+			}
 			continue
 		}
 		names, ok := run[dir]
@@ -361,12 +387,13 @@ func TestGatedBenchmarksAreWhatTheJobRuns(t *testing.T) {
 
 	// Both sides of the comparison must build and run all three packages.
 	for _, want := range []string{
-		`go test -c -o "$RUNNER_TEMP/new.test" ./bench`,
+		`GOEXPERIMENT=simd go test -c -o "$RUNNER_TEMP/new.test" ./bench`,
 		`go test -c -o "$RUNNER_TEMP/new-root.test" .`,
 		`go test -c -o "$RUNNER_TEMP/new-isolate.test" ./internal/isolate`,
-		`go test -c -o "$RUNNER_TEMP/old.test" ./bench`,
+		`GOEXPERIMENT=simd go test -c -o "$RUNNER_TEMP/old.test" ./bench`,
 		`go test -c -o "$RUNNER_TEMP/old-root.test" .`,
 		`go test -c -o "$RUNNER_TEMP/old-isolate.test" ./internal/isolate`,
+		`GOEXPERIMENT=simd go test -run '^$' -bench . -skip '^(BenchmarkHandleChurn)$' -benchtime=1s -benchmem -count=10 ./bench/... > new.txt`,
 		`bench_side old "$RUNNER_TEMP/base" old.txt`,
 		`bench_side new "$PWD" new.txt`,
 		`-test.bench . -test.skip '^(BenchmarkHandleChurn)$')`,
@@ -381,6 +408,45 @@ func TestGatedBenchmarksAreWhatTheJobRuns(t *testing.T) {
 	if m := regexp.MustCompile(`for _ in \$\(seq (\d+)\)`).FindStringSubmatch(bench); m == nil || m[1] != "10" {
 		t.Errorf("the bench job's sample loop is not seq 10, which -min-samples 10 assumes: %v", m)
 	}
+}
+
+// compiledBenchmarks returns the Benchmark* functions present in the *_test.go
+// files that `go list` selects for pkgDir under the given GOEXPERIMENT value.
+func compiledBenchmarks(t *testing.T, root, pkgDir, goExperiment string) map[string]bool {
+	t.Helper()
+	cmd := exec.Command("go", "list", "-f", `{{range .TestGoFiles}}{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{.}}{{"\n"}}{{end}}`, "./"+pkgDir)
+	cmd.Dir = root
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GOEXPERIMENT=") {
+			env = append(env, kv)
+		}
+	}
+	if goExperiment != "" {
+		env = append(env, "GOEXPERIMENT="+goExperiment)
+	}
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list ./%s (GOEXPERIMENT=%q): %v\n%s", pkgDir, goExperiment, err, out)
+	}
+	found := map[string]bool{}
+	fset := token.NewFileSet()
+	for _, file := range strings.Fields(string(out)) {
+		path := filepath.Join(root, pkgDir, file)
+		f, perr := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", path, perr)
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || !benchmarkFuncRe.MatchString(fn.Name.Name) || !takesTestingB(fn) {
+				continue
+			}
+			found[fn.Name.Name] = true
+		}
+	}
+	return found
 }
 
 func contains(list []string, s string) bool {

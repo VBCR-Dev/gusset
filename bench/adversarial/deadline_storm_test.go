@@ -3,18 +3,20 @@ package adversarial_test
 import (
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/loadharness"
 )
 
-// BenchmarkAdversarialDeadlineStorm drives concurrent multi-goroutine pools
-// with staggered deadlines against cooperative mode 5 (checks ctx.check() every
-// 10 ms) and non-cooperative mode 9 (sleeps without checking ctx.check()).
-// Reports engine-cancel/op, caller-timeout/op, and per-request tail latency.
+// BenchmarkAdversarialDeadlineStorm drives open-loop arrivals with staggered
+// deadlines against cooperative mode 5 (checks ctx.check() every 10 ms) and
+// non-cooperative mode 9 (sleeps without checking ctx.check()).
+// Reports engine-cancel/op, caller-timeout/op, cpu-ns/op, drop-ratio, and
+// per-request tail latency measured from scheduledAt. One op is one completed
+// call; an arrival that finds conc calls in flight is dropped and counted.
 func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 	ps := min(poolSize(), 8)
 	conc := max(ps*4, 16)
@@ -34,55 +36,53 @@ func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 		payload := []byte{5, 20}
 		var engineCancels atomic.Int64
 		var callerTimeouts atomic.Int64
-		samples := make([]int64, 0, b.N*conc)
-		batchLatencies := make([]int64, conc)
+		run := newOpenLoopRun()
+
+		pacerCfg := loadharness.PacerConfig{
+			Mode:        "open",
+			Schedule:    loadharness.ScheduleConstant,
+			RateRPS:     float64(conc) * 20,
+			MaxInflight: conc,
+			MaxRequests: uint64(b.N) * uint64(conc),
+		}
 
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			var wg sync.WaitGroup
-			wg.Add(conc)
-			for j := range conc {
-				go func(slot int) {
-					defer wg.Done()
-					timeout := time.Duration(15+(slot%7)*5) * time.Millisecond
-					ctx, cancel := context.WithTimeout(context.Background(), timeout)
-					start := time.Now()
-					ticket, err := h.Submit(ctx, payload)
-					cancel()
-					if err != nil {
-						batchLatencies[slot] = time.Since(start).Nanoseconds()
-						if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-							callerTimeouts.Add(1)
-							return
-						}
-						b.Errorf("Submit unexpected error: %v", err)
-						return
-					}
-					_, err = h.Wait(context.Background(), ticket)
-					batchLatencies[slot] = time.Since(start).Nanoseconds()
-					if err == nil {
-						return
-					}
-					var ge *gusset.Error
-					if errors.As(err, &ge) && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
-						engineCancels.Add(1)
-						return
-					}
-					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-						callerTimeouts.Add(1)
-						return
-					}
-					b.Errorf("Wait unexpected error: %v", err)
-				}(j)
+		err = run.run(context.Background(), pacerCfg, false, func(workCtx context.Context, _ int, seq uint64, _ time.Time) loadharness.RequestOutcome {
+			timeout := time.Duration(15+(seq%7)*5) * time.Millisecond
+			ctx, cancel := context.WithTimeout(workCtx, timeout)
+			ticket, err := h.Submit(ctx, payload)
+			cancel()
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+					callerTimeouts.Add(1)
+					return loadharness.RequestOutcome{DeadlineExceeded: true}
+				}
+				b.Errorf("Submit unexpected error: %v", err)
+				return loadharness.RequestOutcome{UnexpectedError: true}
 			}
-			wg.Wait()
-			samples = append(samples, batchLatencies...)
-		}
+			_, err = h.Wait(context.Background(), ticket)
+			if err == nil {
+				return loadharness.RequestOutcome{Succeeded: true}
+			}
+			if _, ok := errors.AsType[*gusset.Error](err); ok && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+				engineCancels.Add(1)
+				return loadharness.RequestOutcome{Canceled: true}
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				callerTimeouts.Add(1)
+				return loadharness.RequestOutcome{DeadlineExceeded: true}
+			}
+			b.Errorf("Wait unexpected error: %v", err)
+			return loadharness.RequestOutcome{UnexpectedError: true}
+		})
 		b.StopTimer()
+		if err != nil {
+			b.Fatal(err)
+		}
 
-		totalCalls := float64(b.N * conc)
-		reportLatencyPercentiles(b, samples)
+		reportMetrics(b, run.metrics())
+		totalCalls := float64(run.completed.Load())
 		b.ReportMetric(float64(engineCancels.Load())/totalCalls, "engine-cancel/op")
 		b.ReportMetric(float64(callerTimeouts.Load())/totalCalls, "caller-timeout/op")
 	})
@@ -100,45 +100,44 @@ func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 		payload := []byte{9, 4}
 		var engineCancels atomic.Int64
 		var callerTimeouts atomic.Int64
-		samples := make([]int64, 0, b.N*conc)
-		batchLatencies := make([]int64, conc)
+		run := newOpenLoopRun()
+
+		pacerCfg := loadharness.PacerConfig{
+			Mode:        "open",
+			Schedule:    loadharness.ScheduleConstant,
+			RateRPS:     float64(conc) * 25,
+			MaxInflight: conc,
+			MaxRequests: uint64(b.N) * uint64(conc),
+		}
 
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			var wg sync.WaitGroup
-			wg.Add(conc)
-			for j := range conc {
-				go func(slot int) {
-					defer wg.Done()
-					timeout := time.Duration(10+(slot%4)*5) * time.Millisecond
-					ctx, cancel := context.WithTimeout(context.Background(), timeout)
-					defer cancel()
-					start := time.Now()
-					_, err := h.Call(ctx, payload)
-					batchLatencies[slot] = time.Since(start).Nanoseconds()
-					if err == nil {
-						return
-					}
-					var ge *gusset.Error
-					if errors.As(err, &ge) && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
-						engineCancels.Add(1)
-						return
-					}
-					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-						callerTimeouts.Add(1)
-						return
-					}
-					b.Errorf("Call unexpected error: %v", err)
-				}(j)
+		err = run.run(context.Background(), pacerCfg, false, func(workCtx context.Context, _ int, seq uint64, _ time.Time) loadharness.RequestOutcome {
+			timeout := time.Duration(10+(seq%4)*5) * time.Millisecond
+			ctx, cancel := context.WithTimeout(workCtx, timeout)
+			defer cancel()
+			_, err := h.Call(ctx, payload)
+			if err == nil {
+				return loadharness.RequestOutcome{Succeeded: true}
 			}
-			wg.Wait()
-			samples = append(samples, batchLatencies...)
-		}
+			if _, ok := errors.AsType[*gusset.Error](err); ok && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+				engineCancels.Add(1)
+				return loadharness.RequestOutcome{Canceled: true}
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				callerTimeouts.Add(1)
+				return loadharness.RequestOutcome{DeadlineExceeded: true}
+			}
+			b.Errorf("Call unexpected error: %v", err)
+			return loadharness.RequestOutcome{UnexpectedError: true}
+		})
 		b.StopTimer()
+		if err != nil {
+			b.Fatal(err)
+		}
 
-		totalCalls := float64(b.N * conc)
-		reportLatencyPercentiles(b, samples)
+		reportMetrics(b, run.metrics())
+		totalCalls := float64(run.completed.Load())
 		b.ReportMetric(float64(engineCancels.Load())/totalCalls, "engine-cancel/op")
 		b.ReportMetric(float64(callerTimeouts.Load())/totalCalls, "caller-timeout/op")
 	})

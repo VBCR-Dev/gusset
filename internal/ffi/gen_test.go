@@ -130,15 +130,15 @@ func writeFile(t *testing.T, path string, data []byte) {
 	}
 }
 
-// runGen runs gen.go in pkg. CARGO_TARGET_DIR is removed so a developer's
-// global setting cannot change what is being tested.
+// runGen runs gen.go in pkg. CARGO_TARGET_DIR and CARGO_BUILD_TARGET are
+// removed so a developer's global setting cannot change what is being tested.
 func runGen(t *testing.T, pkg string, extraEnv ...string) (stderr string, err error) {
 	t.Helper()
 	cmd := exec.Command("go", "run", "gen.go")
 	cmd.Dir = pkg
 	var env []string
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "CARGO_TARGET_DIR=") && !strings.HasPrefix(kv, "PWD=") {
+		if !strings.HasPrefix(kv, "CARGO_TARGET_DIR=") && !strings.HasPrefix(kv, "CARGO_BUILD_TARGET=") && !strings.HasPrefix(kv, "PWD=") {
 			env = append(env, kv)
 		}
 	}
@@ -360,6 +360,77 @@ func TestGen_StagesAStrippedArchiveAndHashesIt(t *testing.T) {
 	}
 	if after := readOrNil(t, filepath.Join(pkg, generatedHash)); !bytes.Equal(after, before) {
 		t.Fatalf("a failed run changed %s", generatedHash)
+	}
+}
+
+// When CARGO_BUILD_TARGET is set, gen.go stages from target/<triple>/{release,debug}
+// (release before debug) and ignores any host archive in target/release.
+func TestGen_HonorsCargoBuildTarget(t *testing.T) {
+	const target = "x86_64-apple-darwin"
+	_, pkg := genTree(t)
+	staged := filepath.Join(pkg, "..", "..", "target", "gusset", "libgusset.a")
+
+	// Place a host archive that must NOT be selected when CARGO_BUILD_TARGET is set.
+	ltoArchive(t, filepath.Join(pkg, builtPaths[0]), "host_release_should_be_ignored")
+
+	targetPaths := []string{
+		filepath.Join("..", "..", "target", target, "release", "libgusset.a"),
+		filepath.Join("..", "..", "target", target, "debug", "libgusset.a"),
+	}
+	for i, builtPath := range slices.Backward(targetPaths) {
+		built := filepath.Join(pkg, builtPath)
+		symbol := fmt.Sprintf("target_built_%d", i)
+		ltoArchive(t, built, symbol)
+
+		if out, err := runGen(t, pkg, "CARGO_BUILD_TARGET="+target); err != nil {
+			t.Fatalf("gen.go with CARGO_BUILD_TARGET=%s (%s): %v\n%s", target, builtPath, err, out)
+		}
+		data := readOrNil(t, staged)
+		if !bytes.Contains(data, []byte(symbol)) {
+			t.Fatalf("staged archive does not hold %s from %s", symbol, builtPath)
+		}
+		if bytes.Contains(data, []byte("host_release_should_be_ignored")) {
+			t.Fatalf("staged archive unexpectedly came from host target/release instead of %s", builtPath)
+		}
+		if found, err := ltostrip.Scan(staged); err != nil || len(found) != 0 {
+			t.Fatalf("staged archive still carries LTO sections: %v (err=%v)", found, err)
+		}
+		got := readOrNil(t, filepath.Join(pkg, generatedHash))
+		wantHash := fmt.Sprintf("%x", sha256.Sum256(data))
+		if !bytes.Contains(got, []byte(`const ArchiveHash = "`+wantHash+`"`)) {
+			t.Fatalf("%s does not hold staged hash %s:\n%s", generatedHash, wantHash, got)
+		}
+		if !bytes.Contains(got, []byte(filepath.ToSlash(builtPath))) {
+			t.Fatalf("%s does not cite target-qualified source %s:\n%s", generatedHash, filepath.ToSlash(builtPath), got)
+		}
+	}
+}
+
+// A missing target-qualified archive fails closed rather than falling back to
+// a host archive of another architecture.
+func TestGen_CargoBuildTargetMissingFailsWithoutFallingBackToHost(t *testing.T) {
+	const target = "x86_64-apple-darwin"
+	_, pkg := genTree(t)
+	ltoArchive(t, filepath.Join(pkg, builtPaths[0]), "host_release_only")
+
+	out, err := runGen(t, pkg, "CARGO_BUILD_TARGET="+target)
+	if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+		t.Fatalf("gen.go with missing target archive: got err=%v, want non-zero exit\n%s", err, out)
+	}
+	for _, profile := range []string{"release", "debug"} {
+		abs, err := filepath.Abs(filepath.Join(pkg, "..", "..", "target", target, profile, "libgusset.a"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, abs) {
+			t.Errorf("error output does not name searched target path %s:\n%s", abs, out)
+		}
+	}
+	if !strings.Contains(out, "--target "+target) {
+		t.Errorf("error output does not suggest --target %s:\n%s", target, out)
+	}
+	if _, err := os.Stat(filepath.Join(pkg, "..", "..", "target", "gusset", "libgusset.a")); err == nil {
+		t.Error("failed run left a staged archive")
 	}
 }
 

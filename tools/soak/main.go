@@ -11,13 +11,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
 	"runtime/debug"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +24,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/loadharness"
 )
 
 type config struct {
@@ -35,11 +34,26 @@ type config struct {
 	Concurrency           int
 	MaxRSSGrowthMiB       float64
 	MaxFDGrowth           int
+	MaxThreadGrowth       int64
 	MaxLiveBytesGrowthMiB float64
 	MaxP99DriftRatio      float64
 	P99Floor              time.Duration
 	StallTimeout          time.Duration
 	InjectLeak            string
+}
+
+func defaultConfig() config {
+	return config{
+		Duration:              30 * time.Second,
+		Interval:              5 * time.Second,
+		MaxRSSGrowthMiB:       128.0,
+		MaxFDGrowth:           16,
+		MaxThreadGrowth:       16,
+		MaxLiveBytesGrowthMiB: 32.0,
+		MaxP99DriftRatio:      5.0,
+		P99Floor:              5 * time.Millisecond,
+		StallTimeout:          5 * time.Second,
+	}
 }
 
 type sample struct {
@@ -59,43 +73,29 @@ type sample struct {
 	SinceLastComp time.Duration
 }
 
+// latencyWindow collects one sampling interval's latencies in fixed memory, so
+// late samples in a long or busy interval count as much as early ones.
 type latencyWindow struct {
-	mu      sync.Mutex
-	samples []int64
+	mu   sync.Mutex
+	hist *loadharness.Histogram
 }
 
-const maxWindowSamples = 50_000
+func newLatencyWindow() *latencyWindow {
+	return &latencyWindow{hist: loadharness.NewHistogram()}
+}
 
 func (w *latencyWindow) record(ns int64) {
 	w.mu.Lock()
-	if len(w.samples) < maxWindowSamples {
-		w.samples = append(w.samples, ns)
-	}
+	w.hist.Record(ns)
 	w.mu.Unlock()
 }
 
 func (w *latencyWindow) snapshotAndReset() (p50, p95, p99 int64) {
 	w.mu.Lock()
-	buf := w.samples
-	w.samples = make([]int64, 0, min(cap(buf), 4096))
-	w.mu.Unlock()
-
-	if len(buf) == 0 {
-		return 0, 0, 0
-	}
-	slices.Sort(buf)
-	return percentileAt(buf, 0.50), percentileAt(buf, 0.95), percentileAt(buf, 0.99)
-}
-
-func percentileAt(sorted []int64, p float64) int64 {
-	if len(sorted) == 0 {
-		return 0
-	}
-	idx := max(int(math.Ceil(p*float64(len(sorted))))-1, 0)
-	if idx >= len(sorted) {
-		idx = len(sorted) - 1
-	}
-	return sorted[idx]
+	defer w.mu.Unlock()
+	snap := w.hist.Snapshot()
+	w.hist.Reset()
+	return snap.P50, snap.P95, snap.P99
 }
 
 func readRSSMiB() float64 {
@@ -156,6 +156,16 @@ func evaluateThresholds(base, cur sample, cfg config) []string {
 			violations = append(violations, fmt.Sprintf(
 				"open FDs grew by %d (baseline %d -> current %d, max %d)",
 				fdGrowth, base.OpenFDs, cur.OpenFDs, cfg.MaxFDGrowth,
+			))
+		}
+	}
+
+	if cfg.MaxThreadGrowth > 0 && base.Threads > 0 && cur.Threads > 0 {
+		threadGrowth := cur.Threads - base.Threads
+		if threadGrowth > cfg.MaxThreadGrowth {
+			violations = append(violations, fmt.Sprintf(
+				"OS threads grew by %d (baseline %d -> current %d, max %d)",
+				threadGrowth, base.Threads, cur.Threads, cfg.MaxThreadGrowth,
 			))
 		}
 	}
@@ -260,7 +270,7 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 		totalErrs      atomic.Int64
 		panicCycles    atomic.Int64
 		lastCompUnixNS atomic.Int64
-		win            latencyWindow
+		win            = newLatencyWindow()
 	)
 	lastCompUnixNS.Store(time.Now().UnixNano())
 
@@ -574,18 +584,19 @@ loop:
 }
 
 func main() {
-	var cfg config
-	flag.DurationVar(&cfg.Duration, "duration", 30*time.Second, "total soak duration")
-	flag.DurationVar(&cfg.Interval, "interval", 5*time.Second, "telemetry sampling interval")
-	flag.IntVar(&cfg.PoolSize, "pool-size", 0, "worker pool size (0 = min(GOMAXPROCS, 8))")
-	flag.IntVar(&cfg.Concurrency, "concurrency", 0, "concurrent caller goroutines (0 = pool-size * 4)")
-	flag.Float64Var(&cfg.MaxRSSGrowthMiB, "max-rss-growth-mib", 128.0, "maximum allowed RSS growth above baseline in MiB")
-	flag.IntVar(&cfg.MaxFDGrowth, "max-fd-growth", 16, "maximum allowed open FD growth above baseline")
-	flag.Float64Var(&cfg.MaxLiveBytesGrowthMiB, "max-live-bytes-growth-mib", 32.0, "maximum allowed Rust LiveBytes growth above baseline in MiB")
-	flag.Float64Var(&cfg.MaxP99DriftRatio, "max-p99-drift-ratio", 5.0, "maximum allowed rolling p99 latency multiplier above baseline")
-	flag.DurationVar(&cfg.P99Floor, "p99-floor", 50*time.Millisecond, "minimum p99 latency threshold before drift ratio triggers")
-	flag.DurationVar(&cfg.StallTimeout, "stall-timeout", 5*time.Second, "maximum duration without a completion before flagging a ring stall")
-	flag.StringVar(&cfg.InjectLeak, "inject-leak", "", "optional fault injection for verification: fd, live-bytes, p99, or stall")
+	cfg := defaultConfig()
+	flag.DurationVar(&cfg.Duration, "duration", cfg.Duration, "total soak duration")
+	flag.DurationVar(&cfg.Interval, "interval", cfg.Interval, "telemetry sampling interval")
+	flag.IntVar(&cfg.PoolSize, "pool-size", cfg.PoolSize, "worker pool size (0 = min(GOMAXPROCS, 8))")
+	flag.IntVar(&cfg.Concurrency, "concurrency", cfg.Concurrency, "concurrent caller goroutines (0 = pool-size * 4)")
+	flag.Float64Var(&cfg.MaxRSSGrowthMiB, "max-rss-growth-mib", cfg.MaxRSSGrowthMiB, "maximum allowed RSS growth above baseline in MiB")
+	flag.IntVar(&cfg.MaxFDGrowth, "max-fd-growth", cfg.MaxFDGrowth, "maximum allowed open FD growth above baseline")
+	flag.Int64Var(&cfg.MaxThreadGrowth, "max-thread-growth", cfg.MaxThreadGrowth, "maximum allowed OS thread growth above baseline")
+	flag.Float64Var(&cfg.MaxLiveBytesGrowthMiB, "max-live-bytes-growth-mib", cfg.MaxLiveBytesGrowthMiB, "maximum allowed Rust LiveBytes growth above baseline in MiB")
+	flag.Float64Var(&cfg.MaxP99DriftRatio, "max-p99-drift-ratio", cfg.MaxP99DriftRatio, "maximum allowed rolling p99 latency multiplier above baseline")
+	flag.DurationVar(&cfg.P99Floor, "p99-floor", cfg.P99Floor, "minimum p99 latency threshold before drift ratio triggers")
+	flag.DurationVar(&cfg.StallTimeout, "stall-timeout", cfg.StallTimeout, "maximum duration without a completion before flagging a ring stall")
+	flag.StringVar(&cfg.InjectLeak, "inject-leak", cfg.InjectLeak, "optional fault injection for verification: fd, live-bytes, p99, or stall")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
