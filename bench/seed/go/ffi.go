@@ -8,12 +8,15 @@ package ffibench
 #cgo nocallback rs_batch
 #cgo noescape rs_spin
 #cgo nocallback rs_spin
+#cgo noescape rs_sum_squares
+#cgo nocallback rs_sum_squares
 #include <stdint.h>
 #include <stddef.h>
 typedef struct { int32_t code; char* error_msg; } FfiStatus;
 uint64_t rs_noop(uint64_t x);
 uint64_t rs_batch(uint64_t* p, size_t n);
 uint64_t rs_spin(uint64_t iters);
+uint64_t rs_sum_squares(const uint8_t* p, size_t n);
 uint64_t rs_guarded_doc(int32_t mode, FfiStatus* st);
 void rs_free_string(char* p);
 static inline uint64_t c_noop(uint64_t x) { return x + 1; }
@@ -30,7 +33,17 @@ func Noop(x uint64) uint64 { return uint64(C.rs_noop(C.uint64_t(x))) }
 // call into a fixed-cost Rust loop. Gusset diagnostic mode 11 runs the identical
 // loop, so the difference between the two is transport and nothing else.
 func Spin(iters uint64) uint64 { return uint64(C.rs_spin(C.uint64_t(iters))) }
-func CNoop(x uint64) uint64    { return uint64(C.c_noop(C.uint64_t(x))) }
+
+// SumSquares is the zero-copy raw-cgo half of the SIMD crossover measurement:
+// it passes the Go slice pointer directly to rs_sum_squares without copying
+// into a Rust buffer.
+func SumSquares(in []byte) uint64 {
+	if len(in) == 0 {
+		return 0
+	}
+	return uint64(C.rs_sum_squares((*C.uint8_t)(unsafe.Pointer(&in[0])), C.size_t(len(in))))
+}
+func CNoop(x uint64) uint64 { return uint64(C.c_noop(C.uint64_t(x))) }
 func Batch(s []uint64) uint64 {
 	return uint64(C.rs_batch((*C.uint64_t)(unsafe.Pointer(&s[0])), C.size_t(len(s))))
 }

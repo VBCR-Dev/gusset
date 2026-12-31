@@ -660,7 +660,8 @@ Things worth knowing before you hit them:
 
   #[inline(always)]
   fn kernel_portable(chunk: &[u8]) -> u32 {
-      chunk.iter().map(|&b| (b as u32) * (b as u32)).sum()
+      // Exact because a chunk is at most 4096 bytes: 4096 * 255^2 < 2^32.
+      chunk.iter().fold(0u32, |a, &b| a.wrapping_add((b as u32) * (b as u32)))
   }
 
   #[cfg(target_arch = "x86_64")]
@@ -671,6 +672,11 @@ Things worth knowing before you hit them:
   #[target_feature(enable = "avx512f,avx512bw")]
   fn kernel_avx512(chunk: &[u8]) -> u32 { kernel_portable(chunk) }
   ```
+
+  Use a wrapping fold where the bound makes overflow impossible, as here. In a
+  release profile with `overflow-checks = true`, which this repository uses,
+  `.sum()` tests every addition and the loop stays scalar under every
+  `#[target_feature]`.
 
   The detection is one cached load. On an AVX-512 host this took Gusset's
   diagnostic kernel well below its baseline-SSE2 build; the measured figures are

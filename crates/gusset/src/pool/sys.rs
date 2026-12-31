@@ -1469,9 +1469,15 @@ pub fn sum_squares_chunk(chunk: &[u8]) -> u32 {
     sum_squares_portable(chunk)
 }
 
+/// Adds with `wrapping_add`, not `sum()`: this workspace builds releases with
+/// `overflow-checks = true`, and `sum()` would then test every addition, which
+/// leaves a scalar loop whatever the target features are. The 4096-byte bound
+/// on `sum_squares_chunk` is what makes the result exact.
 #[inline(always)]
 fn sum_squares_portable(chunk: &[u8]) -> u32 {
-    chunk.iter().map(|&b| (b as u32) * (b as u32)).sum()
+    chunk.iter().fold(0u32, |acc, &b| {
+        acc.wrapping_add((b as u32).wrapping_mul(b as u32))
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1519,5 +1525,15 @@ mod kernel_tests {
         }
         // The u32 bound: 4096 bytes of 255.
         assert_eq!(sum_squares_chunk(&[255u8; 4096]), 4096 * 255 * 255);
+    }
+
+    /// An overflow check per byte keeps the loop scalar, and the test profile
+    /// builds with the same checks as release. Past the 4096-byte bound the
+    /// fold must wrap; a checked add would panic here.
+    #[test]
+    fn fold_has_no_overflow_check() {
+        let n = 70_000usize;
+        let want = (n as u64 * 255 * 255) as u32;
+        assert_eq!(sum_squares_portable(&vec![255u8; n]), want);
     }
 }
