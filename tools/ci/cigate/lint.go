@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
 	"go/build/constraint"
 	"go/parser"
 	"go/token"
@@ -438,10 +439,12 @@ func discoverModuleBuildTags(root, modDir string, allModules []string) (moduleTa
 		if !belongsToModule(f, modDir, allModules) {
 			continue
 		}
-		tags, err := extractFileBuildTags(filepath.Join(root, filepath.FromSlash(f)))
-		if err != nil {
+		expr, err := extractFileBuildExpr(filepath.Join(root, filepath.FromSlash(f)))
+		if err != nil || expr == nil {
 			continue
 		}
+		var tags []string
+		collectConstraintTags(expr, &tags)
 		for _, tag := range tags {
 			switch {
 			// race, msan and asan are set by the toolchain flag of the same
@@ -462,6 +465,13 @@ func discoverModuleBuildTags(root, modDir string, allModules []string) (moduleTa
 				osFiles[tag] = append(osFiles[tag], f)
 			default:
 				customSet[tag] = true
+			}
+		}
+		// A file gated on `a && b` is in neither the -tags a nor the -tags b
+		// build, so the combination needs a run of its own.
+		for _, set := range constraintTagSets(expr, false) {
+			if len(set) > 1 && !slices.ContainsFunc(set, isToolchainTag) {
+				customSet[strings.Join(set, ",")] = true
 			}
 		}
 	}
@@ -495,13 +505,14 @@ func belongsToModule(relFile, modDir string, allModules []string) bool {
 	return true
 }
 
-func extractFileBuildTags(absPath string) ([]string, error) {
+// extractFileBuildExpr returns the //go:build expression of a Go file, or nil
+// when it has none.
+func extractFileBuildExpr(absPath string) (constraint.Expr, error) {
 	f, err := os.Open(absPath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	var tags []string
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -511,12 +522,12 @@ func extractFileBuildTags(absPath string) ([]string, error) {
 		if constraint.IsGoBuild(line) {
 			expr, err := constraint.Parse(line)
 			if err != nil {
-				continue
+				return nil, fmt.Errorf("%s: %w", absPath, err)
 			}
-			collectConstraintTags(expr, &tags)
+			return expr, nil
 		}
 	}
-	return tags, sc.Err()
+	return nil, sc.Err()
 }
 
 func collectConstraintTags(expr constraint.Expr, out *[]string) {
@@ -945,7 +956,12 @@ func (c *lintConfig) stepGussetvet() error {
 	for _, mod := range modulesWithShim(mods, exportDirs) {
 		absMod := filepath.Join(c.root, filepath.FromSlash(mod))
 		pattern := filepath.Join(absMod, "...")
-		defaultCgo, taggedCgo := discoverCgoShimTags(absMod)
+		defaultCgo, taggedCgo, err := discoverCgoShimTags(absMod)
+		if err != nil {
+			fmt.Fprintf(c.stderr, "  gussetvet [%s]: finding build tags: %v\n", mod, err)
+			failed = true
+			continue
+		}
 		if defaultCgo || len(taggedCgo) == 0 {
 			fmt.Fprintf(c.stdout, "  gussetvet [%s] (default)\n", mod)
 			if err := runGussetvet(pattern); err != nil {
@@ -1014,15 +1030,13 @@ func nestedModulesWithoutShim(mods, exportDirs []string) []string {
 
 // discoverCgoShimTags recursively inspects non-test .go files belonging to the
 // Go module rooted at dir that import "C" and reports whether any are compiled
-// with default tags plus any custom build-tag combinations (preserving compound
-// AND expressions as comma-separated tag lists) gating cgo files or #cgo
-// directives.
-func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string) {
+// with default tags, plus every custom tag set (comma-separated, as -tags takes
+// it) that a file or a #cgo directive is gated on.
+func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string, err error) {
 	tagSet := map[string]bool{}
-	fset := token.NewFileSet()
-	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
+	walkErr := filepath.WalkDir(dir, func(path string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
 		}
 		if d.IsDir() {
 			if path == dir {
@@ -1042,157 +1056,116 @@ func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string) {
 			return nil
 		}
 		data, err := os.ReadFile(path)
-		if err != nil || !bytes.Contains(data, []byte(`"C"`)) {
+		if err != nil {
+			return err
+		}
+		importsC, err := goFileImportsC(path, data)
+		if err != nil {
+			return err
+		}
+		if !importsC {
 			return nil
 		}
-		if !goFileImportsC(fset, path, data) {
-			return nil
+		expr, err := extractFileBuildExpr(path)
+		if err != nil {
+			return err
 		}
-
-		expr := extractFileBuildExpr(data)
-		var fileClauses [][]string
-		if expr == nil {
-			fileClauses = [][]string{{}}
-		} else {
-			fileClauses = constraintCustomTagSets(expr)
+		fileSets := [][]string{nil}
+		if expr != nil {
+			fileSets = constraintTagSets(expr, false)
 		}
-		if len(fileClauses) == 0 {
-			// Unsatisfiable (e.g. //go:build ignore).
-			return nil
-		}
-
-		for _, clause := range fileClauses {
-			if len(clause) == 0 {
+		directiveSets := extractCgoDirectiveTagSets(data)
+		for _, fileSet := range fileSets {
+			if len(fileSet) == 0 {
 				hasDefault = true
 			} else {
-				tagSet[strings.Join(clause, ",")] = true
+				tagSet[strings.Join(fileSet, ",")] = true
 			}
-		}
-
-		for _, dirClause := range extractCgoDirectiveTagSets(data) {
-			for _, fileClause := range fileClauses {
-				merged := mergeTagClauses(fileClause, dirClause)
-				if len(merged) > 0 {
-					tagSet[strings.Join(merged, ",")] = true
-				}
+			for _, directiveSet := range directiveSets {
+				tagSet[strings.Join(mergeTagSets(fileSet, directiveSet), ",")] = true
 			}
 		}
 		return nil
 	})
-	if err != nil {
-		return true, nil
+	if walkErr != nil {
+		return false, nil, walkErr
 	}
-	return hasDefault, sortedKeys(tagSet)
+	return hasDefault, sortedKeys(tagSet), nil
 }
 
-func goFileImportsC(fset *token.FileSet, filename string, data []byte) bool {
-	file, err := parser.ParseFile(fset, filename, data, parser.ImportsOnly)
+func goFileImportsC(filename string, data []byte) (bool, error) {
+	file, err := parser.ParseFile(token.NewFileSet(), filename, data, parser.ImportsOnly)
 	if err != nil {
-		return false
+		return false, err
 	}
-	for _, imp := range file.Imports {
-		if imp.Path.Value == `"C"` {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(file.Imports, func(imp *ast.ImportSpec) bool {
+		return imp.Path.Value == `"C"`
+	}), nil
 }
 
+// isStandardBuildTag reports a tag that the target platform or Go release sets,
+// so a run never has to pass it with -tags.
 func isStandardBuildTag(tag string) bool {
-	return tag == "cgo" || tag == "unix" || tag == "race" || tag == "msan" || tag == "asan" ||
-		knownGOOS[tag] || knownGOARCH[tag] || goReleaseTagRe.MatchString(tag) ||
-		strings.HasPrefix(tag, "goexperiment.")
+	return tag == "cgo" || tag == "unix" || knownGOOS[tag] || knownGOARCH[tag] || goReleaseTagRe.MatchString(tag)
 }
 
-func extractFileBuildExpr(data []byte) constraint.Expr {
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "package ") {
-			break
-		}
-		if constraint.IsGoBuild(line) {
-			if expr, err := constraint.Parse(line); err == nil {
-				return expr
+// isToolchainTag reports a tag that only a go command flag or GOEXPERIMENT may
+// set. gussetvet, which only reads files, can still select on one with -tags.
+func isToolchainTag(tag string) bool {
+	return tag == "race" || tag == "msan" || tag == "asan" || strings.HasPrefix(tag, "goexperiment.")
+}
+
+// constraintTagSets returns the sets of custom tags that satisfy expr, or its
+// negation. Standard tags are taken as satisfied. An empty set means the
+// default build satisfies it; no set at all means nothing does (`ignore`).
+func constraintTagSets(expr constraint.Expr, negated bool) [][]string {
+	either := func(x, y constraint.Expr) [][]string {
+		return dedupTagSets(append(constraintTagSets(x, negated), constraintTagSets(y, negated)...))
+	}
+	both := func(x, y constraint.Expr) [][]string {
+		var out [][]string
+		right := constraintTagSets(y, negated)
+		for _, l := range constraintTagSets(x, negated) {
+			for _, r := range right {
+				out = append(out, mergeTagSets(l, r))
 			}
 		}
+		return dedupTagSets(out)
 	}
-	return nil
-}
-
-// constraintCustomTagSets expands a //go:build expression into a list of
-// custom-tag conjunctions (DNF clauses) that satisfy it. An empty clause means
-// default tags satisfy the expression; an empty outer slice means the file is
-// ignored (e.g. //go:build ignore).
-func constraintCustomTagSets(expr constraint.Expr) [][]string {
-	const maxClauses = 32
 	switch e := expr.(type) {
 	case *constraint.TagExpr:
-		if e.Tag == "ignore" {
+		switch {
+		case negated || isStandardBuildTag(e.Tag):
+			return [][]string{nil}
+		case e.Tag == "ignore":
 			return nil
-		}
-		if isStandardBuildTag(e.Tag) {
-			return [][]string{{}}
 		}
 		return [][]string{{e.Tag}}
 	case *constraint.NotExpr:
-		// Negated constraints (e.g. !gusset_pkgconfig) are satisfied by leaving
-		// the custom tag unset (default build).
-		return [][]string{{}}
-	case *constraint.OrExpr:
-		left := constraintCustomTagSets(e.X)
-		right := constraintCustomTagSets(e.Y)
-		return dedupTagClauses(append(left, right...), maxClauses)
+		return constraintTagSets(e.X, !negated)
 	case *constraint.AndExpr:
-		left := constraintCustomTagSets(e.X)
-		right := constraintCustomTagSets(e.Y)
-		if len(left) == 0 || len(right) == 0 {
-			return nil
+		if negated {
+			return either(e.X, e.Y)
 		}
-		var out [][]string
-		for _, l := range left {
-			for _, r := range right {
-				out = append(out, mergeTagClauses(l, r))
-				if len(out) >= maxClauses {
-					return dedupTagClauses(out, maxClauses)
-				}
-			}
+		return both(e.X, e.Y)
+	case *constraint.OrExpr:
+		if negated {
+			return both(e.X, e.Y)
 		}
-		return dedupTagClauses(out, maxClauses)
-	default:
-		return [][]string{{}}
+		return either(e.X, e.Y)
 	}
+	return [][]string{nil}
 }
 
-func mergeTagClauses(a, b []string) []string {
-	if len(a) == 0 && len(b) == 0 {
-		return nil
-	}
-	set := make(map[string]bool, len(a)+len(b))
-	for _, t := range a {
-		set[t] = true
-	}
-	for _, t := range b {
-		set[t] = true
-	}
-	return sortedKeys(set)
+func mergeTagSets(a, b []string) []string {
+	out := slices.Concat(a, b)
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
-func dedupTagClauses(clauses [][]string, limit int) [][]string {
-	seen := make(map[string]bool, len(clauses))
-	var out [][]string
-	for _, c := range clauses {
-		key := strings.Join(c, ",")
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, c)
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
+func dedupTagSets(sets [][]string) [][]string {
+	slices.SortFunc(sets, slices.Compare)
+	return slices.CompactFunc(sets, slices.Equal)
 }
 
 // extractCgoDirectiveTagSets extracts custom build-tag conjunctions referenced
@@ -1243,7 +1216,7 @@ func extractCgoDirectiveTagSets(data []byte) [][]string {
 			}
 		}
 	}
-	return dedupTagClauses(sets, 32)
+	return dedupTagSets(sets)
 }
 
 func (c *lintConfig) stepStaticcheck() error {

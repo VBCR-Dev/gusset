@@ -35,11 +35,26 @@ var DefaultExports = []string{
 }
 
 var (
-	cfgMu          sync.RWMutex
-	exportsFileCfg string
-	explicitSyms   []string
-	r1TargetDir    string
+	cfgMu           sync.RWMutex
+	exportsFileCfg  string
+	explicitSyms    []string
+	r1TargetDir     string
+	r5EnforceListed *bool
 )
+
+// SetR5EnforceExportList overrides whether R5Analyzer rejects non-exempt C.<fn>
+// calls that are absent from the active export list. Pass nil to restore the
+// default (enforce when an explicit -exports or local exports.txt is active).
+func SetR5EnforceExportList(v *bool) {
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	if v == nil {
+		r5EnforceListed = nil
+		return
+	}
+	val := *v
+	r5EnforceListed = &val
+}
 
 // SetExports configures the active export symbol list programmatically
 // (for example, from tests or embedded drivers). Passing nil clears the override.

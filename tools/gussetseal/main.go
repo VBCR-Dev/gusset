@@ -250,27 +250,50 @@ func linuxObjcopyArgs(prefix string, groups, commons []string, obj string) ([]st
 		"--wildcard",
 		"--keep-global-symbol=" + prefix + "*",
 	}
+	redefined := make(map[string]struct{})
+	keptGlobal := make(map[string]struct{})
+	addRedefine := func(name string) {
+		if _, ok := redefined[name]; ok {
+			return
+		}
+		redefined[name] = struct{}{}
+		args = append(args, "--redefine-sym="+name+"="+name+"."+prefix)
+	}
+	addKeepGlobal := func(name string) {
+		if _, ok := keptGlobal[name]; ok {
+			return
+		}
+		keptGlobal[name] = struct{}{}
+		args = append(args, "--keep-global-symbol="+name)
+	}
 	for _, g := range groups {
 		if err := validateELFSymbol(g); err != nil {
 			return nil, fmt.Errorf("invalid COMDAT group signature: %w", err)
 		}
 		if !engineOwned(g, prefix) {
-			args = append(args, "--redefine-sym="+g+"="+g+"."+prefix)
+			addRedefine(g)
 		}
 	}
-	// A common has no section, so objcopy cannot localize it, and the final
-	// link merges same-named commons across engines. Each one is renamed to
-	// a name only this engine has, and kept global so it still has storage;
-	// the image-wide protocol commons are left to merge on purpose.
+	// A common has no section, so GNU objcopy cannot localize it, while
+	// llvm-objcopy localizes unmatched commons into LOCAL COM symbols that get
+	// no storage at final link. The final link merges same-named global commons
+	// across engines, so each non-shared common is renamed under this engine's
+	// prefix and kept global under both its pre-rename name (matched by
+	// llvm-objcopy) and post-rename name (matched by GNU objcopy). Image-wide
+	// protocol commons are left to merge on purpose.
 	for _, c := range commons {
 		if err := validateELFSymbol(c); err != nil {
 			return nil, fmt.Errorf("invalid common symbol name: %w", err)
 		}
 		switch {
 		case isImageShared(c):
-			args = append(args, "--keep-global-symbol="+c)
+			addKeepGlobal(c)
 		case !engineOwned(c, prefix):
-			args = append(args, "--redefine-sym="+c+"="+c+"."+prefix, "--keep-global-symbol="+c+"."+prefix)
+			addRedefine(c)
+			addKeepGlobal(c)
+			addKeepGlobal(c + "." + prefix)
+		case !strings.HasPrefix(c, prefix):
+			addKeepGlobal(c)
 		}
 	}
 	args = append(args, "--", absObj)
@@ -667,20 +690,26 @@ func elfSharedNames(obj string) (groups, commons []string, err error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading symbols for commons: %w", err)
 	}
+	seenCommons := make(map[string]struct{})
 	for _, s := range syms {
 		if s.Section == elf.SHN_COMMON && elf.ST_BIND(s.Info) != elf.STB_LOCAL {
+			if _, ok := seenCommons[s.Name]; ok {
+				continue
+			}
+			seenCommons[s.Name] = struct{}{}
 			commons = append(commons, s.Name)
 		}
 	}
 	return groups, commons, nil
 }
 
-// groupSignatures returns the signature symbol of every SHT_GROUP section. The
-// group's sh_link names the symbol table and sh_info the symbol's index in it;
-// debug/elf's Symbols omits index 0, hence the -1.
+// groupSignatures returns the unique signature symbols of SHT_GROUP sections in
+// discovery order. The group's sh_link names the symbol table and sh_info the
+// symbol's index in it; debug/elf's Symbols omits index 0, hence the -1.
 func groupSignatures(f *elf.File) ([]string, error) {
 	var sigs []string
 	var syms []elf.Symbol
+	seen := make(map[string]struct{})
 	for _, sec := range f.Sections {
 		if sec.Type != elf.SHT_GROUP {
 			continue
@@ -695,7 +724,12 @@ func groupSignatures(f *elf.File) ([]string, error) {
 		if i < 0 || i >= len(syms) {
 			return nil, fmt.Errorf("group %s names symbol %d of %d", sec.Name, sec.Info, len(syms))
 		}
-		sigs = append(sigs, syms[i].Name)
+		name := syms[i].Name
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		sigs = append(sigs, name)
 	}
 	return sigs, nil
 }

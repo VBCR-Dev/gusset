@@ -167,7 +167,8 @@ func (b *Buffer) Free() error   { return nil }
 
 type Handle struct{}
 
-func (h *Handle) NewBuffer(n int) (*Buffer, error)         { return &Buffer{}, nil }
+func (h *Handle) Close() error                                          { return nil }
+func (h *Handle) NewBuffer(n int) (*Buffer, error)                      { return &Buffer{}, nil }
 func (h *Handle) Submit(ctx context.Context, in []byte) (uint64, error) { return 0, nil }
 
 func BadCaller(ctx context.Context, h *Handle) {

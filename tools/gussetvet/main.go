@@ -13,13 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/analysis/multichecker"
-	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gusset/tools/gussetvet/analyzers"
 	"github.com/bharathvbcr/gusset/tools/gussetvet/cparse"
@@ -62,7 +59,8 @@ func isMulticheckerInvocation(args []string) bool {
 		if a == "-V" || strings.HasPrefix(a, "-V=") ||
 			a == "-flags" || a == "-json" || a == "-source" || a == "-fix" || a == "-diff" ||
 			strings.HasPrefix(a, "-gussetr1") || strings.HasPrefix(a, "-gussetr4") ||
-			strings.HasPrefix(a, "-gussetr5") || strings.HasPrefix(a, "-gussetr6") {
+			strings.HasPrefix(a, "-gussetr5") || strings.HasPrefix(a, "-gussetr6") ||
+			strings.HasPrefix(a, "-gussetbuf") {
 			return true
 		}
 		if strings.HasSuffix(a, ".cfg") && !strings.HasPrefix(a, "-") {
@@ -299,12 +297,15 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 		fmt.Fprintln(stderr, "gussetvet: WARNING: CGO_ENABLED=0 narrows analysis coverage; files requiring the cgo build tag are excluded")
 	}
 
-	var violations []string
+	var violations []finding
 	var roots []string
 	seenRoots := make(map[string]bool)
 	rootExports := make(map[string]map[string]bool)
 	checkedR1Pkgs := 0
-	checkedDirs := make(map[string]bool) // absolute dirs R5 already judged as targets
+	checkedDirs := make(map[string]bool) // absolute dirs already analyzed as targets
+
+	// Ensure programmatic analyzer config is always clean on exit.
+	defer resetAnalyzerConfig()
 
 	for _, t := range targets {
 		root, err := moduleRoot(t.dir)
@@ -322,42 +323,51 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 			fmt.Fprintf(stderr, "gussetvet: %v\n", err)
 			return exitFailed
 		}
-		if t.fromPattern && !cgoPkg {
-			continue
-		}
 
 		var exports []string
 		listed := true // false when exports were inferred from the preamble
-		if exportsFile != "" {
-			exports = explicitExports
-		} else {
-			defaultFile := filepath.Join(t.dir, "exports.txt")
-			if _, statErr := os.Stat(defaultFile); statErr == nil {
-				exports, err = readExports(defaultFile)
-				if err != nil {
-					fmt.Fprintf(stderr, "gussetvet: %v\n", err)
-					return exitFailed
-				}
-			} else if !os.IsNotExist(statErr) {
-				fmt.Fprintf(stderr, "gussetvet: cannot stat %s: %v\n", defaultFile, statErr)
-				return exitFailed
+		if cgoPkg || !t.fromPattern {
+			if exportsFile != "" {
+				exports = explicitExports
 			} else {
-				listed = false
-				exports, err = discoverPreambleExports(ctx, t.dir)
-				if err != nil {
-					fmt.Fprintf(stderr, "gussetvet: %v\n", err)
-					return exitFailed
-				}
-				if len(exports) == 0 {
-					if t.fromPattern {
-						continue
+				defaultFile := filepath.Join(t.dir, "exports.txt")
+				if _, statErr := os.Stat(defaultFile); statErr == nil {
+					exports, err = readExports(defaultFile)
+					if err != nil {
+						fmt.Fprintf(stderr, "gussetvet: %v\n", err)
+						return exitFailed
 					}
-					fmt.Fprintf(stderr, "gussetvet: no exports found in %s (no exports.txt and no C function declarations in import \"C\" preamble); nothing was checked\n", t.dir)
+				} else if !os.IsNotExist(statErr) {
+					fmt.Fprintf(stderr, "gussetvet: cannot stat %s: %v\n", defaultFile, statErr)
 					return exitFailed
+				} else {
+					listed = false
+					exports, err = discoverPreambleExports(ctx, t.dir)
+					if err != nil {
+						fmt.Fprintf(stderr, "gussetvet: %v\n", err)
+						return exitFailed
+					}
+					if len(exports) == 0 && !t.fromPattern {
+						fmt.Fprintf(stderr, "gussetvet: no exports found in %s (no exports.txt and no C function declarations in import \"C\" preamble); nothing was checked\n", t.dir)
+						return exitFailed
+					}
 				}
 			}
+		} else {
+			listed = false
 		}
 
+		if !t.fromPattern {
+			sawCgo, err := packageHasCgoDirectives(ctx, t.dir)
+			if err != nil {
+				fmt.Fprintf(stderr, "gussetvet: %v; R5 was not checked\n", err)
+				return exitFailed
+			}
+			if !sawCgo {
+				fmt.Fprintf(stderr, "gussetvet: no cgo preamble with #cgo lines in %s; R5 was not checked\n", t.dir)
+				return exitFailed
+			}
+		}
 		absDir, err := filepath.Abs(t.dir)
 		if err != nil {
 			fmt.Fprintf(stderr, "gussetvet: cannot resolve %s: %v\n", t.dir, err)
@@ -365,88 +375,116 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 		}
 		checkedDirs[absDir] = true
 
-		exportSet := makeExportSet(exports)
-		if rootExports[root] == nil {
-			rootExports[root] = make(map[string]bool, len(exportSet))
-		}
-		for sym := range exportSet {
-			rootExports[root][sym] = true
+		if len(exports) > 0 {
+			exportSet := makeExportSet(exports)
+			if rootExports[root] == nil {
+				rootExports[root] = make(map[string]bool, len(exportSet))
+			}
+			for sym := range exportSet {
+				rootExports[root][sym] = true
+			}
 		}
 
-		dirViolations, err := checkDirectivesForPackage(ctx, root, t.dir, true, listed, exportSet)
+		pkg, err := loadPackageForAnalysis(ctx, t.dir, tags, stderr)
 		if err != nil {
-			fmt.Fprintf(stderr, "gussetvet: %v; R5 was not checked\n", err)
+			fmt.Fprintf(stderr, "gussetvet: %v\n", err)
 			return exitFailed
 		}
-		violations = append(violations, dirViolations...)
-
-		if listed {
-			wrappers, err := checkWrappers(ctx, t.dir, exports)
-			if err != nil {
-				fmt.Fprintf(stderr, "gussetvet: R1 wrapper scan failed: %v\n", err)
-				return exitFailed
-			}
-			violations = append(violations, wrappers...)
-			checkedR1Pkgs++
+		if pkg == nil {
+			continue
 		}
+
+		resetAnalyzerConfig()
+		if len(exports) > 0 {
+			analyzers.SetExports(exports)
+		}
+		if listed && len(exports) > 0 {
+			analyzers.SetR1TargetDir(absDir)
+			checkedR1Pkgs++
+		} else {
+			// Prevent R1 from running on pure-Go or non-shim cgo packages without exports.txt.
+			analyzers.SetR1TargetDir("__none__")
+		}
+		analyzers.SetR5EnforceExportList(&listed)
+
+		pkgViolations, err := analyzePackage(pkg, root, true, analyzers.AllAnalyzers())
+		if err != nil {
+			fmt.Fprintf(stderr, "gussetvet: %v\n", err)
+			return exitFailed
+		}
+		violations = appendFindings(violations, "", pkgViolations)
 	}
 
+	// Module-wide checks:
+	// 1. Run BufferTicketAnalyzer (and R6Analyzer) on all non-target packages
+	//    under each module root, plus R5Analyzer on any non-target cgo packages.
+	// 2. Scan every file (including uncompiled build-tagged files and C/C++ sources)
+	//    for R4 (C.free/C.realloc + C free/realloc) and R5 (//export callbacks).
 	for _, root := range roots {
-		moduleViolations, err := checkModuleDirectives(ctx, root, checkedDirs, rootExports[root])
+		dirs, err := walkPackageDirs(root)
 		if err != nil {
 			fmt.Fprintf(stderr, "gussetvet: %v; R5 was not checked\n", err)
 			return exitFailed
 		}
-		violations = append(violations, moduleViolations...)
+		rootExportSlice := sortedKeys(rootExports[root])
+		falseVal := false
+		for _, pkgDir := range dirs {
+			if checkedDirs[pkgDir] {
+				continue
+			}
+			checkedDirs[pkgDir] = true
+			cgoPkg, err := hasCgoImport(ctx, pkgDir)
+			if err != nil {
+				fmt.Fprintf(stderr, "gussetvet: %v; R5 was not checked\n", err)
+				return exitFailed
+			}
+			pkg, err := loadPackageForAnalysis(ctx, pkgDir, tags, stderr)
+			if err != nil {
+				fmt.Fprintf(stderr, "gussetvet: %v\n", err)
+				return exitFailed
+			}
+			if pkg == nil {
+				continue
+			}
+			modAnalyzers := []*analysis.Analyzer{analyzers.BufferTicketAnalyzer, analyzers.R6Analyzer}
+			resetAnalyzerConfig()
+			if cgoPkg {
+				if len(rootExportSlice) > 0 {
+					analyzers.SetExports(rootExportSlice)
+				}
+				analyzers.SetR5EnforceExportList(&falseVal)
+				modAnalyzers = append(modAnalyzers, analyzers.R5Analyzer)
+			}
+
+			modViolations, err := analyzePackage(pkg, root, false, modAnalyzers)
+			if err != nil {
+				fmt.Fprintf(stderr, "gussetvet: %v\n", err)
+				return exitFailed
+			}
+			violations = appendFindings(violations, root, modViolations)
+		}
 
 		crossFree, err := checkAllocatorSymmetry(root)
 		if err != nil {
 			fmt.Fprintf(stderr, "gussetvet: R4 scan failed: %v\n", err)
 			return exitFailed
 		}
-		violations = append(violations, crossFree...)
+		violations = appendFindings(violations, root, crossFree)
 
 		callbacks, err := checkNoCallbacks(root)
 		if err != nil {
 			fmt.Fprintf(stderr, "gussetvet: R5 callback scan failed: %v\n", err)
 			return exitFailed
 		}
-		violations = append(violations, callbacks...)
+		violations = appendFindings(violations, root, callbacks)
 	}
 
-	var usageDirs []string
-	seenUsageDirs := make(map[string]bool)
-	for _, root := range roots {
-		dirs, err := walkPackageDirs(root)
-		if err != nil {
-			fmt.Fprintf(stderr, "gussetvet: buffer/ticket scan failed: %v\n", err)
-			return exitFailed
-		}
-		for _, d := range dirs {
-			if !seenUsageDirs[d] {
-				seenUsageDirs[d] = true
-				usageDirs = append(usageDirs, d)
-			}
-		}
-	}
-	usageViolations, err := checkBufferAndTicketUsage(ctx, usageDirs)
-	if err != nil {
-		fmt.Fprintf(stderr, "gussetvet: buffer/ticket scan failed: %v\n", err)
-		return exitFailed
-	}
-	violations = append(violations, usageViolations...)
-
-	r6Violations, err := runR6Analysis(ctx, targets, exportsFile, tags)
-	if err != nil {
-		fmt.Fprintf(stderr, "gussetvet: R6/R16 analysis failed: %v\n", err)
-		return exitFailed
-	}
-	violations = append(violations, r6Violations...)
+	violations = dedupViolations(violations)
 
 	if len(violations) > 0 {
 		fmt.Fprintln(stderr, "gussetvet: violations found:")
 		for _, v := range violations {
-			fmt.Fprintf(stderr, "  - %s\n", v)
+			fmt.Fprintf(stderr, "  - %s\n", v.text)
 		}
 		return exitFindings
 	}
@@ -464,112 +502,50 @@ func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, 
 	return exitClean
 }
 
-// runR6Analysis loads target packages with golang.org/x/tools/go/packages and
-// runs the type-checked R6Analyzer (R6 pointer lifetime and R16 unsafe.Slice
-// scope checks) across every target package that type-checks cleanly.
-func runR6Analysis(ctx *build.Context, targets []resolvedTarget, exportsFile string, tags []string) ([]string, error) {
-	if len(targets) == 0 {
-		return nil, nil
-	}
+// finding is one report line and the directory its file path is relative to;
+// an empty base means the current directory.
+type finding struct {
+	base string
+	text string
+}
 
-	// Group target package patterns by Go module root.
-	var modOrder []string
-	patternsByMod := make(map[string][]string)
-	seenPattern := make(map[string]map[string]bool)
-	for _, t := range targets {
-		filenames, err := packageFiles(ctx, t.dir)
-		if err != nil || len(filenames) == 0 {
-			continue
-		}
-		root, err := moduleRoot(t.dir)
-		if err != nil {
-			continue
-		}
-		absDir, err := filepath.Abs(t.dir)
-		if err != nil {
-			continue
-		}
-		rel, err := filepath.Rel(root, absDir)
-		if err != nil {
-			continue
-		}
-		pat := "."
-		if rel != "." {
-			pat = "./" + filepath.ToSlash(rel)
-		}
-		if seenPattern[root] == nil {
-			seenPattern[root] = make(map[string]bool)
-			modOrder = append(modOrder, root)
-		}
-		if !seenPattern[root][pat] {
-			seenPattern[root][pat] = true
-			patternsByMod[root] = append(patternsByMod[root], pat)
-		}
+func appendFindings(dst []finding, base string, texts []string) []finding {
+	for _, text := range texts {
+		dst = append(dst, finding{base: base, text: text})
 	}
-	if len(modOrder) == 0 {
-		return nil, nil
-	}
+	return dst
+}
 
-	if exportsFile != "" {
-		absExports, err := filepath.Abs(exportsFile)
-		if err != nil {
-			absExports = exportsFile
-		}
-		analyzers.SetExportsFile(absExports)
-		defer analyzers.SetExportsFile("")
-	}
-
-	var violations []string
-	seenDiag := make(map[string]bool)
-	for _, root := range modOrder {
-		patterns := patternsByMod[root]
-		sort.Strings(patterns)
-
-		cfg := &packages.Config{
-			Mode: packages.LoadAllSyntax,
-			Dir:  root,
-			Env:  os.Environ(),
-		}
-		if len(tags) > 0 {
-			cfg.BuildFlags = []string{"-tags=" + strings.Join(tags, ",")}
-		}
-		pkgs, err := packages.Load(cfg, patterns...)
-		if err != nil {
-			return nil, fmt.Errorf("packages.Load(%s): %w", root, err)
-		}
-		var valid []*packages.Package
-		for _, p := range pkgs {
-			if len(p.Errors) > 0 || p.IllTyped || p.Types == nil || len(p.Syntax) == 0 {
-				continue
-			}
-			valid = append(valid, p)
-		}
-		if len(valid) == 0 {
+// dedupViolations removes a finding reported by both a go/analysis pass on a
+// target package and the module-wide scan. Findings match only when the
+// resolved file, the line and the message all agree, so files with the same
+// name in different packages stay apart.
+func dedupViolations(in []finding) []finding {
+	seen := make(map[string]bool, len(in))
+	out := make([]finding, 0, len(in))
+	for _, v := range in {
+		key := violationDedupKey(v)
+		if seen[key] {
 			continue
 		}
-		graph, err := checker.Analyze([]*analysis.Analyzer{analyzers.R6Analyzer}, valid, nil)
-		if err != nil {
-			return nil, fmt.Errorf("R6 analyzer (%s): %w", root, err)
-		}
-		for _, act := range graph.Roots {
-			if act.Err != nil {
-				return nil, fmt.Errorf("R6 analyzer (%s): %w", act.Package.PkgPath, act.Err)
-			}
-			for _, d := range act.Diagnostics {
-				pos := act.Package.Fset.Position(d.Pos)
-				display := filepath.Clean(pos.Filename)
-				if rel, rerr := filepath.Rel(root, display); rerr == nil && !strings.HasPrefix(rel, "..") {
-					display = rel
-				}
-				msg := fmt.Sprintf("%s:%d: %s", display, pos.Line, d.Message)
-				if !seenDiag[msg] {
-					seenDiag[msg] = true
-					violations = append(violations, msg)
-				}
-			}
-		}
+		seen[key] = true
+		out = append(out, v)
 	}
-	return violations, nil
+	return out
+}
+
+func violationDedupKey(v finding) string {
+	path, rest, ok := strings.Cut(v.text, ":")
+	if !ok {
+		return v.text
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(v.base, path)
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	return path + ":" + rest
 }
 
 func makeExportSet(exports []string) map[string]bool {
@@ -584,97 +560,6 @@ func makeExportSet(exports []string) map[string]bool {
 	return exportSet
 }
 
-// exemptCSymbols lists cgo built-in helpers and standard C scalar/stdint type
-// names whose `C.<name>(x)` syntax is a Go/cgo conversion or helper rather than
-// a call to a C function requiring #cgo noescape / nocallback.
-var exemptCSymbols = map[string]bool{
-	// cgo built-in helpers
-	"GoBytes":   true,
-	"GoString":  true,
-	"GoStringN": true,
-	"CString":   true,
-	"CBytes":    true,
-
-	// C built-in scalar types
-	"char":          true,
-	"schar":         true,
-	"uchar":         true,
-	"short":         true,
-	"ushort":        true,
-	"int":           true,
-	"uint":          true,
-	"long":          true,
-	"ulong":         true,
-	"longlong":      true,
-	"ulonglong":     true,
-	"float":         true,
-	"double":        true,
-	"complexfloat":  true,
-	"complexdouble": true,
-	"bool":          true,
-	"_Bool":         true,
-	"void":          true,
-
-	// stdint / stddef / sys types
-	"int8_t":         true,
-	"int16_t":        true,
-	"int32_t":        true,
-	"int64_t":        true,
-	"uint8_t":        true,
-	"uint16_t":       true,
-	"uint32_t":       true,
-	"uint64_t":       true,
-	"int_least8_t":   true,
-	"int_least16_t":  true,
-	"int_least32_t":  true,
-	"int_least64_t":  true,
-	"uint_least8_t":  true,
-	"uint_least16_t": true,
-	"uint_least32_t": true,
-	"uint_least64_t": true,
-	"int_fast8_t":    true,
-	"int_fast16_t":   true,
-	"int_fast32_t":   true,
-	"int_fast64_t":   true,
-	"uint_fast8_t":   true,
-	"uint_fast16_t":  true,
-	"uint_fast32_t":  true,
-	"uint_fast64_t":  true,
-	"intptr_t":       true,
-	"uintptr_t":      true,
-	"intmax_t":       true,
-	"uintmax_t":      true,
-	"size_t":         true,
-	"ssize_t":        true,
-	"ptrdiff_t":      true,
-	"wchar_t":        true,
-	"off_t":          true,
-	"pid_t":          true,
-	"uid_t":          true,
-	"gid_t":          true,
-	"mode_t":         true,
-	"time_t":         true,
-}
-
-func isExemptCSymbol(name string) bool {
-	if exemptCSymbols[name] {
-		return true
-	}
-	return strings.HasPrefix(name, "struct_") ||
-		strings.HasPrefix(name, "union_") ||
-		strings.HasPrefix(name, "enum_")
-}
-
-func unwrapParens(e ast.Expr) ast.Expr {
-	for {
-		p, ok := e.(*ast.ParenExpr)
-		if !ok {
-			return e
-		}
-		e = p.X
-	}
-}
-
 func fileImportsC(file *ast.File) bool {
 	for _, imp := range file.Imports {
 		if imp.Path.Value == `"C"` {
@@ -684,206 +569,25 @@ func fileImportsC(file *ast.File) bool {
 	return false
 }
 
-// checkDirectives enforces R5 on the cgo preambles of the single package in dir.
+// checkDirectives enforces R5 on the cgo preambles of the single package in dir
+// using R5Analyzer.
 func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string, error) {
-	return checkDirectivesForPackage(ctx, "", dir, true, true, makeExportSet(exports))
-}
-
-// checkModuleDirectives enforces #cgo noescape/nocallback on every non-exempt
-// C.<fn> call and detects direct/transitive C trampolines in the packages under
-// root that import "C", except the absolute directories in checked, which
-// runTargets already judged against their own export lists.
-func checkModuleDirectives(ctx *build.Context, root string, checked map[string]bool, exportSet map[string]bool) ([]string, error) {
-	dirs, err := walkPackageDirs(root)
+	sawCgo, err := packageHasCgoDirectives(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
-	var violations []string
-	for _, pkgDir := range dirs {
-		if checked[pkgDir] {
-			continue
-		}
-		v, err := checkDirectivesForPackage(ctx, root, pkgDir, false, false, exportSet)
-		if err != nil {
-			return nil, err
-		}
-		violations = append(violations, v...)
-	}
-	return violations, nil
-}
-
-// checkDirectivesForPackage enforces R5 on one package. isTarget marks a package
-// named by the caller, where an absent cgo preamble is an error. listed says
-// exportSet came from an export list, so a C call missing from it is a
-// violation; a set inferred from the preamble cannot name libc functions that
-// arrive through a system header.
-func checkDirectivesForPackage(ctx *build.Context, root, dir string, isTarget, listed bool, exportSet map[string]bool) ([]string, error) {
-	filenames, err := packageFiles(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	if !isTarget && len(filenames) == 0 {
-		return nil, nil
-	}
-	fset := token.NewFileSet()
-	type cRef struct {
-		name   string
-		line   int
-		isCall bool
-	}
-	type cgoFile struct {
-		display  string
-		refs     []cRef
-		allCRefs []string
-	}
-	packageDirectives := make(map[string]bool)
-	var files []cgoFile
-	var cUnits []*cparse.Unit
-	sawCgo := false
-	hasCImport := false
-
-	for _, filename := range filenames {
-		file, err := parser.ParseFile(fset, filename, nil, parser.ParseComments)
-		if err != nil {
-			return nil, fmt.Errorf("parse error in %s: %w", filename, err)
-		}
-		display := filename
-		if root != "" {
-			if rel, rerr := filepath.Rel(root, filename); rerr == nil {
-				if crossFreeAllowed[rel] || analyzers.CrossFreeAllowed(rel) {
-					continue
-				}
-				if !isTarget {
-					display = rel
-				}
-			}
-		}
-		fileHasC := fileImportsC(file)
-		if fileHasC {
-			hasCImport = true
-		}
-		for _, line := range preambleLines(file) {
-			text := strings.Join(strings.Fields(line), " ")
-			if strings.HasPrefix(text, "#cgo ") {
-				packageDirectives[text] = true
-				sawCgo = true
-			}
-		}
-		if fileHasC {
-			for _, pr := range extractPreambleBlocks(file, fset) {
-				cUnits = append(cUnits, cparse.ParsePreamble(display, pr.text, cparse.ParseOptions{
-					IncludeDirs: []string{dir},
-					LineOffset:  pr.startLine - 1,
-				}))
-			}
-		}
-		var refs []cRef
-		var allCRefs []string
-		seen := make(map[string]int) // symbol name -> index in refs
-		seenAny := make(map[string]bool)
-		recordRef := func(name string, line int, isCall bool) {
-			if idx, ok := seen[name]; ok {
-				if isCall {
-					refs[idx].isCall = true
-				}
-				return
-			}
-			seen[name] = len(refs)
-			refs = append(refs, cRef{name: name, line: line, isCall: isCall})
-		}
-		if fileHasC {
-			ast.Inspect(file, func(n ast.Node) bool {
-				switch node := n.(type) {
-				case *ast.CallExpr:
-					sel, ok := unwrapParens(node.Fun).(*ast.SelectorExpr)
-					if !ok {
-						return true
-					}
-					pkg, ok := sel.X.(*ast.Ident)
-					if !ok || pkg.Name != "C" || isExemptCSymbol(sel.Sel.Name) {
-						return true
-					}
-					recordRef(sel.Sel.Name, fset.Position(sel.Pos()).Line, true)
-				case *ast.SelectorExpr:
-					pkg, ok := node.X.(*ast.Ident)
-					if !ok || pkg.Name != "C" {
-						return true
-					}
-					if !seenAny[node.Sel.Name] {
-						seenAny[node.Sel.Name] = true
-						allCRefs = append(allCRefs, node.Sel.Name)
-					}
-					if isTarget && exportSet[node.Sel.Name] {
-						recordRef(node.Sel.Name, fset.Position(node.Pos()).Line, false)
-					}
-				}
-				return true
-			})
-		}
-		files = append(files, cgoFile{display: display, refs: refs, allCRefs: allCRefs})
-	}
-
-	if isTarget && !sawCgo {
+	if !sawCgo {
 		return nil, fmt.Errorf("no cgo preamble with #cgo lines in %s", dir)
 	}
-	if !isTarget && !hasCImport {
-		return nil, nil
-	}
-
-	// Parse sibling C sources and headers in dir.
-	cFiles, err := siblingCFiles(dir)
+	pkg, err := loadPackageForAnalysis(ctx, dir, ctxExtraTags(ctx), io.Discard)
 	if err != nil {
 		return nil, err
 	}
-	for _, cf := range cFiles {
-		unit, err := cparse.ParseFile(cf, cparse.ParseOptions{IncludeDirs: []string{dir}})
-		if err == nil && unit != nil {
-			cUnits = append(cUnits, unit)
-		}
-	}
-
-	var violations []string
-	for _, f := range files {
-		for _, ref := range f.refs {
-			if listed && ref.isCall && !exportSet[ref.name] {
-				violations = append(violations, fmt.Sprintf(
-					"%s:%d: R5: unlisted C.%s call is not in exports.txt",
-					f.display, ref.line, ref.name))
-			}
-			for _, kind := range []string{"noescape", "nocallback"} {
-				want := fmt.Sprintf("#cgo %s %s", kind, ref.name)
-				if !packageDirectives[want] {
-					violations = append(violations, fmt.Sprintf("%s: missing '%s' (line %d)", f.display, want, ref.line))
-				}
-			}
-		}
-	}
-
-	// Detect direct and transitive C trampolines in preambles and sibling C sources and headers.
-	if len(exportSet) > 0 && len(cUnits) > 0 {
-		graph := cparse.Merge(cUnits...)
-		trampolines := graph.FindTrampolines(exportSet)
-		trampMap := make(map[string]cparse.Trampoline, len(trampolines))
-		for _, tr := range trampolines {
-			trampMap[tr.Name] = tr
-			violations = append(violations, fmt.Sprintf(
-				"%s:%d: R5: C trampoline %s reaches export %s (%s), bypassing #cgo noescape/nocallback",
-				tr.Def.Filename, tr.Def.Line, tr.Name, tr.Export, cparse.FormatChain(tr.Chain)))
-		}
-		if len(trampMap) > 0 {
-			for _, f := range files {
-				for _, name := range f.allCRefs {
-					if tr, ok := trampMap[name]; ok {
-						violations = append(violations, fmt.Sprintf(
-							"%s: R5: C.%s invokes C trampoline reaching export %s (%s), bypassing #cgo noescape/nocallback",
-							f.display, name, tr.Export, cparse.FormatChain(tr.Chain)))
-					}
-				}
-			}
-		}
-	}
-
-	return violations, nil
+	defer resetAnalyzerConfig()
+	analyzers.SetExports(exports)
+	trueVal := true
+	analyzers.SetR5EnforceExportList(&trueVal)
+	return analyzePackage(pkg, "", true, []*analysis.Analyzer{analyzers.R5Analyzer})
 }
 
 // walkPackageDirs returns all directories under root that belong to the module,
@@ -945,24 +649,6 @@ func packageFiles(ctx *build.Context, dir string) ([]string, error) {
 			files = append(files, filepath.Join(dir, name))
 		}
 	}
-	return files, nil
-}
-
-// siblingCFiles returns the C sources and headers of dir, sorted.
-func siblingCFiles(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("cannot read %s: %w", dir, err)
-	}
-	var files []string
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !analyzers.IsCSource(name) || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
-			continue
-		}
-		files = append(files, filepath.Join(dir, name))
-	}
-	sort.Strings(files)
 	return files, nil
 }
 
@@ -1041,21 +727,25 @@ func checkAllocatorSymmetry(root string) ([]string, error) {
 	}
 
 	// Also scan the C sources and headers in every module package directory.
-	cErr := walkC(root, func(rel, absPath string) {
+	cErr := walkC(root, func(rel, absPath string) error {
 		if crossFreeAllowed[rel] || analyzers.CrossFreeAllowed(rel) {
-			return
+			return nil
 		}
 		unit, err := cparse.ParseFile(absPath, cparse.ParseOptions{
 			IncludeDirs: []string{filepath.Dir(absPath)},
 		})
-		if err != nil || unit == nil {
-			return
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", absPath, err)
+		}
+		if unit == nil {
+			return nil
 		}
 		for _, ref := range unit.AllocRefs {
 			add(fmt.Sprintf(
-				"%s:%d: R4: %s in C file; Rust memory is released only by its own *_free export",
+				"%s:%d: R4: %s in C code; Rust memory is released only by its own *_free export",
 				rel, ref.Line, ref.Symbol))
 		}
+		return nil
 	})
 	if cErr != nil {
 		return nil, cErr
@@ -1082,41 +772,29 @@ func checkNoCallbacks(root string) ([]string, error) {
 	return violations, err
 }
 
-// checkWrappers requires a Go reference to every export in exports.txt from the
-// ffi package.
+// checkWrappers requires a Go reference to every export in exports from the
+// ffi package using R1Analyzer.
 func checkWrappers(ctx *build.Context, dir string, exports []string) ([]string, error) {
-	filenames, err := packageFiles(ctx, dir)
+	pkg, err := loadPackageForAnalysis(ctx, dir, ctxExtraTags(ctx), io.Discard)
 	if err != nil {
 		return nil, err
 	}
-	fset := token.NewFileSet()
-	used := map[string]bool{}
-	for _, filename := range filenames {
-		file, err := parser.ParseFile(fset, filename, nil, 0)
-		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", filename, err)
-		}
-		ast.Inspect(file, func(n ast.Node) bool {
-			if sel, ok := n.(*ast.SelectorExpr); ok {
-				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "C" {
-					used[sel.Sel.Name] = true
-				}
-			}
-			return true
-		})
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
 	}
-	var violations []string
+	var cleaned []string
 	for _, fn := range exports {
 		fn = strings.TrimSpace(fn)
 		if fn == "" || strings.HasPrefix(fn, "#") {
 			continue
 		}
-		if !used[fn] {
-			violations = append(violations, fmt.Sprintf(
-				"%s: R1: export %s has no Go wrapper (no C.%s reference)", dir, fn, fn))
-		}
+		cleaned = append(cleaned, fn)
 	}
-	return violations, nil
+	defer resetAnalyzerConfig()
+	analyzers.SetExports(cleaned)
+	analyzers.SetR1TargetDir(absDir)
+	return analyzePackage(pkg, "", true, []*analysis.Analyzer{analyzers.R1Analyzer})
 }
 
 func formatPreambleAllocViolation(rel string, ref cparse.Ref) string {
@@ -1258,7 +936,7 @@ func walkGo(root string, visit func(rel string, fset *token.FileSet, file *ast.F
 }
 
 // walkC visits every C source and header of the module at root.
-func walkC(root string, visit func(rel, absPath string)) error {
+func walkC(root string, visit func(rel, absPath string) error) error {
 	replaced, err := replacedDirs(root)
 	if err != nil {
 		return err
@@ -1273,15 +951,15 @@ func walkC(root string, visit func(rel, absPath string)) error {
 			}
 			return nil
 		}
-		if !analyzers.IsCSource(path) {
+		// go build ignores these names, and editors use them for lock files.
+		if !analyzers.IsCSource(path) || strings.HasPrefix(d.Name(), ".") || strings.HasPrefix(d.Name(), "_") {
 			return nil
 		}
 		rel, rerr := filepath.Rel(root, path)
 		if rerr != nil {
 			rel = path
 		}
-		visit(rel, path)
-		return nil
+		return visit(rel, path)
 	})
 }
 
