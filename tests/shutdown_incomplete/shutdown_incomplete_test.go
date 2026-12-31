@@ -21,6 +21,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"os"
+	"os/exec"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,6 +31,55 @@ import (
 	"github.com/bharathvbcr/gusset"
 	"github.com/bharathvbcr/gusset/internal/hostprobe"
 )
+
+// alreadyShutDown reports whether this process has already latched.
+//
+// Shutdown is deliberately one-way and process-global, so this test can only
+// assert the transition once per process. Under `go test -count=5` (GOGC=1)
+// iterations 2..5 would otherwise observe the latched runtime and skip; re-exec
+// in a fresh process instead (matching tests/shutdown/shutdown_test.go).
+func alreadyShutDown(t *testing.T) bool {
+	t.Helper()
+	probe, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
+	if err != nil {
+		return true
+	}
+	defer probe.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = probe.Call(ctx, []byte{0})
+	return err != nil && (errors.Is(err, gusset.ErrShutdown) || strings.Contains(err.Error(), "shutting down"))
+}
+
+// freshProcessEnv marks the child started by runInFreshProcess, so a child that
+// somehow finds the latch already set fails instead of re-executing forever.
+const freshProcessEnv = "GUSSET_SHUTDOWN_INCOMPLETE_FRESH_PROCESS"
+
+// runInFreshProcess re-executes this test binary for the one test named, in a
+// process whose latch is still open, and requires that the test ran and passed
+// there. Not a skip: the child's -v output must report PASS for the test and no
+// SKIP, or this fails.
+func runInFreshProcess(t *testing.T, name string) {
+	t.Helper()
+	if os.Getenv(freshProcessEnv) == "1" {
+		t.Fatalf("%s found the shutdown latch already set in a process started to run it alone", name)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locating the test binary to re-execute %s: %v", name, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^"+name+"$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), freshProcessEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s failed in a fresh process: %v\n%s", name, err, out)
+	}
+	if !strings.Contains(string(out), "--- PASS: "+name) || strings.Contains(string(out), "--- SKIP") {
+		t.Fatalf("%s did not run to a pass in a fresh process:\n%s", name, out)
+	}
+}
 
 // shutdownWithin runs Shutdown(d) and fails the test if it does not return
 // within guard. A clamp that is wrong in the other direction (a negative budget
@@ -124,6 +176,11 @@ const (
 )
 
 func TestShutdown_ReportsWorkItCannotDrain(t *testing.T) {
+	if alreadyShutDown(t) {
+		runInFreshProcess(t, "TestShutdown_ReportsWorkItCannotDrain")
+		return
+	}
+
 	// Two workers: one holds the job, the other answers the gauge read below.
 	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 	if err != nil {
