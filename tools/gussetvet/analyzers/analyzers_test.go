@@ -2,6 +2,9 @@ package analyzers_test
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,6 +142,11 @@ func TestR1Analyzer(t *testing.T) {
 func TestR6Analyzer(t *testing.T) {
 	testdata := analysistest.TestData()
 	analysistest.Run(t, testdata, analyzers.R6Analyzer, "r6bad")
+}
+
+func TestBufferTicketAnalyzer(t *testing.T) {
+	testdata := analysistest.TestData()
+	analysistest.Run(t, testdata, analyzers.BufferTicketAnalyzer, "bufbad")
 }
 
 // TestSiblingCFile_R4AndR5 verifies that sibling .c files compiled by cgo are
@@ -373,5 +381,117 @@ func writeFile(t *testing.T, dir, name, content string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestInspectCgo_FailsClosedOnUnreadableSiblingCFile verifies that vettool mode
+// (R4Analyzer and R5Analyzer via InspectCgo) returns an error instead of passing
+// silently when a sibling C file/header cannot be read.
+func TestInspectCgo_FailsClosedOnUnreadableSiblingCFile(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "go.mod", "module example.com/unreadablehdr\n\ngo 1.27\n")
+	writeFile(t, dir, "shim.go", `package unreadablehdr
+
+/*
+#cgo noescape gusset_submit
+#cgo nocallback gusset_submit
+extern void gusset_submit(void);
+*/
+import "C"
+
+func Run() { C.gusset_submit() }
+`)
+	// A dangling .h symlink is not #included by Go (so packages.Load succeeds),
+	// is discovered by InspectCgo via os.ReadDir + IsCSource, and fails os.ReadFile
+	// regardless of UID (including root).
+	brokenH := filepath.Join(dir, "broken.h")
+	if err := os.Symlink(filepath.Join(dir, "missing.h"), brokenH); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &packages.Config{
+		Mode: packages.LoadAllSyntax,
+		Dir:  dir,
+		Env:  append(os.Environ(), "CGO_ENABLED=1"),
+	}
+	pkgs, err := packages.Load(cfg, ".")
+	if err != nil {
+		t.Fatalf("packages.Load: %v", err)
+	}
+	for _, p := range pkgs {
+		if len(p.Errors) > 0 {
+			t.Fatalf("packages.Load errors: %v", p.Errors)
+		}
+	}
+
+	graph, err := checker.Analyze([]*analysis.Analyzer{analyzers.R4Analyzer, analyzers.R5Analyzer}, pkgs, nil)
+	if err != nil {
+		t.Fatalf("checker.Analyze: %v", err)
+	}
+	for _, act := range graph.Roots {
+		if act.Err == nil {
+			t.Errorf("analyzer %s passed silently on unreadable sibling C file %s", act.Analyzer.Name, brokenH)
+		}
+	}
+}
+
+// TestInspectCgo_FailsClosedOnRewrittenGoFileErrors verifies that InspectCgo
+// returns an error when a cgo-rewritten Go file's original source is missing or
+// fails to parse.
+func TestInspectCgo_FailsClosedOnRewrittenGoFileErrors(t *testing.T) {
+	t.Run("missing_original_go_file", func(t *testing.T) {
+		dir := t.TempDir()
+		missingPath := filepath.Join(dir, "missing.go")
+		cgo1Src := fmt.Sprintf("//line %s:1\npackage p\nfunc F() {}\n", missingPath)
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, filepath.Join(dir, "missing.cgo1.go"), cgo1Src, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pass := &analysis.Pass{Fset: fset, Files: []*ast.File{f}}
+		if _, err := analyzers.InspectCgo(pass); err == nil {
+			t.Fatalf("InspectCgo passed silently when rewritten Go file %s is missing", missingPath)
+		}
+	})
+
+	t.Run("invalid_original_go_file", func(t *testing.T) {
+		dir := t.TempDir()
+		badPath := filepath.Join(dir, "bad.go")
+		writeFile(t, dir, "bad.go", "package p\nfunc broken( {\n")
+		cgo1Src := fmt.Sprintf("//line %s:1\npackage p\nfunc F() {}\n", badPath)
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, filepath.Join(dir, "bad.cgo1.go"), cgo1Src, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pass := &analysis.Pass{Fset: fset, Files: []*ast.File{f}}
+		if _, err := analyzers.InspectCgo(pass); err == nil {
+			t.Fatalf("InspectCgo passed silently when rewritten Go file %s has syntax errors", badPath)
+		}
+	})
+}
+
+// TestInspectCgo_LineDirectiveInPlainGoFile: a generated file whose //line names
+// a template that is not there is checked as itself, //export included.
+func TestInspectCgo_LineDirectiveInPlainGoFile(t *testing.T) {
+	for _, tmpl := range []string{"sub/tmpl.go", "gram.y"} {
+		t.Run(tmpl, func(t *testing.T) {
+			dir := t.TempDir()
+			gen := filepath.Join(dir, "gen.go")
+			src := fmt.Sprintf("//line %s:1\npackage p\n\n//export F\nfunc F() {}\n", tmpl)
+			writeFile(t, dir, "gen.go", src)
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, gen, src, parser.ParseComments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := analyzers.InspectCgo(&analysis.Pass{Fset: fset, Files: []*ast.File{f}})
+			if err != nil {
+				t.Fatalf("InspectCgo: %v", err)
+			}
+			if info.PkgDir != dir || len(info.ExportComments) != 1 {
+				t.Fatalf("PkgDir = %q, export comments = %+v; want %q and one comment", info.PkgDir, info.ExportComments, dir)
+			}
+		})
 	}
 }

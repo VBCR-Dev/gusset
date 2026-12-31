@@ -79,6 +79,24 @@ func TestGoLeadingEdgeReusableWorkflowContract(t *testing.T) {
 		}
 	}
 
+	for _, v := range cgoBindingsVettoolViolations(reusableLines) {
+		t.Error(v)
+	}
+
+	if hostBody, exists := reusableJobs["go-host"]; exists {
+		for _, want := range []string{
+			"aarch64-apple-darwin",
+			"x86_64-apple-darwin",
+			"arch -x86_64 /usr/bin/true",
+			"rustup target add x86_64-apple-darwin",
+			`-exec "arch -x86_64"`,
+		} {
+			if !strings.Contains(hostBody, want) {
+				t.Errorf("go-leading-edge-reusable.yml job go-host is missing Rosetta requirement %q", want)
+			}
+		}
+	}
+
 	// Verify callers in leading-edge.yml and tip.yml wire the reusable workflow.
 	const wantUses = "./.github/workflows/go-leading-edge-reusable.yml"
 	rcVerRe := regexp.MustCompile(`^\d+\.\d+\.\d+-rc\.\d+$`)
@@ -159,6 +177,167 @@ func TestGoLeadingEdgeReusableWorkflowContract(t *testing.T) {
 		}
 		if strings.Contains(body, "#81662") {
 			t.Errorf("%s still cites #81662 instead of #81450", rel)
+		}
+	}
+}
+
+func stepHasNonCommentLine(step []string, substr string) bool {
+	for _, l := range step {
+		if strings.Contains(stripComment(l), substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractHeredocBlock(code, tag string) (string, bool) {
+	lines := strings.Split(code, "\n")
+	start := -1
+	for i, l := range lines {
+		if strings.Contains(l, "<<'"+tag+"'") || strings.Contains(l, "<<"+tag) {
+			start = i + 1
+			break
+		}
+	}
+	if start < 0 {
+		return "", false
+	}
+	for i := start; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == tag {
+			return strings.Join(lines[start:i], "\n"), true
+		}
+	}
+	return "", false
+}
+
+// cgoBindingsVettoolViolations checks that both go-host and go-musl run
+// `go vet -vettool=` specifically inside their GOEXPERIMENT=cgobindings vet
+// blocks, not only in default mode.
+func cgoBindingsVettoolViolations(lines []string) []string {
+	var out []string
+
+	hostJob := findWorkflowJob(lines, "go-host")
+	if hostJob == "" {
+		out = append(out, "go-leading-edge-reusable.yml: missing go-host job")
+	} else {
+		var foundStep []string
+		for _, st := range workflowSteps(strings.Split(hostJob, "\n")) {
+			if stepHasNonCommentLine(st, "GOEXPERIMENT: cgobindings") && strings.Contains(stepCode(st), "go vet ./...") {
+				foundStep = st
+				break
+			}
+		}
+		if foundStep == nil {
+			out = append(out, "go-leading-edge-reusable.yml go-host: missing GOEXPERIMENT=cgobindings go vet step")
+		} else {
+			code := stepCode(foundStep)
+			for _, want := range []string{
+				`go -C tools/gussetvet run . "$(pwd)/internal/ffi"`,
+				"go -C tools/gussetvet build",
+				"go vet -vettool=",
+			} {
+				if !strings.Contains(code, want) {
+					out = append(out, "go-leading-edge-reusable.yml go-host cgobindings vet step: missing "+want)
+				}
+			}
+		}
+	}
+
+	muslJob := findWorkflowJob(lines, "go-musl")
+	if muslJob == "" {
+		out = append(out, "go-leading-edge-reusable.yml: missing go-musl job")
+	} else {
+		var code strings.Builder
+		for _, st := range workflowSteps(strings.Split(muslJob, "\n")) {
+			code.WriteString(stepCode(st))
+		}
+		muslCode := code.String()
+		_, afterExp, hasExp := strings.Cut(muslCode, "export GOEXPERIMENT=cgobindings")
+		if !hasExp {
+			out = append(out, "go-leading-edge-reusable.yml go-musl: missing export GOEXPERIMENT=cgobindings")
+		} else if block, ok := extractHeredocBlock(afterExp, "BINDINGS_VET"); !ok {
+			out = append(out, "go-leading-edge-reusable.yml go-musl: missing BINDINGS_VET block under GOEXPERIMENT=cgobindings")
+		} else {
+			for _, want := range []string{
+				"go vet ./...",
+				`go -C tools/gussetvet run . "$(pwd)/internal/ffi"`,
+				"go -C tools/gussetvet build",
+				"go vet -vettool=",
+			} {
+				if !strings.Contains(block, want) {
+					out = append(out, "go-leading-edge-reusable.yml go-musl BINDINGS_VET: missing "+want)
+				}
+			}
+		}
+	}
+
+	return out
+}
+
+func TestPlantedGoLeadingEdgeCgoBindingsVettoolViolationsAreCaught(t *testing.T) {
+	const good = `jobs:
+  go-host:
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Go vet and gussetvet
+        run: |
+          go vet ./...
+          GOWORK=off go -C tools/gussetvet build -o "$GUSSETVET_DIR/gussetvet" .
+          go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
+      - name: Go vet and gussetvet under GOEXPERIMENT=cgobindings
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: cgobindings
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+          GUSSETVET_DIR="$(mktemp -d)"
+          trap 'rm -rf "$GUSSETVET_DIR"' EXIT
+          GOWORK=off go -C tools/gussetvet build -o "$GUSSETVET_DIR/gussetvet" .
+          go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
+  go-musl:
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Run musl
+        run: |
+          docker run --rm -i img sh -euo pipefail <<'EOF'
+          sh -euo pipefail <<'VET' || rc=1
+          go vet ./...
+          GOWORK=off go -C tools/gussetvet build -o "$GUSSETVET_DIR/gussetvet" .
+          go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
+          VET
+          export GOEXPERIMENT=cgobindings
+          sh -euo pipefail <<'BINDINGS_VET' || rc=1
+          go vet ./...
+          go -C tools/gussetvet run . "$(pwd)/internal/ffi"
+          GUSSETVET_DIR="$(mktemp -d)"
+          trap 'rm -rf "$GUSSETVET_DIR"' EXIT
+          GOWORK=off go -C tools/gussetvet build -o "$GUSSETVET_DIR/gussetvet" .
+          go vet -vettool="$GUSSETVET_DIR/gussetvet" ./...
+          BINDINGS_VET
+          EOF
+`
+	if v := cgoBindingsVettoolViolations(strings.Split(good, "\n")); len(v) != 0 {
+		t.Errorf("compliant fixture flagged: %v", v)
+	}
+	for name, bad := range map[string]string{
+		"go-host omits -vettool under cgobindings": strings.Replace(good,
+			"          GOWORK=off go -C tools/gussetvet build -o \"$GUSSETVET_DIR/gussetvet\" .\n          go vet -vettool=\"$GUSSETVET_DIR/gussetvet\" ./...\n  go-musl:",
+			"  go-musl:", 1),
+		"go-host comments out -vettool under cgobindings": strings.Replace(good,
+			"          go vet -vettool=\"$GUSSETVET_DIR/gussetvet\" ./...\n  go-musl:",
+			"          # go vet -vettool=\"$GUSSETVET_DIR/gussetvet\" ./...\n  go-musl:", 1),
+		"go-musl omits -vettool in BINDINGS_VET": strings.Replace(good,
+			"          GOWORK=off go -C tools/gussetvet build -o \"$GUSSETVET_DIR/gussetvet\" .\n          go vet -vettool=\"$GUSSETVET_DIR/gussetvet\" ./...\n          BINDINGS_VET",
+			"          BINDINGS_VET", 1),
+		"go-musl comments out -vettool in BINDINGS_VET": strings.Replace(good,
+			"          go vet -vettool=\"$GUSSETVET_DIR/gussetvet\" ./...\n          BINDINGS_VET",
+			"          # go vet -vettool=\"$GUSSETVET_DIR/gussetvet\" ./...\n          BINDINGS_VET", 1),
+		"go-musl missing BINDINGS_VET block": strings.Replace(good, "BINDINGS_VET", "OTHER_BLOCK", 2),
+	} {
+		if v := cgoBindingsVettoolViolations(strings.Split(bad, "\n")); len(v) == 0 {
+			t.Errorf("%s: planted violation was not caught", name)
 		}
 	}
 }

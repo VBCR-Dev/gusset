@@ -184,15 +184,22 @@ func TestHostileNonFiniteBoundsAndAllocsAreRejected(t *testing.T) {
 		"-Inf":     math.Inf(-1),
 		"negative": -1,
 	} {
-		if err := checkAllocs(strings.NewReader(zeroAllocs), bounds{"ChannelHop": b}, &bytes.Buffer{}); err == nil {
-			t.Errorf("checkAllocs accepted %s bound", name)
+		if err := checkAllocs(strings.NewReader(zeroAllocs), bounds{"ChannelHop": b}, nil, &bytes.Buffer{}); err == nil {
+			t.Errorf("checkAllocs accepted %s allocs bound", name)
+		}
+		if err := checkAllocs(strings.NewReader(zeroAllocs), nil, bounds{"ChannelHop": b}, &bytes.Buffer{}); err == nil {
+			t.Errorf("checkAllocs accepted %s B/op bound", name)
 		}
 	}
 
 	for _, badVal := range []string{"NaN", "+Inf", "-Inf", "Inf"} {
 		in := zeroAllocs + "BenchmarkChannelHop-18 \t 1000 \t 55.0 ns/op \t 0 B/op \t " + badVal + " allocs/op\n"
-		if err := checkAllocs(strings.NewReader(in), gate(), &bytes.Buffer{}); err == nil {
+		if err := checkAllocs(strings.NewReader(in), gate(), nil, &bytes.Buffer{}); err == nil {
 			t.Errorf("checkAllocs accepted %s allocs/op sample", badVal)
+		}
+		inBytes := zeroAllocs + "BenchmarkChannelHop-18 \t 1000 \t 55.0 ns/op \t " + badVal + " B/op \t 0 allocs/op\n"
+		if err := checkAllocs(strings.NewReader(inBytes), nil, bounds{"ChannelHop": 0}, &bytes.Buffer{}); err == nil {
+			t.Errorf("checkAllocs accepted %s B/op sample", badVal)
 		}
 	}
 }

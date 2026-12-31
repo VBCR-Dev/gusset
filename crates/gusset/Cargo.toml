@@ -141,6 +141,12 @@ required-features = ["tracing"]
 name = "tsan_negative_control"
 path = "../../tests/rust/tsan_negative_control.rs"
 
+# Separate binary: pure-Rust chaos hammer and TSan canary run by the nightly
+# hammer-tsan job under LLVM libtsan on x86-64 and ARM64.
+[[test]]
+name = "rust_hammer_tsan"
+path = "../../tests/rust/rust_hammer_tsan.rs"
+
 # In-process dispatch comparisons. A bench binary, not a second staticlib:
 # the package still builds one libgusset and this target does not export a C ABI.
 [[bench]]
