@@ -69,11 +69,13 @@ extern "C" {
  * is exactly those 16 bytes, with no payload. The job was cancelled for that
  * reason, nothing is stored, and gusset_take must not be called for the ticket.
  * Compare word 1 with the tags before using it as a length.
- * Without the flag in word 0 the record is that one word, a bare ticket: take
- * the outcome with gusset_take as usual. A host that leaves this bit clear on
- * every submission only ever sees bare tickets. The library may deliver a
- * bare ticket for any job, including when the pipe could not be grown to hold
- * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
+ * Without the flag in word 0 the record is a bare ticket: take the outcome with
+ * gusset_take as usual. In the pipe it is that one word. In a completion ring
+ * slot word 1 is always written too, as a length hint (see GussetRing). A host
+ * that leaves this bit clear on every submission only ever sees bare tickets.
+ * The library may deliver a bare ticket for any job, including when the pipe
+ * could not be grown to hold pool_size records of GUSSET_INLINE_RECORD_MAX
+ * bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
 /* Bit 2: the caller wants per-call worker timings in the completion ring slot
  * (bytes 8..32, see GussetRing). When clear, workers skip the end-of-execution
@@ -198,10 +200,18 @@ typedef struct GussetHandle GussetHandle;
  * exec_ns, u32 worker_id and u32 outcome_flags, at the offsets below. It is
  * written only for a job submitted with GUSSET_FLAG_TELEMETRY; for any other it
  * holds whatever an earlier job left. Then, at GUSSET_RING_SLOT_OFF_RECORD, one
- * completion record in the pipe format (a bare ticket, or an inline record) of
- * at most GUSSET_RING_RECORD_MAX bytes. Check
- * the u64 at shared + GUSSET_RING_OFF_SLOT_BYTES against GUSSET_RING_SLOT_BYTES
- * before reading a slot.
+ * completion record of at most GUSSET_RING_RECORD_MAX bytes: an inline record in
+ * the pipe format, or a bare ticket of two words:
+ *   word 0: ticket, without GUSSET_INLINE_RECORD_FLAG
+ *   word 1: length hint: the byte length of a stored successful result of more
+ *           than GUSSET_INLINE_RESULT_MAX and at most GUSSET_MAX_INLINE_INPUT
+ *           bytes, else 0
+ * A reader may use the hint to size the memory it passes to gusset_take (see
+ * GUSSET_FLAG_TAKE_COPY_OUT), or ignore it. It is never the result's length:
+ * that is *out_len after gusset_take, and 0 says only that there is no hint. A
+ * bare ticket that overflows to the pipe is one word, with no hint.
+ * Check the u64 at shared + GUSSET_RING_OFF_SLOT_BYTES against
+ * GUSSET_RING_SLOT_BYTES before reading a slot.
  * The single reader keeps a private position `head`, starting at 0:
  *   slot = slots[head & (capacity - 1)]
  *   if atomic_load_acquire(slot.seq) == head + 1:

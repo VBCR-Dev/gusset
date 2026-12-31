@@ -727,7 +727,7 @@ func (r *Ring) SetTelemetryForTest(idx uint64, t SlotTelemetry) {
 // Record is one decoded completion record, from a ring slot or the pipe. Data
 // aliases the reader's buffer and holds the result, or the message when IsErr.
 // For an inline cancel sentinel, CancelTag is non-zero and Data is nil.
-// For a non-inline ring completion of a 81..=4096 byte Ok result, TakeLen
+// For a non-inline ring completion of an 81..=4096 byte Ok result, TakeLen
 // carries the payload byte length hint so drainPipe can allocate an exact-sized
 // destination slice for TakeCopy; pipe-only records and other outcomes leave
 // TakeLen == 0.
