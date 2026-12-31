@@ -53,6 +53,7 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 - **`gussetseal` and the archive staging step refuse an archive whose symbol table or long-name table is misplaced or repeated, or whose long-name table holds an object (`internal/ltostrip`).**
 - **Rust buffers are freed when `Take` or `BufAlloc` refuses the pointer or length it was given (`internal/ffi/ffi.go`).**
 - **`go generate ./internal/ffi` stages the archive from `target/$CARGO_BUILD_TARGET` when that variable is set, and fails if none is there instead of staging the host's (`internal/ffi/gen.go`).**
+- **`Submit` and `CallBuffer` return the new `ErrBufferBusy` while a `Write` or `View` callback is running on the buffer, so an engine can no longer read half-written input (`buffer.go`, `submit.go`, R16).** Submit again once the callback has returned. `Write` on a small result kept in Go memory now also returns `ErrBufferInFlight` while a job is using it.
 
 ### Changed
 
