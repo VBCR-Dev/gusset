@@ -367,9 +367,21 @@ func pressureSamples(m map[string][]benchfile.Sample, transport string) []benchf
 // the SVGs by file name.
 func galleryCharts() map[string]string {
 	darwin := mustLoad(mustOne(darwinResultsDir, "darwin-*.txt"))
-	// SemCgo is recorded on Linux only.
+	// SemCgo is recorded on Linux only. Linux thread-pressure files are held to
+	// the clean-tree and PRESSURE_COUNT=6 sample gates; historical darwin/arm64
+	// and VM files predate both.
 	pressure := func(dir, arm string) map[string][]benchfile.Sample {
 		return mustLoad(mustOne(dir, "threads-"+arm+"-*.txt"))
+	}
+	linuxPressure := func(dir, arm string) map[string][]benchfile.Sample {
+		f := mustLoadFile(mustOne(dir, "threads-"+arm+"-*.txt"))
+		if err := checkCleanTree(f); err != nil {
+			fatal(err)
+		}
+		if err := checkMinPressureSamples(f, minPressureSamples); err != nil {
+			fatal(err)
+		}
+		return f.ByName
 	}
 
 	vm := func(name string) map[string][]benchfile.Sample { return mustLoad(filepath.Join(vmResultsDir, name)) }
@@ -389,7 +401,7 @@ func galleryCharts() map[string]string {
 		"thread-pressure.svg": pressureChart(pressure(resultsDir, "rawcgo"), pressure(resultsDir, "gusset"),
 			thRaw, thBefore, thAfter),
 		"thread-pressure-linux-amd64.svg": pressureChartWithBaselines("linux amd64, 4 vCPU",
-			pressure(linuxCrossoverDir, "rawcgo"), pressure(linuxCrossoverDir, "semcgo"), pressure(linuxCrossoverDir, "gusset"),
+			linuxPressure(linuxCrossoverDir, "rawcgo"), linuxPressure(linuxCrossoverDir, "semcgo"), linuxPressure(linuxCrossoverDir, "gusset"),
 			thRaw, thBefore, thAfter),
 	}
 }

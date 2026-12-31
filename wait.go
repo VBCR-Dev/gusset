@@ -63,6 +63,10 @@ func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
 
 func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 	res, takeID, err := s.waitInternal(ctx, ticket)
+	return s.finishWait(ctx, res, takeID, err)
+}
+
+func (s *handleState) finishWait(ctx context.Context, res callResult, takeID uint64, err error) ([]byte, error) {
 	if err != nil {
 		return nil, shutdownCause(ctx, err)
 	}
@@ -111,6 +115,10 @@ var testHookBeforeTakeView atomic.Pointer[func(*handleState)]
 
 func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, error) {
 	res, takeID, err := s.waitInternal(ctx, ticket)
+	return s.finishWaitBuffer(ctx, res, takeID, err)
+}
+
+func (s *handleState) finishWaitBuffer(ctx context.Context, res callResult, takeID uint64, err error) (*Buffer, error) {
 	if err != nil {
 		return nil, shutdownCause(ctx, err)
 	}
@@ -186,6 +194,7 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64, done bool, err error) {
 	if res, done := s.completed[ticket]; done {
 		delete(s.completed, ticket)
+		s.uncollectedCount.Store(int32(len(s.completed)))
 		s.notifyUncollectedLocked()
 		return res, s.collectLocked(ticket), true, nil
 	}
@@ -356,6 +365,12 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	s.pending[ticket] = ticketCh
 	s.mu.Unlock()
 
+	return s.waitRegistered(ctx, ticket, ticketCh)
+}
+
+// waitRegistered waits for a ticket whose channel has already been registered
+// in s.pending (either by waitInternal or by the fused synchronous submit path).
+func (s *handleState) waitRegistered(ctx context.Context, ticket uint64, ticketCh chan callResult) (callResult, uint64, error) {
 	res, received := s.pollResult(ctx, ticketCh)
 	var closing bool
 	if !received {
