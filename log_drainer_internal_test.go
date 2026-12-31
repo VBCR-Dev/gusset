@@ -1,11 +1,16 @@
 package gusset
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -362,15 +367,16 @@ func TestLogDrainer_BudgetOptionsAndClamping(t *testing.T) {
 		}
 	})
 
-	t.Run("WithMaxDrainBytes bounds bytes below and above 64 KiB", func(t *testing.T) {
-		// Below 64 KiB: 2.5 lines budget should cap slice length passed to drainFn.
+	t.Run("WithMaxDrainBytes is a soft limit below and above 64 KiB", func(t *testing.T) {
+		// Below 64 KiB: a budget of two lines and a bit stops after the third
+		// line, and every read still offers the whole buffer.
 		budget := len(line)*2 + 10
 		var calls atomic.Int32
 		var totalBytes atomic.Int64
 		fakeDrain := func(buf []byte) int {
 			calls.Add(1)
-			if len(buf) > budget {
-				t.Errorf("drainFn len(buf) = %d, exceeds budget %d", len(buf), budget)
+			if len(buf) != logDrainerBufSize {
+				t.Errorf("drainFn len(buf) = %d, want the whole %d", len(buf), logDrainerBufSize)
 			}
 			n := copy(buf, line)
 			totalBytes.Add(int64(n))
@@ -381,14 +387,14 @@ func TestLogDrainer_BudgetOptionsAndClamping(t *testing.T) {
 		defer d.Close()
 
 		d.Flush()
-		if got := totalBytes.Load(); got > int64(budget) {
-			t.Fatalf("drained %d bytes, want <= %d", got, budget)
+		if got, want := totalBytes.Load(), int64(3*len(line)); got != want {
+			t.Fatalf("drained %d bytes, want %d", got, want)
 		}
-		if calls.Load() < 2 {
-			t.Fatalf("expected at least 2 drain rounds to reach byte budget, got %d", calls.Load())
+		if got := calls.Load(); got != 3 {
+			t.Fatalf("drainFn called %d times, want 3", got)
 		}
 
-		// Above 64 KiB: 100 KiB budget should perform 2 rounds (64 KiB + 36 KiB).
+		// Above 64 KiB: a 100 KiB budget is reached by the second 64 KiB read.
 		const bigBudget = 100 * 1024
 		var bigCalls atomic.Int32
 		var bigBytes atomic.Int64
@@ -404,8 +410,8 @@ func TestLogDrainer_BudgetOptionsAndClamping(t *testing.T) {
 		defer d2.Close()
 
 		d2.Flush()
-		if got := bigBytes.Load(); got != bigBudget {
-			t.Fatalf("drained %d bytes, want %d", got, bigBudget)
+		if got := bigBytes.Load(); got != 2*logDrainerBufSize {
+			t.Fatalf("drained %d bytes, want %d", got, 2*logDrainerBufSize)
 		}
 		if got := bigCalls.Load(); got != 2 {
 			t.Fatalf("bigDrain called %d times, want 2", got)
@@ -931,6 +937,459 @@ func TestLogDrainer_ReentrantFlushAndCloseNoDeadlock(t *testing.T) {
 			}
 		})
 	})
+}
+
+// fakeLogRing hands out lines as the Rust ring does: everything when it fits,
+// else up to the last whole line that fits, else a cut line (drain_cut).
+type fakeLogRing struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (r *fakeLogRing) log(msgs ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, m := range msgs {
+		r.data = append(r.data, `{"ts_ns":1,"level":"WARN","msg":"`+m+`"}`+"\n"...)
+	}
+}
+
+func (r *fakeLogRing) drain(buf []byte) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := min(len(r.data), len(buf))
+	if n < len(r.data) {
+		if nl := bytes.LastIndexByte(r.data[:n], '\n'); nl >= 0 {
+			n = nl + 1
+		}
+	}
+	copy(buf, r.data[:n])
+	r.data = r.data[n:]
+	return n
+}
+
+// drainOneLine is drain, one line at a time, so a drain takes several rounds.
+func (r *fakeLogRing) drainOneLine(buf []byte) int {
+	r.mu.Lock()
+	n := bytes.IndexByte(r.data, '\n') + 1
+	r.mu.Unlock()
+	return r.drain(buf[:n])
+}
+
+// eachDrainMode runs fn without and with a background goroutine.
+func eachDrainMode(t *testing.T, fn func(t *testing.T, interval time.Duration)) {
+	t.Run("manual", func(t *testing.T) { fn(t, 0) })
+	t.Run("background", func(t *testing.T) { fn(t, time.Millisecond) })
+}
+
+func msgsOf(recs []capturedRecord) []string {
+	msgs := make([]string, len(recs))
+	for i, r := range recs {
+		msgs[i] = r.Msg
+	}
+	return msgs
+}
+
+const drainerTestWait = 20 * time.Second
+
+// within fails the test when fn has not returned after drainerTestWait.
+func within(t *testing.T, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); fn() }()
+	select {
+	case <-done:
+	case <-time.After(drainerTestWait):
+		t.Fatalf("%s did not return", what)
+	}
+}
+
+// A final drain cut short by its context must be done again by the next close.
+func TestLogDrainer_InterruptedCloseIsRetried(t *testing.T) {
+	eachDrainMode(t, func(t *testing.T, interval time.Duration) {
+		if interval > 0 {
+			interval = time.Hour // a goroutine to stop, but no tick
+		}
+		var ring fakeLogRing
+		ring.log("a", "b", "c")
+		capH := newCaptureHandler(slog.LevelDebug)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		d := newLogDrainer(&callbackHandler{handleFn: func(c context.Context, r slog.Record) error {
+			cancel()
+			return capH.Handle(c, r)
+		}}, interval, ring.drainOneLine, WithMaxDrainRounds(10))
+
+		if err := d.CloseContext(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("CloseContext = %v, want context.Canceled", err)
+		}
+		if got := msgsOf(capH.snapshot()); !slices.Equal(got, []string{"a"}) {
+			t.Fatalf("delivered %v before the context ended, want [a]", got)
+		}
+		if err := d.CloseContext(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("CloseContext with the ended context = %v, want context.Canceled", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if got := msgsOf(capH.snapshot()); !slices.Equal(got, []string{"a", "b", "c"}) {
+			t.Fatalf("delivered %v after Close, want [a b c]", got)
+		}
+		// Closed now, so an ended context no longer matters.
+		if err := d.CloseContext(ctx); err != nil {
+			t.Fatalf("CloseContext on a closed drainer = %v, want nil", err)
+		}
+	})
+}
+
+// A byte budget must never split a record, whatever its size.
+func TestLogDrainer_ByteBudgetKeepsRecordsWhole(t *testing.T) {
+	want := make([]string, 40)
+	for i := range want {
+		want[i] = fmt.Sprintf("record %02d", i)
+	}
+	for _, budget := range []int{1, 10, 50, 100, 128, logDrainerBufSize + 1} {
+		t.Run(strconv.Itoa(budget), func(t *testing.T) {
+			var ring fakeLogRing
+			ring.log(want...)
+			capH := newCaptureHandler(slog.LevelDebug)
+			d := newLogDrainer(capH, 0, ring.drain, WithMaxDrainBytes(budget))
+			for d.Flush() > 0 {
+			}
+			if err := d.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			recs := capH.snapshot()
+			if got := msgsOf(recs); !slices.Equal(got, want) {
+				t.Fatalf("delivered %q, want %q", got, want)
+			}
+			for _, r := range recs {
+				if r.Level != slog.LevelWarn {
+					t.Fatalf("%q arrived at %v, want WARN", r.Msg, r.Level)
+				}
+			}
+		})
+	}
+
+	t.Run("live ring", func(t *testing.T) {
+		drainRingClean()
+		h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer h.Close()
+		if _, err := h.Call(context.Background(), []byte{14, 20}); err != nil {
+			t.Fatalf("Call mode 14: %v", err)
+		}
+		capH := newCaptureHandler(slog.LevelDebug)
+		d := NewLogDrainer(capH, 0, WithMaxDrainBytes(300))
+		for d.Flush() > 0 {
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		recs := capH.snapshot()
+		if len(recs) < 20 {
+			t.Fatalf("delivered %d records, want at least 20", len(recs))
+		}
+		for _, r := range recs {
+			if strings.ContainsAny(r.Msg, "{}") {
+				t.Fatalf("a record arrived in pieces: %q", r.Msg)
+			}
+		}
+	})
+}
+
+// A close must not return nil while another close is still delivering.
+func TestLogDrainer_ConcurrentCloseWaitsForTheFirst(t *testing.T) {
+	eachDrainMode(t, func(t *testing.T, interval time.Duration) {
+		if interval > 0 {
+			interval = time.Hour
+		}
+		var ring fakeLogRing
+		ring.log("a", "b")
+		entered, release := make(chan struct{}), make(chan struct{})
+		var handled atomic.Int32
+		d := newLogDrainer(&callbackHandler{handleFn: func(context.Context, slog.Record) error {
+			if handled.Load() == 0 {
+				close(entered)
+				<-release
+			}
+			handled.Add(1)
+			return nil
+		}}, interval, ring.drain)
+
+		first := make(chan error, 1)
+		go func() { first <- d.Close() }()
+		<-entered
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if err := d.CloseContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("second CloseContext = %v while the first delivers, want DeadlineExceeded", err)
+		}
+
+		second := make(chan int32, 1)
+		go func() {
+			if err := d.Close(); err != nil {
+				t.Errorf("second Close: %v", err)
+			}
+			second <- handled.Load()
+		}()
+		select {
+		case <-second:
+			t.Error("second Close returned while the first was delivering")
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(release)
+		within(t, "the first Close", func() {
+			if err := <-first; err != nil {
+				t.Errorf("first Close: %v", err)
+			}
+		})
+		if t.Failed() {
+			return
+		}
+		within(t, "the second Close", func() {
+			if got := <-second; got != 2 {
+				t.Errorf("second Close returned after %d records, want 2", got)
+			}
+		})
+	})
+}
+
+func TestLogDrainer_FlushAfterCloseStillDrains(t *testing.T) {
+	eachDrainMode(t, func(t *testing.T, interval time.Duration) {
+		var ring fakeLogRing
+		capH := newCaptureHandler(slog.LevelDebug)
+		d := newLogDrainer(capH, interval, ring.drain)
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		ring.log("late one", "late two")
+		if n := d.Flush(); n != 2 {
+			t.Fatalf("Flush after Close = %d, want 2", n)
+		}
+		ring.log("late three")
+		if n, err := d.FlushContext(context.Background()); n != 1 || err != nil {
+			t.Fatalf("FlushContext after Close = (%d, %v), want (1, nil)", n, err)
+		}
+		if got := len(capH.snapshot()); got != 3 {
+			t.Fatalf("delivered %d records, want 3", got)
+		}
+	})
+}
+
+// A close from the handler returns, and the goroutine that ran the handler
+// does the final drain. With an interval that is the background goroutine,
+// for which a close that waits is waiting for itself.
+func TestLogDrainer_CloseFromHandler(t *testing.T) {
+	closers := map[string]func(*LogDrainer, context.Context) error{
+		"Close":        func(d *LogDrainer, _ context.Context) error { return d.Close() },
+		"CloseContext": func(d *LogDrainer, ctx context.Context) error { return d.CloseContext(ctx) },
+		"Close under a deep stack": func(d *LogDrainer, _ context.Context) error {
+			var deep func(int) error
+			deep = func(n int) error {
+				if n == 0 {
+					return d.Close()
+				}
+				return deep(n - 1)
+			}
+			return deep(200)
+		},
+	}
+	for name, closeIt := range closers {
+		t.Run(name, func(t *testing.T) {
+			eachDrainMode(t, func(t *testing.T, interval time.Duration) {
+				var ring fakeLogRing
+				ring.log("a", "b")
+				capH := newCaptureHandler(slog.LevelDebug)
+				ready, returned := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				var d *LogDrainer
+				d = newLogDrainer(&callbackHandler{handleFn: func(ctx context.Context, r slog.Record) error {
+					<-ready
+					once.Do(func() {
+						ring.log("logged before the close")
+						if err := closeIt(d, ctx); err != nil {
+							t.Errorf("close from the handler: %v", err)
+						}
+						close(returned)
+					})
+					return capH.Handle(ctx, r)
+				}}, interval, ring.drain)
+				close(ready)
+
+				if interval == 0 {
+					within(t, "Flush", func() {
+						if n := d.Flush(); n != 3 {
+							t.Errorf("Flush = %d, want 3 with the final drain", n)
+						}
+					})
+				} else {
+					within(t, "the close from the handler", func() { <-returned })
+					// The background goroutine must finish by itself.
+					within(t, "the background goroutine", func() { <-d.doneCh })
+				}
+				want := []string{"a", "b", "logged before the close"}
+				if got := msgsOf(capH.snapshot()); !slices.Equal(got, want) {
+					t.Fatalf("delivered %q, want %q", got, want)
+				}
+				within(t, "a close from outside", func() {
+					if err := d.Close(); err != nil {
+						t.Errorf("Close: %v", err)
+					}
+				})
+			})
+		})
+	}
+}
+
+// The documented limit: from another goroutine that the handler waits for,
+// only the context ends the wait.
+func TestLogDrainer_CloseFromGoroutineOfHandlerIsBoundedByContext(t *testing.T) {
+	var ring fakeLogRing
+	ring.log("a")
+	var d *LogDrainer
+	d = newLogDrainer(&callbackHandler{handleFn: func(context.Context, slog.Record) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		errs := make(chan error, 2)
+		go func() { errs <- d.CloseContext(ctx) }()
+		go func() { _, err := d.FlushContext(ctx); errs <- err }()
+		for range 2 {
+			if err := <-errs; !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("call from the handler's goroutine = %v, want DeadlineExceeded", err)
+			}
+		}
+		return nil
+	}}, 0, ring.drain)
+	within(t, "Flush", func() { d.Flush() })
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// Two drainers whose handlers flush and close each other must not deadlock,
+// and each close is completed by the goroutine that is delivering.
+func TestLogDrainer_HandlersOfTwoDrainersCloseEachOther(t *testing.T) {
+	var rings [2]fakeLogRing
+	var caps [2]*captureHandler
+	var ds [2]*LogDrainer
+	var both sync.WaitGroup
+	both.Add(2)
+	for i := range ds {
+		rings[i].log("a")
+		caps[i] = newCaptureHandler(slog.LevelDebug)
+		var once sync.Once
+		ds[i] = newLogDrainer(&callbackHandler{handleFn: func(ctx context.Context, r slog.Record) error {
+			once.Do(func() {
+				both.Done()
+				both.Wait() // both are delivering
+				ds[1-i].Flush()
+				rings[1-i].log("b")
+				if err := ds[1-i].Close(); err != nil {
+					t.Errorf("Close: %v", err)
+				}
+			})
+			return caps[i].Handle(ctx, r)
+		}}, 0, rings[i].drain)
+	}
+	within(t, "the two flushes", func() {
+		var wg sync.WaitGroup
+		for _, d := range ds {
+			wg.Go(func() { d.Flush() })
+		}
+		wg.Wait()
+	})
+	for i, d := range ds {
+		if !d.closed.Load() {
+			t.Errorf("drainer %d is not closed", i)
+		}
+		if got := msgsOf(caps[i].snapshot()); !slices.Equal(got, []string{"a", "b"}) {
+			t.Errorf("drainer %d delivered %q, want [a b]", i, got)
+		}
+	}
+}
+
+// Concurrent flushes, the background goroutine and a close deliver every
+// record once, in ring order and never two at a time.
+func TestLogDrainer_ConcurrentFlushesKeepRingOrder(t *testing.T) {
+	eachDrainMode(t, func(t *testing.T, interval time.Duration) {
+		const records = 400
+		var ring fakeLogRing
+		var running atomic.Int32
+		var got []string // written by the handler alone: -race checks it
+		d := newLogDrainer(&callbackHandler{handleFn: func(_ context.Context, r slog.Record) error {
+			if running.Add(1) != 1 {
+				t.Error("the handler runs twice at once")
+			}
+			runtime.Gosched()
+			got = append(got, r.Message)
+			running.Add(-1)
+			return nil
+		}}, interval, ring.drainOneLine)
+
+		want := make([]string, records)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for i := range want {
+				want[i] = strconv.Itoa(i)
+				ring.log(want[i])
+			}
+		})
+		for range 4 {
+			wg.Go(func() {
+				for range records / 2 {
+					if _, err := d.FlushContext(context.Background()); err != nil {
+						t.Errorf("FlushContext: %v", err)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		for d.Flush() > 0 {
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("delivered %d records out of order or incomplete: %v", len(got), got)
+		}
+	})
+}
+
+// A handler panic must not leave the drainer locked or marked closed.
+func TestLogDrainer_HandlerPanicLeavesDrainerUsable(t *testing.T) {
+	var ring fakeLogRing
+	capH := newCaptureHandler(slog.LevelDebug)
+	var calls atomic.Int32
+	d := newLogDrainer(&callbackHandler{handleFn: func(ctx context.Context, r slog.Record) error {
+		if calls.Add(1) <= 2 {
+			panic("handler exploded")
+		}
+		return capH.Handle(ctx, r)
+	}}, 0, ring.drain)
+	for name, call := range map[string]func(){"Flush": func() { d.Flush() }, "Close": func() { _ = d.Close() }} {
+		ring.log("lost to the panic")
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s did not pass the handler's panic on", name)
+				}
+			}()
+			call()
+		}()
+	}
+	ring.log("kept")
+	within(t, "Close", func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	if got := msgsOf(capH.snapshot()); !slices.Equal(got, []string{"kept"}) {
+		t.Fatalf("delivered %q, want [kept]", got)
+	}
 }
 
 var drainBenchSink int

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"log/slog"
 	"math"
+	"reflect"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -24,13 +26,6 @@ const (
 	defaultMaxDrainRounds = 1
 )
 
-var logChunkPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, logDrainerBufSize)
-		return &b
-	},
-}
-
 // LogDrainerOption configures [LogDrainer] draining budgets.
 type LogDrainerOption func(*logDrainerConfig)
 
@@ -41,9 +36,13 @@ type logDrainerConfig struct {
 	maxDrainRoundsSet bool
 }
 
-// WithMaxDrainBytes sets the maximum number of bytes a single [LogDrainer.Flush],
+// WithMaxDrainBytes sets how many bytes a single [LogDrainer.Flush],
 // [LogDrainer.FlushContext], [LogDrainer.Close], or [LogDrainer.CloseContext]
-// call may drain from the Rust log ring.
+// call drains from the Rust log ring before it stops.
+//
+// The limit is soft. It is checked between reads, and a read always takes
+// whole lines, up to 64 KiB, so that no record is split. A call can therefore
+// pass n by less than one read; an n below 64 KiB does not shrink the read.
 //
 // Non-positive values (n <= 0) are clamped to the default bounded 64 KiB
 // snapshot budget so callers cannot reintroduce an unbounded drain loop.
@@ -59,9 +58,9 @@ func WithMaxDrainBytes(n int) LogDrainerOption {
 	}
 }
 
-// WithMaxDrainRounds sets the maximum number of drain iterations a single
-// [LogDrainer.Flush], [LogDrainer.FlushContext], [LogDrainer.Close], or
-// [LogDrainer.CloseContext] call may perform.
+// WithMaxDrainRounds sets the maximum number of reads, of up to 64 KiB each,
+// that a single [LogDrainer.Flush], [LogDrainer.FlushContext],
+// [LogDrainer.Close], or [LogDrainer.CloseContext] call may perform.
 //
 // Non-positive values (n <= 0) are clamped to the default single-round snapshot
 // budget so callers cannot reintroduce an unbounded drain loop.
@@ -132,6 +131,19 @@ type rustLogRecord struct {
 //
 // Plain-text or truncated lines that are not valid JSON objects are forwarded
 // cleanly as raw messages at [slog.LevelInfo].
+//
+// The methods are safe for concurrent use. One call at a time reads the ring
+// and delivers what it read, and the others wait for it, so the handler gets
+// records one at a time and in ring order.
+//
+// The handler may call these methods on the drainer that is running it. A
+// flush then returns 0 and leaves the ring to the next flush, and a close is
+// completed by the call that is running the handler, as [LogDrainer.CloseContext]
+// describes. The same goes for another LogDrainer that is delivering at that
+// moment. This holds on the goroutine that called the handler only. A handler
+// that makes the call on another goroutine and waits for it waits for itself:
+// FlushContext and CloseContext return when their context ends, and Flush and
+// Close never do.
 type LogDrainer struct {
 	handler slog.Handler
 	drainFn func([]byte) int
@@ -139,14 +151,22 @@ type LogDrainer struct {
 	maxDrainBytes  int
 	maxDrainRounds int
 
-	mu  sync.Mutex
-	buf []byte
+	// delivering holds one token while a call reads the ring and runs the
+	// handler. It is a channel, not a mutex, so a context can bound the wait.
+	// It guards buf and entry.
+	delivering chan struct{}
+	buf        []byte
+	entry      rustLogRecord
 
-	stopCh       chan struct{}
-	stopOnce     sync.Once
-	doneCh       chan struct{}
-	finalFlushed atomic.Bool
-	closed       atomic.Bool
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	doneCh   chan struct{}
+
+	// closeAsked is set by a close that could not wait because it was called
+	// from a handler. The call holding delivering then does the final drain.
+	closeAsked atomic.Bool
+	// closed is set, with delivering held, once a final drain has completed.
+	closed atomic.Bool
 }
 
 // NewLogDrainer creates a [LogDrainer] that forwards drained Rust diagnostics
@@ -206,6 +226,7 @@ func newLogDrainer(handler slog.Handler, interval time.Duration, drainFn func([]
 		drainFn:        drainFn,
 		maxDrainBytes:  maxBytes,
 		maxDrainRounds: maxRounds,
+		delivering:     make(chan struct{}, 1),
 		buf:            make([]byte, logDrainerBufSize),
 		stopCh:         make(chan struct{}),
 	}
@@ -229,7 +250,7 @@ func (d *LogDrainer) run(interval time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
-			_, _ = d.flush(context.Background(), true)
+			_, _ = d.flush(context.Background(), d.stopCh)
 		case <-d.stopCh:
 			return
 		}
@@ -247,9 +268,13 @@ func (d *LogDrainer) Flush() int {
 }
 
 // FlushContext drains buffered lines from the Rust log ring up to the
-// configured drain budget, until ctx expires, or until the drainer is closed.
-// It passes ctx to the configured [slog.Handler] and returns the number of log
-// lines emitted along with any context error that interrupted draining.
+// configured drain budget or until ctx ends. It passes ctx to the configured
+// [slog.Handler] and returns the number of log lines emitted along with any
+// context error that interrupted draining.
+//
+// ctx bounds the wait for another flush and is checked before each read. Once
+// a read has taken lines out of the ring they are all delivered, so a slow
+// handler can hold FlushContext past the end of ctx.
 //
 // When the ring is empty, FlushContext performs zero heap allocations.
 func (d *LogDrainer) FlushContext(ctx context.Context) (int, error) {
@@ -259,48 +284,110 @@ func (d *LogDrainer) FlushContext(ctx context.Context) (int, error) {
 	if ctx == nil {
 		return 0, ErrNilContext
 	}
-	return d.flush(ctx, true)
+	return d.flush(ctx, nil)
 }
 
-func (d *LogDrainer) flush(ctx context.Context, honorStop bool) (int, error) {
+// flush waits for its turn and drains once. A close of stop ends it between
+// two reads; nil never does.
+func (d *LogDrainer) flush(ctx context.Context, stop <-chan struct{}) (int, error) {
+	if !d.tryDeliver() {
+		if insideDelivery() {
+			return 0, ctx.Err()
+		}
+		if err := d.waitDeliver(ctx); err != nil {
+			return 0, err
+		}
+	}
+	total, err := d.drain(ctx, stop, false)
+	// Complete a close that the handler asked for. It is checked after the
+	// token is given back, so a request that found the token taken is seen
+	// here or by the call that took the token next.
+	for err == nil && d.closeAsked.Load() && !d.closed.Load() && d.tryDeliver() {
+		var n int
+		n, err = d.drain(ctx, nil, true)
+		total += n
+	}
+	return total, err
+}
+
+// tryDeliver takes the delivering token if it is free.
+func (d *LogDrainer) tryDeliver() bool {
+	select {
+	case d.delivering <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitDeliver takes the delivering token, or returns ctx's error.
+func (d *LogDrainer) waitDeliver(ctx context.Context) error {
+	select {
+	case d.delivering <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// drain reads and delivers up to the budget. The caller holds the delivering
+// token and drain gives it back, also when the handler panics. A final drain
+// that runs to its end marks the drainer closed; one that ctx interrupts does
+// not, so a later close drains again.
+//
+// insideDelivery looks for drain's own stack frame, hence noinline.
+//
+//go:noinline
+func (d *LogDrainer) drain(ctx context.Context, stop <-chan struct{}, final bool) (int, error) {
+	defer func() { <-d.delivering }()
 	total := 0
 	bytesDrained := 0
 	for rounds := 0; rounds < d.maxDrainRounds && bytesDrained < d.maxDrainBytes; rounds++ {
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		if honorStop {
-			select {
-			case <-d.stopCh:
-				return total, nil
-			default:
-			}
-		}
-
-		readCap := min(len(d.buf), d.maxDrainBytes-bytesDrained)
-
-		d.mu.Lock()
-		n := d.drainFn(d.buf[:readCap])
-		if n <= 0 {
-			d.mu.Unlock()
+		select {
+		case <-stop:
 			return total, nil
+		default:
 		}
-		if n > readCap {
-			n = readCap
-		}
-		bp := logChunkPool.Get().(*[]byte)
-		copy((*bp)[:n], d.buf[:n])
-		d.mu.Unlock()
 
+		// Always the whole buffer, which holds the whole ring: a read cut to
+		// the budget left would make Rust's drain_cut split a line.
+		n := min(d.drainFn(d.buf), len(d.buf))
+		if n <= 0 {
+			break
+		}
 		bytesDrained += n
-		total += d.emitPooledChunk(ctx, bp, n)
+		total += d.emitChunk(ctx, d.buf[:n])
+	}
+	if final {
+		d.closed.Store(true)
 	}
 	return total, nil
 }
 
-func (d *LogDrainer) emitPooledChunk(ctx context.Context, bp *[]byte, n int) int {
-	defer logChunkPool.Put(bp)
-	return d.emitChunk(ctx, (*bp)[:n])
+// insideDelivery reports whether the calling goroutine is running the handler
+// of a LogDrainer, this one or another. Waiting for a delivery there could be
+// waiting for itself. It walks the stack, so callers use it only when the
+// token is taken or on close.
+func insideDelivery() bool {
+	self := reflect.ValueOf((*LogDrainer).drain).Pointer()
+	var pcs [64]uintptr
+	for skip := 2; ; skip += len(pcs) {
+		n := runtime.Callers(skip, pcs[:])
+		if n == 0 {
+			return false
+		}
+		frames := runtime.CallersFrames(pcs[:n])
+		for more := true; more; {
+			var f runtime.Frame
+			f, more = frames.Next()
+			if f.Entry == self {
+				return true
+			}
+		}
+	}
 }
 
 func (d *LogDrainer) emitChunk(ctx context.Context, chunk []byte) int {
@@ -328,37 +415,37 @@ func (d *LogDrainer) emitChunk(ctx context.Context, chunk []byte) int {
 
 func (d *LogDrainer) emitLine(ctx context.Context, line []byte) {
 	if line[0] == '{' {
-		var entry rustLogRecord
-		if err := json.Unmarshal(line, &entry); err == nil {
-			level := parseRustLogLevel(entry.Level)
+		d.entry = rustLogRecord{}
+		if err := json.Unmarshal(line, &d.entry); err == nil {
+			level := parseRustLogLevel(d.entry.Level)
 			if !d.handler.Enabled(ctx, level) {
 				return
 			}
 			ts := time.Now()
-			if entry.TsNS > 0 {
-				ts = time.Unix(0, entry.TsNS)
+			if d.entry.TsNS > 0 {
+				ts = time.Unix(0, d.entry.TsNS)
 			}
-			rec := slog.NewRecord(ts, level, entry.Msg, 0)
+			rec := slog.NewRecord(ts, level, d.entry.Msg, 0)
 			var attrs [5]slog.Attr
 			n := 0
-			if entry.TraceID != "" {
-				attrs[n] = slog.String("trace_id", entry.TraceID)
+			if d.entry.TraceID != "" {
+				attrs[n] = slog.String("trace_id", d.entry.TraceID)
 				n++
 			}
-			if entry.SpanID != "" {
-				attrs[n] = slog.String("span_id", entry.SpanID)
+			if d.entry.SpanID != "" {
+				attrs[n] = slog.String("span_id", d.entry.SpanID)
 				n++
 			}
-			if entry.HandleID.set {
-				attrs[n] = slog.Uint64("handle_id", entry.HandleID.v)
+			if d.entry.HandleID.set {
+				attrs[n] = slog.Uint64("handle_id", d.entry.HandleID.v)
 				n++
 			}
-			if entry.Opcode.set {
-				attrs[n] = slog.Uint64("opcode", uint64(entry.Opcode.v))
+			if d.entry.Opcode.set {
+				attrs[n] = slog.Uint64("opcode", uint64(d.entry.Opcode.v))
 				n++
 			}
-			if entry.Ticket.set {
-				attrs[n] = slog.Uint64("ticket", entry.Ticket.v)
+			if d.entry.Ticket.set {
+				attrs[n] = slog.Uint64("ticket", d.entry.Ticket.v)
 				n++
 			}
 			if n > 0 {
@@ -393,15 +480,26 @@ func parseRustLogLevel(s string) slog.Level {
 
 // Close stops the background polling goroutine (if any) and flushes remaining
 // buffered log records up to the configured drain budget. Calling Close more
-// than once is safe.
+// than once is safe. It is [LogDrainer.CloseContext] without a deadline.
 func (d *LogDrainer) Close() error {
 	return d.CloseContext(context.Background())
 }
 
 // CloseContext stops the background polling goroutine (if any) and performs a
 // final bounded drain of remaining buffered log records, returning ctx.Err()
-// if ctx expires before the background goroutine exits or the final drain
-// finishes. Calling CloseContext or [LogDrainer.Close] more than once is safe.
+// if ctx ends before the background goroutine exits or the final drain
+// finishes. As in [LogDrainer.FlushContext], ctx does not interrupt the
+// delivery of lines already read.
+//
+// The drainer is closed once a final drain has completed. Until then every
+// close waits for the one in progress and, if that one was interrupted, drains
+// again; afterwards a close returns nil at once. Flush still works on a closed
+// drainer.
+//
+// Called from the handler of a LogDrainer, CloseContext and Close do not wait
+// for a delivery in progress. They stop the polling and return nil, and the
+// goroutine that is delivering does the final drain after the handler returns.
+// To learn that it has finished, close again from outside the handler.
 func (d *LogDrainer) CloseContext(ctx context.Context) error {
 	if d == nil {
 		return nil
@@ -409,36 +507,40 @@ func (d *LogDrainer) CloseContext(ctx context.Context) error {
 	if ctx == nil {
 		return ErrNilContext
 	}
-	if d.closed.Load() {
-		return nil
-	}
-
 	d.signalStop()
 
-	if d.doneCh != nil {
-		if err := ctx.Err(); err != nil {
-			return err
+	if insideDelivery() {
+		// Ask before trying the token: see flush.
+		d.closeAsked.Store(true)
+		if d.closed.Load() {
+			return nil
 		}
-		select {
-		case <-d.doneCh:
-		case <-ctx.Done():
+		if !d.tryDeliver() {
+			return ctx.Err()
+		}
+	} else {
+		if d.doneCh != nil {
 			select {
 			case <-d.doneCh:
 			default:
-				return ctx.Err()
+				select {
+				case <-d.doneCh:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 		}
-	}
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	if d.finalFlushed.CompareAndSwap(false, true) {
-		if _, err := d.flush(ctx, false); err != nil {
+		if d.closed.Load() {
+			return nil
+		}
+		if err := d.waitDeliver(ctx); err != nil {
 			return err
 		}
-		d.closed.Store(true)
 	}
-	return nil
+	if d.closed.Load() {
+		<-d.delivering
+		return nil
+	}
+	_, err := d.drain(ctx, nil, true)
+	return err
 }
