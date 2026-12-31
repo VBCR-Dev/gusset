@@ -85,6 +85,7 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/go:BenchmarkCrossoverConcurrency": "seed study sweeping 1/2/4/8/GOMAXPROCS callers and cpu-ns/op across spin policies; recorded by `make bench-spin-policy`.",
 	"bench/seed/go:BenchmarkCrossoverParallel":    "seed study, minutes per iteration (512 concurrent calls each); recorded by `make bench-crossover`.",
 	"bench/seed/go:BenchmarkCrossoverSerial":      "seed study; recorded by `make bench-crossover`.",
+	"bench/seed/go:BenchmarkDirectWake":           "seed study comparing RawCgo, default Gusset (single-hop direct wake + adaptive spin), and SpinLowCPU (zero-spin + single-hop direct wake) across 10 us to 1.25 ms serial and parallel workloads; run with `cd bench/seed/go && go test -run '^$' -bench BenchmarkDirectWake -benchtime=200ms -count=6 .`.",
 	"bench/seed/go:BenchmarkPureGoLoopItem":       "seed study; see BenchmarkBatch16.",
 	"bench/seed/go:BenchmarkThreadPressure":       "measures threads, not time, one transport per process; recorded by `make bench-crossover`.",
 	"bench/seed/go:BenchmarkThreadScaling":        "measures threads, not time; recorded by `make bench-scaling`.",

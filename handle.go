@@ -41,6 +41,20 @@ type pendingObservation struct {
 	completedAt time.Time
 }
 
+// Ring consumer ownership states for strict single-consumer exclusion on s.tr.
+const (
+	ringOwnerIdle   int32 = iota // nobody owns s.tr; drainPipe is parked on drainWake
+	ringOwnerDrain               // drainPipe owns s.tr
+	ringOwnerDirect              // a lone waitInternal caller owns s.tr
+)
+
+// directIdleReclaim is how long drainPipe stays parked on drainWake while idle
+// before reclaiming s.tr to park on the pipe behind RingShared.waiting.
+// Keeps drainPipe asleep across serial call bursts while still reclaiming idle
+// handles promptly so external pipe-deadline teardowns and idle-ring checks
+// observe a parked ring reader.
+const directIdleReclaim = 10 * time.Millisecond
+
 // handleState owns the active Gusset runtime session resources (I4).
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
@@ -144,6 +158,27 @@ type handleState struct {
 	// observer != nil (guarded by mu).
 	callTimings    map[uint64]callTiming
 	pendingObserve map[uint64]pendingObservation
+
+	// Single-owner ring handoff state (active when tr != nil).
+	// Strict single-consumer exclusion: only the goroutine matching ringOwner
+	// (drainPipe for ringOwnerDrain, or the lone direct waiter for
+	// ringOwnerDirect) may read or mutate tr.
+	tr                   *ticketReader
+	ringOwner            atomic.Int32
+	inFlightRust         atomic.Int32
+	drainWake            chan struct{}
+	directYieldRequested atomic.Bool
+	directGen            atomic.Uint64
+	// directErr forwards a non-interrupt reader error observed by a direct
+	// waiter to drainPipe so drainPipe remains the sole owner of exitDrain,
+	// ring.Release, and drainDone (guarded by mu).
+	directErr error
+	// pipeDeadlineMu serializes SetReadDeadline between direct-waiter
+	// interrupts, deadline resets, and finishClose's final shutdown deadline.
+	pipeDeadlineMu     sync.Mutex
+	directActive       bool
+	directInterrupted  bool
+	pipeClosedForDrain atomic.Bool
 }
 
 // MaxInlineBytes is the 4 KiB inline copy limit for both ingress and egress (R16).
@@ -311,6 +346,7 @@ func Open(opts ...Option) (*Handle, error) {
 		}(),
 		uncollectedCh: make(chan struct{}, 1),
 		stopCh:        make(chan struct{}),
+		drainWake:     make(chan struct{}, 1),
 		observer:      cfg.observer,
 	}
 	if cfg.observer != nil {
@@ -321,6 +357,21 @@ func Open(opts ...Option) (*Handle, error) {
 	procs := runtime.GOMAXPROCS(0)
 	state.quietProcs.Store(quietAt(procs))
 	state.lastProcs.Store(int32(procs))
+
+	if ring.Attached() {
+		tr := newTicketReader(r)
+		tr.readTelemetry = cfg.observer != nil
+		if err := tr.attachRing(ring); err != nil {
+			ring.Release()
+			_ = ffi.HandleClose(hPtr)
+			_ = r.Close()
+			return nil, err
+		}
+		configureTicketReader(state, tr)
+		tr.takePinner.Pin(&tr.takeBuf[0])
+		state.tr = tr
+		state.ringOwner.Store(ringOwnerIdle)
+	}
 
 	h := &Handle{state: state}
 
@@ -392,10 +443,61 @@ func (s *handleState) close() error {
 }
 
 // beginStop wakes everyone the close must not strand: waiters through closing,
-// parked submitters through stopCh. Only the caller that won closed.Swap runs it.
+// parked submitters through stopCh, and any direct-waiting caller through its
+// pipe read deadline. Only the caller that won closed.Swap runs it.
 func (s *handleState) beginStop() {
 	close(s.closing)
 	s.signalStop()
+	s.interruptDirectAny()
+}
+
+// wakeDrainLocked transitions ringOwner from ringOwnerIdle to ringOwnerDrain
+// and signals drainPipe. Must be called with s.mu held.
+func (s *handleState) wakeDrainLocked() {
+	if s.tr == nil {
+		return
+	}
+	if s.ringOwner.Load() == ringOwnerIdle {
+		s.ringOwner.Store(ringOwnerDrain)
+		s.signalDrainWake()
+	}
+}
+
+func (s *handleState) signalDrainWake() {
+	if s.drainWake != nil {
+		select {
+		case s.drainWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// interruptDirectAny interrupts any active direct waiter parked on s.pipe.
+func (s *handleState) interruptDirectAny() {
+	if s.tr == nil {
+		return
+	}
+	s.pipeDeadlineMu.Lock()
+	if s.directActive && !s.pipeClosedForDrain.Load() {
+		s.directInterrupted = true
+		_ = s.pipe.SetReadDeadline(time.Unix(1, 0))
+	}
+	s.pipeDeadlineMu.Unlock()
+}
+
+// interruptDirectGen interrupts an active direct waiter only if its session
+// generation matches gen (preventing stale context.AfterFunc callbacks from
+// interrupting a later direct waiter).
+func (s *handleState) interruptDirectGen(gen uint64) {
+	if s.tr == nil {
+		return
+	}
+	s.pipeDeadlineMu.Lock()
+	if s.directActive && s.directGen.Load() == gen && !s.pipeClosedForDrain.Load() {
+		s.directInterrupted = true
+		_ = s.pipe.SetReadDeadline(time.Unix(1, 0))
+	}
+	s.pipeDeadlineMu.Unlock()
 }
 
 func (s *handleState) closeContext(ctx context.Context) error {
@@ -460,7 +562,11 @@ func (s *handleState) finishClose() error {
 	// Close and every Submit parked on a permit — blocked forever. The workers
 	// are joined by now and any ticket still unread would be answered
 	// "closed" anyway, so a read deadline ends the reader either way.
+	s.pipeDeadlineMu.Lock()
+	s.pipeClosedForDrain.Store(true)
 	_ = s.pipe.SetReadDeadline(time.Now())
+	s.pipeDeadlineMu.Unlock()
+	s.signalDrainWake()
 	<-s.drainDone
 	_ = s.pipe.Close()
 

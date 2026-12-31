@@ -208,8 +208,9 @@ func TestPipeOnlyAndRingTransportsAgree(t *testing.T) {
 }
 
 // A lone job's poll is twice the recent gap between completions, clamped to
-// [ticketReaderSpin, ticketReaderSpinBusy]; idle gaps do not count, and with
-// more than one job in flight the short window applies.
+// [ticketReaderSpin, ticketReaderSpinBusy], dropping to 0 once gapEWMA exceeds
+// ticketReaderSpinBusy (200 us); under parallel load the budget drops to 0 once
+// gapEWMA exceeds ticketReaderSpin (50 us); idle gaps do not count.
 func TestSpinBudgetFollowsRecentCompletionGaps(t *testing.T) {
 	lone := true
 	tr := &ticketReader{inFlight: func() bool { return lone }}
@@ -219,16 +220,33 @@ func TestSpinBudgetFollowsRecentCompletionGaps(t *testing.T) {
 		{0, ticketReaderSpin},
 		{10 * time.Microsecond, ticketReaderSpin},
 		{60 * time.Microsecond, 120 * time.Microsecond},
-		{time.Millisecond, ticketReaderSpinBusy},
+		{150 * time.Microsecond, ticketReaderSpinBusy},
+		{ticketReaderSpinBusy, ticketReaderSpinBusy},
+		{ticketReaderSpinBusy + time.Microsecond, 0},
+		{time.Millisecond, 0},
 	} {
 		tr.gapEWMA = c.ewma
 		if got := tr.spinBudget(); got != c.want {
-			t.Fatalf("gapEWMA %v: budget %v, want %v", c.ewma, got, c.want)
+			t.Fatalf("serial gapEWMA %v: budget %v, want %v", c.ewma, got, c.want)
+		}
+		if got := tr.directSpinBudget(); got != c.want {
+			t.Fatalf("direct gapEWMA %v: budget %v, want %v", c.ewma, got, c.want)
 		}
 	}
 	lone = false
-	if got := tr.spinBudget(); got != ticketReaderSpin {
-		t.Fatalf("parallel budget %v, want %v", got, ticketReaderSpin)
+	for _, c := range []struct {
+		ewma, want time.Duration
+	}{
+		{0, ticketReaderSpin},
+		{25 * time.Microsecond, ticketReaderSpin},
+		{ticketReaderSpin, ticketReaderSpin},
+		{ticketReaderSpin + time.Microsecond, 0},
+		{time.Millisecond, 0},
+	} {
+		tr.gapEWMA = c.ewma
+		if got := tr.spinBudget(); got != c.want {
+			t.Fatalf("parallel gapEWMA %v: budget %v, want %v", c.ewma, got, c.want)
+		}
 	}
 
 	tr = &ticketReader{}

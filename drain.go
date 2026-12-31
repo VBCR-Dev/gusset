@@ -32,23 +32,8 @@ func inlineCancelError(tag uint64) error {
 	}
 }
 
-// drainPipe reads completion records from the pipe and routes each result.
-func drainPipe(s *handleState) {
-	defer func() {
-		s.signalStop()
-		close(s.drainDone)
-	}()
-	tr := newTicketReader(s.pipe)
-	tr.readTelemetry = s.observer != nil
-	if s.ring.Attached() {
-		// Runs before drainDone closes: close waits on drainDone, so by the
-		// time it returns nothing reads the ring any more.
-		defer s.ring.Release()
-		if err := tr.attachRing(s.ring); err != nil {
-			s.exitDrain(err)
-			return
-		}
-	}
+// configureTicketReader applies the handle's SpinPolicy callbacks to tr.
+func configureTicketReader(s *handleState, tr *ticketReader) {
 	switch s.spinPolicy {
 	case SpinLowCPU:
 		// Disable completion-reader spinning completely and always yield/park.
@@ -82,6 +67,162 @@ func drainPipe(s *handleState) {
 		// the reader yields on every poll.
 		tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || len(s.sem) > 1 }
 	}
+}
+
+func refreshProcs(s *handleState, tr *ticketReader) {
+	if tr.lastTicket.Sub(tr.procsAt) >= gomaxprocsRefresh {
+		tr.procsAt = tr.lastTicket
+		procs := runtime.GOMAXPROCS(0)
+		s.quietProcs.Store(quietAt(procs))
+		s.lastProcs.Store(int32(procs))
+	}
+}
+
+// processRecord converts one completion record (inline or bare ticket) into a
+// callResult and optional Rust take buffer ID. Must be called only by the
+// goroutine that currently holds exclusive ownership of tr (since it reads
+// tr.takeBuf and rec.Data which may alias tr's internal buffers).
+func (s *handleState) processRecord(tr *ticketReader, rec ffi.Record) (res callResult, takeID uint64, copyData bool) {
+	if rec.Inline {
+		switch {
+		case s.closed.Load():
+			return callResult{err: errDrainClosed}, 0, false
+		case rec.CancelTag != 0:
+			return callResult{err: inlineCancelError(rec.CancelTag)}, 0, false
+		case rec.IsErr:
+			// What gusset_take reports for a JobError. The kind stays zero,
+			// FFI_KIND_ENGINE, so it can match no runtime sentinel.
+			return callResult{err: &ffi.Error{Code: ffi.FFI_ERR, DomainCode: rec.DomainCode, Msg: string(rec.Data)}}, 0, false
+		default:
+			return callResult{data: rec.Data}, 0, true
+		}
+	}
+
+	// Synchronize with handle close to eliminate UAF on s.ptr, without
+	// ever blocking. This goroutine used to wait on cgoMu.RLock behind
+	// Close's exclusive lock, so for the whole worker join nobody read the
+	// pipe. On a small pipe (macOS falls back to 512 bytes, 64 tickets,
+	// under memory pressure) workers then sat in the 10 s write backoff and
+	// Close took that long. During a close every result is discarded
+	// anyway, so keep reading and hand each waiter "closed".
+	if !s.enterCgo() {
+		return callResult{err: errDrainClosed}, 0, false
+	}
+
+	// Retrieve result from Rust
+	bufID, outBytes, takeErr := ffi.TakeCopy(s.ptr, rec.Ticket, tr.takeBuf[:])
+	switch {
+	case takeErr != nil:
+		if errors.Is(takeErr, ErrPanic) {
+			s.latchPoisoned()
+		}
+		res = callResult{err: takeErr}
+	case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > MaxInlineBytes):
+		// Keep take()'s Rust buffer until a waiter consumes it. WaitBuffer
+		// wraps with no Go copy; Wait copies out and frees. Wrapping here
+		// forced every Wait of a large result to allocate a *Buffer it
+		// immediately destroyed. The id lives in takeIDs, not callResult,
+		// so a one-byte Call does not pay a larger completion object.
+		res = callResult{data: outBytes}
+		takeID = bufID &^ ffi.TakeOwnedFlag
+	default:
+		var out []byte
+		if len(outBytes) > 0 {
+			out = make([]byte, len(outBytes))
+			copy(out, outBytes)
+		}
+		if bufID > 0 {
+			_ = ffi.BufFree(s.ptr, bufID)
+		}
+		res = callResult{data: out}
+	}
+	s.cgoMu.RUnlock()
+	return res, takeID, false
+}
+
+// waitForDrainOwnership parks drainPipe while ringOwner != ringOwnerDrain.
+// Returns any reader error forwarded by a direct waiter.
+func (s *handleState) waitForDrainOwnership(idleTimer *time.Timer) error {
+	for {
+		s.mu.Lock()
+		owner := s.ringOwner.Load()
+		if owner == ringOwnerDrain {
+			err := s.directErr
+			s.directErr = nil
+			s.mu.Unlock()
+			return err
+		}
+		if owner == ringOwnerIdle && s.closed.Load() {
+			s.ringOwner.Store(ringOwnerDrain)
+			err := s.directErr
+			s.directErr = nil
+			s.mu.Unlock()
+			return err
+		}
+		closedNow := s.closed.Load()
+		s.mu.Unlock()
+
+		if closedNow {
+			// Handle is closing while a direct waiter is winding down; wait for
+			// the direct waiter to hand ownership back via drainWake.
+			<-s.drainWake
+			continue
+		}
+
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		idleTimer.Reset(directIdleReclaim)
+
+		select {
+		case <-s.drainWake:
+			idleTimer.Stop()
+		case <-s.closing:
+			idleTimer.Stop()
+		case <-idleTimer.C:
+			s.mu.Lock()
+			if s.ringOwner.Load() == ringOwnerIdle && s.inFlightRust.Load() == 0 {
+				s.ringOwner.Store(ringOwnerDrain)
+				err := s.directErr
+				s.directErr = nil
+				s.mu.Unlock()
+				return err
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+// drainPipe reads completion records from the pipe and routes each result.
+func drainPipe(s *handleState) {
+	defer func() {
+		s.signalStop()
+		close(s.drainDone)
+	}()
+	tr := s.tr
+	shared := tr != nil
+	if tr == nil {
+		tr = newTicketReader(s.pipe)
+		tr.readTelemetry = s.observer != nil
+		if s.ring.Attached() {
+			// Runs before drainDone closes: close waits on drainDone, so by the
+			// time it returns nothing reads the ring any more.
+			defer s.ring.Release()
+			if err := tr.attachRing(s.ring); err != nil {
+				s.exitDrain(err)
+				return
+			}
+		}
+		configureTicketReader(s, tr)
+		tr.takePinner.Pin(&tr.takeBuf[0])
+	} else {
+		defer s.ring.Release()
+	}
+	defer tr.takePinner.Unpin()
+
 	// handOff delivers a completion and, when that readied a goroutine the
 	// reader's polls will not yield to, yields to it now.
 	handOff := func(ticket uint64, res callResult, takeID uint64, copyData bool) {
@@ -93,23 +234,32 @@ func drainPipe(s *handleState) {
 			runtime.Gosched()
 		}
 	}
-	var procsAt time.Time
-	var takeBuf [MaxInlineBytes]byte
-	var takePinner runtime.Pinner
-	takePinner.Pin(&takeBuf[0])
-	defer takePinner.Unpin()
+
+	var idleTimer *time.Timer
+	if shared {
+		idleTimer = time.NewTimer(directIdleReclaim)
+		idleTimer.Stop()
+		defer idleTimer.Stop()
+	}
 
 	for {
+		if shared && s.ringOwner.Load() != ringOwnerDrain {
+			if err := s.waitForDrainOwnership(idleTimer); err != nil {
+				s.exitDrain(err)
+				return
+			}
+		}
+
 		rec, err := tr.next()
-		if err == nil && tr.lastTicket.Sub(procsAt) >= gomaxprocsRefresh {
-			procsAt = tr.lastTicket
-			procs := runtime.GOMAXPROCS(0)
-			s.quietProcs.Store(quietAt(procs))
-			s.lastProcs.Store(int32(procs))
+		if err == nil {
+			refreshProcs(s, tr)
 		}
 		if err != nil {
 			s.exitDrain(err)
 			return
+		}
+		if shared {
+			s.inFlightRust.Add(-1)
 		}
 
 		ticket := rec.Ticket
@@ -118,75 +268,40 @@ func drainPipe(s *handleState) {
 		// tag) arrived whole in its record: no gusset_take, no registry buffer
 		// or status to free, and no cgoMu. For inline data, deliver copies out
 		// of the reader's buffer only when the ticket is not abandoned.
-		if rec.Inline {
-			if s.observer == nil && s.abandonedCount.Load() > 0 {
-				if abandoned, readied := s.consumeAbandoned(ticket); abandoned {
-					if readied && !tr.yieldsEachPoll() {
-						runtime.Gosched()
-					}
-					continue
+		if rec.Inline && s.observer == nil && s.abandonedCount.Load() > 0 {
+			if abandoned, readied := s.consumeAbandoned(ticket); abandoned {
+				if readied && !tr.yieldsEachPoll() {
+					runtime.Gosched()
 				}
+				if shared {
+					s.maybeReleaseDrainToIdle(tr)
+				}
+				continue
 			}
-			switch {
-			case s.closed.Load():
-				handOff(ticket, callResult{err: errDrainClosed}, 0, false)
-			case rec.CancelTag != 0:
-				handOff(ticket, callResult{err: inlineCancelError(rec.CancelTag)}, 0, false)
-			case rec.IsErr:
-				// What gusset_take reports for a JobError. The kind stays zero,
-				// FFI_KIND_ENGINE, so it can match no runtime sentinel.
-				handOff(ticket, callResult{err: &ffi.Error{Code: ffi.FFI_ERR, DomainCode: rec.DomainCode, Msg: string(rec.Data)}}, 0, false)
-			default:
-				handOff(ticket, callResult{data: rec.Data}, 0, true)
-			}
-			continue
 		}
 
-		// Synchronize with handle close to eliminate UAF on s.ptr, without
-		// ever blocking. This goroutine used to wait on cgoMu.RLock behind
-		// Close's exclusive lock, so for the whole worker join nobody read the
-		// pipe. On a small pipe (macOS falls back to 512 bytes, 64 tickets,
-		// under memory pressure) workers then sat in the 10 s write backoff and
-		// Close took that long. During a close every result is discarded
-		// anyway, so keep reading and hand each waiter "closed".
-		if !s.enterCgo() {
-			handOff(ticket, callResult{err: errDrainClosed}, 0, false)
-			continue
+		res, takeID, copyData := s.processRecord(tr, rec)
+		handOff(ticket, res, takeID, copyData)
+		if shared {
+			s.maybeReleaseDrainToIdle(tr)
 		}
-
-		// Retrieve result from Rust
-		bufID, outBytes, takeErr := ffi.TakeCopy(s.ptr, ticket, takeBuf[:])
-		var res callResult
-		var takeID uint64
-		switch {
-		case takeErr != nil:
-			if errors.Is(takeErr, ErrPanic) {
-				s.latchPoisoned()
-			}
-			res = callResult{err: takeErr}
-		case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > MaxInlineBytes):
-			// Keep take()'s Rust buffer until a waiter consumes it. WaitBuffer
-			// wraps with no Go copy; Wait copies out and frees. Wrapping here
-			// forced every Wait of a large result to allocate a *Buffer it
-			// immediately destroyed. The id lives in takeIDs, not callResult,
-			// so a one-byte Call does not pay a larger completion object.
-			res = callResult{data: outBytes}
-			takeID = bufID &^ ffi.TakeOwnedFlag
-		default:
-			var out []byte
-			if len(outBytes) > 0 {
-				out = make([]byte, len(outBytes))
-				copy(out, outBytes)
-			}
-			if bufID > 0 {
-				_ = ffi.BufFree(s.ptr, bufID)
-			}
-			res = callResult{data: out}
-		}
-		s.cgoMu.RUnlock()
-
-		handOff(ticket, res, takeID, false)
 	}
+}
+
+// maybeReleaseDrainToIdle transitions ringOwnerDrain -> ringOwnerIdle when no
+// Rust jobs are in flight and no buffered/ring records remain, allowing the
+// next lone serial Call to take direct single-hop ownership without waking
+// drainPipe.
+func (s *handleState) maybeReleaseDrainToIdle(tr *ticketReader) {
+	tr.drainWakeTokens()
+	if s.inFlightRust.Load() != 0 || s.closed.Load() || tr.ringReady() || tr.overflowPending() || tr.start != tr.end {
+		return
+	}
+	s.mu.Lock()
+	if s.inFlightRust.Load() == 0 && !s.closed.Load() && s.directErr == nil && s.ringOwner.Load() == ringOwnerDrain {
+		s.ringOwner.Store(ringOwnerIdle)
+	}
+	s.mu.Unlock()
 }
 
 // exitDrain records a drain-reader failure, wakes any pending waiters, and
