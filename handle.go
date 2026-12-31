@@ -30,8 +30,9 @@ type callResult struct {
 // callTiming records Go-side submission timestamps for a ticket when
 // handleState.observer is non-nil.
 type callTiming struct {
-	start   time.Time
-	semWait time.Duration
+	start    time.Time
+	spillDur time.Duration
+	semWait  time.Duration
 }
 
 // pendingObservation holds a completion's CallStats when deliver runs before
@@ -149,10 +150,14 @@ type handleState struct {
 	// observer is the optional per-call telemetry callback (WithCallObserver).
 	// Nil on unobserved handles, keeping GUSSET_FLAG_TELEMETRY clear.
 	observer func(CallStats)
-	// callTimings and pendingObserve are allocated and accessed only when
-	// observer != nil (guarded by mu).
+	// callTimings, pendingObserve, and pendingCollect are allocated and
+	// accessed only when observer != nil (guarded by mu). pendingCollect is
+	// the number of nil entries in pending: calls whose waiter has been sent
+	// its result and has not collected it. It goes up where an entry is set
+	// to nil (deliver, exitDrain) and down in collectLocked, nowhere else.
 	callTimings    map[uint64]callTiming
 	pendingObserve map[uint64]pendingObservation
+	pendingCollect int
 }
 
 // MaxInlineBytes is the 4 KiB inline copy limit for both ingress and egress (R16).

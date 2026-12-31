@@ -41,7 +41,7 @@ func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		res, takeID, err := s.submitPreparedAndWait(ctx, in, 0, nil)
+		res, takeID, err := s.submitPreparedAndWait(ctx, in, 0, nil, nil)
 		return s.finishWait(ctx, res, takeID, err)
 	}
 	return s.callSpill(ctx, in)
@@ -83,6 +83,10 @@ func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) 
 		s.releaseBudget(charge)
 		return nil, errHandlePoisoned
 	}
+	var spill callTiming
+	if s.observer != nil {
+		spill.start = time.Now()
+	}
 	bufID, slice, err := bufAllocFn(s.ptr, n)
 	if err != nil {
 		s.cgoMu.RUnlock()
@@ -94,8 +98,11 @@ func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) 
 	}
 	copy(slice, in)
 	s.cgoMu.RUnlock()
+	if s.observer != nil {
+		spill.spillDur = time.Since(spill.start)
+	}
 
-	res, takeID, err := s.submitPreparedAndWait(ctx, nil, bufID, nil)
+	res, takeID, err := s.submitPreparedAndWait(ctx, nil, bufID, nil, &spill)
 	out, waitErr := s.finishWait(ctx, res, takeID, err)
 	_ = s.bufFree(bufID)
 	s.releaseBudget(charge)
@@ -160,7 +167,7 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 		runtime.KeepAlive(h)
 		return nil, err
 	}
-	res, takeID, err := h.state.submitPreparedAndWait(ctx, rawInput, bufferID, in)
+	res, takeID, err := h.state.submitPreparedAndWait(ctx, rawInput, bufferID, in, nil)
 	out, err := h.state.finishWaitBuffer(ctx, res, takeID, err)
 	if out != nil {
 		out.owner = h
@@ -244,7 +251,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	ticket, _, _, _, _, err := s.submitPrepared(ctx, rawInput, bufferID, buf, false)
+	ticket, _, _, _, _, err := s.submitPrepared(ctx, rawInput, bufferID, buf, nil, false)
 	return ticket, err
 }
 
@@ -252,8 +259,8 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 // Call, CallBytes, and CallBuffer. It registers s.pending[ticket] (or claims
 // an already-completed result) inside the same s.mu lock hold that inserts
 // s.semTickets[ticket], avoiding the extra lock acquisition of Wait.
-func (s *handleState) submitPreparedAndWait(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer) (callResult, uint64, error) {
-	ticket, ticketCh, res, takeID, done, err := s.submitPrepared(ctx, rawInput, bufferID, buf, true)
+func (s *handleState) submitPreparedAndWait(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer, spill *callTiming) (callResult, uint64, error) {
+	ticket, ticketCh, res, takeID, done, err := s.submitPrepared(ctx, rawInput, bufferID, buf, spill, true)
 	if err != nil {
 		return callResult{}, 0, err
 	}
@@ -334,7 +341,10 @@ func (s *handleState) prepareSubmitInput(raw []byte, buf *Buffer, spillBufID uin
 	return rawInput, bufferID, nil
 }
 
-func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer, syncWait bool) (uint64, chan callResult, callResult, uint64, bool, error) {
+// submitPrepared admits and submits one job. spill carries the start time and
+// copy time of an auto-spilled input for the observer; it is nil for every
+// other input and only read when the handle has an observer.
+func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer, spill *callTiming, syncWait bool) (uint64, chan callResult, callResult, uint64, bool, error) {
 	// Fail fast when the caller's context is already cancelled or expired,
 	// before running caller trace code or touching the semaphore.
 	if err := ctx.Err(); err != nil {
@@ -356,10 +366,15 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 	// If its context then ends before it is admitted, it passes the signal on:
 	// the slot is still free, and no later claim may come to wake the next one.
 	woken := false
-	var submitStart time.Time
-	var semWait time.Duration
+	var timing callTiming
+	var admitStart time.Time
 	if s.observer != nil {
-		submitStart = time.Now()
+		admitStart = time.Now()
+		if spill != nil {
+			timing = *spill
+		} else {
+			timing.start = admitStart
+		}
 	}
 	for {
 		select {
@@ -460,7 +475,7 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 	}
 
 	if s.observer != nil {
-		semWait = time.Since(submitStart)
+		timing.semWait = time.Since(admitStart)
 	}
 
 	stampTimeout(ctx, &header)
@@ -557,17 +572,20 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 			deferredObs = obs
 			hasDeferredObs = true
 		} else {
-			s.callTimings[ticket] = callTiming{start: submitStart, semWait: semWait}
+			s.callTimings[ticket] = timing
 		}
+	}
+	if releaseNow {
+		// Under mu, with the pendingObserve entry above: the observer's InFlight
+		// must see both or neither. Never blocks, this call holds the permit.
+		<-s.sem
 	}
 	s.mu.Unlock()
 	s.cgoMu.RUnlock()
-	if releaseNow {
-		<-s.sem
-	}
 	if hasDeferredObs {
-		deferredObs.stats.SemWait = semWait
-		if d := deferredObs.completedAt.Sub(submitStart); d > 0 {
+		deferredObs.stats.SpillDuration = timing.spillDur
+		deferredObs.stats.SemWait = timing.semWait
+		if d := deferredObs.completedAt.Sub(timing.start); d > 0 {
 			deferredObs.stats.TotalDuration = d
 		}
 		s.invokeObserver(deferredObs.stats)
