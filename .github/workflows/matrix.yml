@@ -169,6 +169,13 @@ jobs:
           go test -timeout 10m ./...
           go run ./tools/ci/cigate test-filtered -- go test -run SIMD -count=1 ./bench
 
+      # The raw-cgo half of the SIMD comparison in docs/choosing.md lives in
+      # bench/seed/go, a separate module the step above does not reach. This
+      # checks that Go scalar, Go SIMD, raw cgo and Gusset return the same sum.
+      - name: SIMD kernel parity across raw cgo and Gusset
+        if: success() || failure()
+        run: make test-simd-parity
+
       # Tool CLI contract tests run with GOWORK=off and -count=1 so parent
       # workspace files or cached test results never hide exit-code regressions,
       # and any skipped compiled-binary test fails the job.
@@ -608,13 +615,13 @@ jobs:
       # and drain-exit tests live there, and race plus GOGC=1 is what found the
       # use-after-free and double-Wait park they guard (183b007).
       - name: Go Race Detector
-        run: go test -race -v -timeout 20m . ./tests/e2e/... ./tests/pitfalls/... ./tests/panic_zoo/... ./internal/...
+        run: go test -race -v -timeout 20m . ./tests/e2e/... ./tests/pitfalls/... ./tests/panic_zoo/... ./internal/... ./tests/shutdown ./tests/shutdown_incomplete
 
       # GOGC=1 marks far more aggressively, which is what shakes out a Buffer or
       # Handle being collected while Rust still holds the memory.
       - name: Aggressive GC Test
         if: success() || failure()
-        run: GOGC=1 go test -v -count=5 -timeout 20m . ./tests/e2e/... ./tests/panic_zoo/... ./tests/pitfalls/... ./internal/...
+        run: GOGC=1 go test -v -count=5 -timeout 20m . ./tests/e2e/... ./tests/panic_zoo/... ./tests/pitfalls/... ./internal/... ./tests/shutdown ./tests/shutdown_incomplete
 
   # R14's enforcer (docs/rfc-r14.md). A toolchain bump that changes what a naive
   # second staticlib does, or makes the COMDAT rename unnecessary, or breaks a
@@ -1330,7 +1337,7 @@ jobs:
           echo "BENCH_BASE=$BASE_SHA" >> "$GITHUB_ENV"
           cargo build --locked --release
           go generate ./internal/ffi
-          go test -c -o "$RUNNER_TEMP/new.test" ./bench
+          GOEXPERIMENT=simd go test -c -o "$RUNNER_TEMP/new.test" ./bench
           go test -c -o "$RUNNER_TEMP/new-root.test" .
           go test -c -o "$RUNNER_TEMP/new-isolate.test" ./internal/isolate
           # Forced twice because the self-hosted runner keeps .git between jobs
@@ -1348,7 +1355,7 @@ jobs:
           (cd "$RUNNER_TEMP/base" && cargo build --locked --release \
             && (cd "$here" && go run ./tools/gussetseal -strip-lto -tree "$RUNNER_TEMP/base/target") \
             && go generate ./internal/ffi \
-            && go test -c -o "$RUNNER_TEMP/old.test" ./bench \
+            && GOEXPERIMENT=simd go test -c -o "$RUNNER_TEMP/old.test" ./bench \
             && go test -c -o "$RUNNER_TEMP/old-root.test" . \
             && go test -c -o "$RUNNER_TEMP/old-isolate.test" ./internal/isolate)
 
@@ -1399,8 +1406,9 @@ jobs:
           done
 
       # benchstat exits non-zero only on error, so the threshold is applied by
-      # tools/ci/benchgate: a sec/op row fails the job when it is more than 10%
-      # slower AND its confidence interval does not overlap the base's. A raw
+      # tools/ci/benchgate: a sec/op or cpu-sec/op row (benchstat's name for
+      # cpu-ns/op) fails the job when it is more than 10% slower AND its
+      # confidence interval does not overlap the base's. A raw
       # percentage grep failed run 37855657375 on GussetBufferLarge +14.55%
       # with +-9% and +-7% dispersion, on a commit that only touched tools/.
       - name: Compare and enforce the 10% threshold
@@ -1417,7 +1425,7 @@ jobs:
           set -euo pipefail
           cargo build --locked --release
           go generate ./internal/ffi
-          go test -run '^$' -bench . -skip '^(BenchmarkHandleChurn)$' -benchtime=1s -benchmem -count=10 ./bench/... > new.txt
+          GOEXPERIMENT=simd go test -run '^$' -bench . -skip '^(BenchmarkHandleChurn)$' -benchtime=1s -benchmem -count=10 ./bench/... > new.txt
           go test -run '^$' -bench '^(BenchmarkCallNoopBare|BenchmarkCallNoopTraced)$' -benchtime=1s -benchmem -count=10 . >> new.txt
 
       # R5's noescape claim is only worth something if the allocation count it
@@ -1425,7 +1433,8 @@ jobs:
       # ChannelHop`, which matched the benchmark's name and never read a
       # number. The bounds live in the Makefile (ALLOC_BOUNDS) so `make
       # ci-local` enforces the same ones: ChannelHop (pure Go control) at 0, the
-      # cgo call path at its measured 1. A benchmark absent from new.txt fails.
+      # cgo call path at its measured 1, each with a B/op ceiling. A benchmark
+      # absent from new.txt fails.
       # It reads new.txt only, so a failed regression comparison must not skip
       # it: on 320c56c it never ran because the compare step failed. If new.txt
       # was never written, the gate fails ("a gate that did not run is not a

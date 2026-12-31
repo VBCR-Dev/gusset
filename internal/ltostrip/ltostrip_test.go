@@ -803,3 +803,273 @@ func TestToolPath_RejectsNUL(t *testing.T) {
 		t.Fatalf("ToolPath(--relative.a) = %q, want absolute safe path", abs)
 	}
 }
+
+type rawArEntry struct {
+	field string
+	body  []byte
+}
+
+func buildRawArchive(entries ...rawArEntry) []byte {
+	var b bytes.Buffer
+	b.WriteString("!<arch>\n")
+	for _, e := range entries {
+		fmt.Fprintf(&b, "%-16s%-12d%-6d%-6d%-8s%-10d`\n", e.field, 0, 0, 0, "644", len(e.body))
+		b.Write(e.body)
+		if len(e.body)%2 == 1 {
+			b.WriteByte('\n')
+		}
+	}
+	return b.Bytes()
+}
+
+func bsdBody(name string, payload []byte) []byte {
+	out := make([]byte, 0, len(name)+len(payload))
+	out = append(out, name...)
+	out = append(out, payload...)
+	return out
+}
+
+func TestParseArchive_SpecialMemberRules(t *testing.T) {
+	elfObj := syntheticELF64(".llvmbc", elf.SHT_PROGBITS)
+	machoObj := syntheticMachO64("__LLVM", "__bitcode")
+	validLongNames := []byte("a_very_long_member_name.o/\n")
+	symtabBody := []byte{0, 0, 0, 0}
+
+	t.Run("disguised ELF after regular member fails ReadArchive Scan and Strip", func(t *testing.T) {
+		dir := t.TempDir()
+		cleanObj := read(t, object(t, dir, "a", "a_sym", false))
+		ltoObj := read(t, object(t, dir, "b", "b_sym", true))
+		in := filepath.Join(dir, "disguised.a")
+		data := buildRawArchive(
+			rawArEntry{field: "a.o/", body: cleanObj},
+			rawArEntry{field: "__.SYMDEF", body: ltoObj},
+		)
+		if err := os.WriteFile(in, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadArchive(in); err == nil {
+			t.Error("ReadArchive accepted ELF object disguised as trailing __.SYMDEF")
+		} else if !strings.Contains(err.Error(), in) || !strings.Contains(err.Error(), "offset") {
+			t.Errorf("ReadArchive error %q should name archive path and offset", err)
+		}
+		if _, err := Scan(in); err == nil {
+			t.Error("Scan accepted ELF object disguised as trailing __.SYMDEF")
+		}
+		out := filepath.Join(dir, "out.a")
+		if _, err := Strip(context.Background(), in, out); err == nil {
+			t.Error("Strip accepted ELF object disguised as trailing __.SYMDEF")
+		}
+		if _, err := os.Stat(out); err == nil {
+			t.Error("Strip wrote output for rejected archive")
+		}
+	})
+
+	rejectCases := []struct {
+		name    string
+		entries []rawArEntry
+	}{
+		{
+			name: "non-leading GNU symtab /",
+			entries: []rawArEntry{
+				{field: "a.o/", body: elfObj},
+				{field: "/", body: symtabBody},
+			},
+		},
+		{
+			name: "non-leading GNU symtab /SYM64/",
+			entries: []rawArEntry{
+				{field: "a.o/", body: elfObj},
+				{field: "/SYM64/", body: symtabBody},
+			},
+		},
+		{
+			name: "non-leading BSD symtab __.SYMDEF SORTED",
+			entries: []rawArEntry{
+				{field: "a.o/", body: elfObj},
+				{field: "__.SYMDEF SORTED", body: elfObj},
+			},
+		},
+		{
+			name: "symtab after // long-name table",
+			entries: []rawArEntry{
+				{field: "//", body: validLongNames},
+				{field: "/", body: symtabBody},
+			},
+		},
+		{
+			name: "non-leading // after regular member",
+			entries: []rawArEntry{
+				{field: "a.o/", body: elfObj},
+				{field: "//", body: validLongNames},
+			},
+		},
+		{
+			name: "// after BSD symtab",
+			entries: []rawArEntry{
+				{field: "__.SYMDEF", body: symtabBody},
+				{field: "//", body: validLongNames},
+			},
+		},
+		{
+			name: "duplicate GNU symtab /",
+			entries: []rawArEntry{
+				{field: "/", body: symtabBody},
+				{field: "/", body: elfObj},
+			},
+		},
+		{
+			name: "duplicate symtab / then /SYM64/",
+			entries: []rawArEntry{
+				{field: "/", body: symtabBody},
+				{field: "/SYM64/", body: elfObj},
+			},
+		},
+		{
+			name: "duplicate BSD symtab",
+			entries: []rawArEntry{
+				{field: "__.SYMDEF", body: symtabBody},
+				{field: "__.SYMDEF SORTED", body: elfObj},
+			},
+		},
+		{
+			name: "duplicate // long-name table",
+			entries: []rawArEntry{
+				{field: "//", body: validLongNames},
+				{field: "//", body: validLongNames},
+			},
+		},
+		{
+			name: "// payload with ELF magic",
+			entries: []rawArEntry{
+				{field: "//", body: elfObj},
+			},
+		},
+		{
+			name: "// payload with ELF magic only (no NUL)",
+			entries: []rawArEntry{
+				{field: "//", body: []byte("\x7fELF")},
+			},
+		},
+		{
+			name: "// payload with thin Mach-O magic",
+			entries: []rawArEntry{
+				{field: "//", body: machoObj},
+			},
+		},
+		{
+			name: "// payload with thin Mach-O magic only (no NUL)",
+			entries: []rawArEntry{
+				{field: "//", body: []byte{0xcf, 0xfa, 0xed, 0xfe}},
+			},
+		},
+		{
+			name: "// payload with fat Mach-O magic",
+			entries: []rawArEntry{
+				{field: "//", body: []byte{0xca, 0xfe, 0xba, 0xbe, 0x01, 0x02, 0x03, 0x04}},
+			},
+		},
+		{
+			name: "// payload with raw LLVM bitcode magic",
+			entries: []rawArEntry{
+				{field: "//", body: []byte("BC\xc0\xdebitcode")},
+			},
+		},
+		{
+			name: "// payload with wrapped LLVM bitcode magic",
+			entries: []rawArEntry{
+				{field: "//", body: []byte{0xde, 0xc0, 0x17, 0x0b, 0x01, 0x02}},
+			},
+		},
+		{
+			name: "// payload containing NUL byte",
+			entries: []rawArEntry{
+				{field: "//", body: []byte("long_name.o/\n\x00extra")},
+			},
+		},
+		{
+			name: "BSD #1/len encoding of /",
+			entries: []rawArEntry{
+				{field: "#1/4", body: bsdBody("/\x00\x00\x00", elfObj)},
+			},
+		},
+		{
+			name: "BSD #1/len encoding of /SYM64/",
+			entries: []rawArEntry{
+				{field: "#1/8", body: bsdBody("/SYM64/\x00", elfObj)},
+			},
+		},
+		{
+			name: "BSD #1/len encoding of //",
+			entries: []rawArEntry{
+				{field: "#1/4", body: bsdBody("//\x00\x00", validLongNames)},
+			},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			data := buildRawArchive(tc.entries...)
+			_, err := parseArchive("crafted.a", data)
+			if err == nil {
+				t.Fatalf("parseArchive accepted %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), "crafted.a") || !strings.Contains(err.Error(), "offset") {
+				t.Errorf("error %q must include archive path and offset", err)
+			}
+		})
+	}
+
+	acceptCases := []struct {
+		name     string
+		entries  []rawArEntry
+		wantName string
+	}{
+		{
+			name: "GNU leading / then // then member",
+			entries: []rawArEntry{
+				{field: "/", body: symtabBody},
+				{field: "//", body: validLongNames},
+				{field: "/0", body: []byte("body")},
+			},
+			wantName: "a_very_long_member_name.o",
+		},
+		{
+			name: "GNU leading /SYM64/ then // then member",
+			entries: []rawArEntry{
+				{field: "/SYM64/", body: symtabBody},
+				{field: "//", body: validLongNames},
+				{field: "/0", body: []byte("body")},
+			},
+			wantName: "a_very_long_member_name.o",
+		},
+		{
+			name: "GNU leading // then member",
+			entries: []rawArEntry{
+				{field: "//", body: validLongNames},
+				{field: "/0", body: []byte("body")},
+			},
+			wantName: "a_very_long_member_name.o",
+		},
+		{
+			name: "BSD leading #1/20 __.SYMDEF SORTED then BSD member",
+			entries: []rawArEntry{
+				{field: "#1/20", body: bsdBody("__.SYMDEF SORTED\x00\x00\x00\x00", symtabBody)},
+				{field: "#1/8", body: bsdBody("foo.o\x00\x00\x00", []byte("body"))},
+			},
+			wantName: "foo.o",
+		},
+	}
+
+	for _, tc := range acceptCases {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			data := buildRawArchive(tc.entries...)
+			members, err := parseArchive("valid.a", data)
+			if err != nil {
+				t.Fatalf("parseArchive rejected valid archive (%s): %v", tc.name, err)
+			}
+			if len(members) != 1 || members[0].Name != tc.wantName {
+				t.Errorf("members = %+v; want single member %q", members, tc.wantName)
+			}
+		})
+	}
+}

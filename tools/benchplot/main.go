@@ -470,8 +470,11 @@ func calibratedFromName(name string) (iters int, c calibration, ok bool) {
 }
 
 func humanNanos(ns float64) string {
-	if ns >= 1000 {
+	if ns >= 10000 {
 		return fmt.Sprintf("%.0fµs", ns/1000)
+	}
+	if ns >= 1000 {
+		return fmt.Sprintf("%.1fµs", ns/1000)
 	}
 	return fmt.Sprintf("%.0fns", ns)
 }
@@ -848,6 +851,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	simdMulti, simdNative, simdSSE2 := loadSIMDFiles()
 	simdCopyIn := loadSIMDCopyInFile()
+	simdCgo := loadSIMDCgoFile()
 
 	files := map[string]string{
 		"crossover.svg": crossoverChart(darwin.tm, darwin.works),
@@ -872,16 +876,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// measured 33/90/224/368 and a wall-clock ordering that had since reversed.
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
-	spinPolicy := mustOne(resultsDir, "spin-policy-*.txt")
-	sm := mustLoad(spinPolicy)
-	stale := writeDocTables(sm, *check, darwin, linux)
+	spinFile, spinCaption := loadSpinPolicy(linuxCrossoverDir)
+	stale := writeDocTables(spinFile.ByName, spinCaption, *check, darwin, linux)
 
 	simdBody := renderSIMDBlock(simdMulti, simdNative, simdSSE2)
 	choosingSIMDBody := simdBody + renderSIMDTable(
 		simdCopyIn,
 		"**Per-call buffer allocation + copy-in (`GussetCopyIn`, AVX2).** Unlike `Gusset (copy)` above (which reuses one `Buffer`), `GussetCopyIn` allocates a fresh `Buffer`, copies input bytes, submits, waits, and frees on every call. Cells show `median (min–max)`.",
 		"Gusset → Rust (zero-copy)",
-	)
+	) + renderSIMDCgoBlock(simdCgo)
 	if writeDocBlock(docPath, simdDocBlockName, choosingSIMDBody, *check) {
 		stale = true
 	}
@@ -968,10 +971,14 @@ func discoverWorks(m map[string][]benchfile.Sample) []workPoint {
 	return out
 }
 
-// humanDuration turns the benchmark name's "708ns" / "70us" into a label.
+// humanDuration turns the benchmark name's "708ns" / "1290ns" / "70us" into a label.
 func humanDuration(s string) string {
 	switch {
 	case strings.HasSuffix(s, "ns"):
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "ns"))
+		if err == nil && n >= 1000 {
+			return fmt.Sprintf("%.1f µs", float64(n)/1000)
+		}
 		return strings.TrimSuffix(s, "ns") + " ns"
 	case strings.HasSuffix(s, "us"):
 		n, err := strconv.Atoi(strings.TrimSuffix(s, "us"))
@@ -1040,7 +1047,7 @@ func resolveOne(dir, glob string) (string, error) {
 
 // writeDocTables regenerates the measured tables in docs/choosing.md, or in
 // -check mode reports whether they are stale. It returns true when stale.
-func writeDocTables(sm map[string][]benchfile.Sample, check bool, platforms ...platformData) bool {
+func writeDocTables(sm map[string][]benchfile.Sample, spinCaption string, check bool, platforms ...platformData) bool {
 	doc, err := os.ReadFile(docPath)
 	if err != nil {
 		fatal(err)
@@ -1052,7 +1059,7 @@ func writeDocTables(sm map[string][]benchfile.Sample, check bool, platforms ...p
 	}
 	body := renderDocTables(platforms...)
 	if sm != nil {
-		body += renderSpinPolicyTables(sm)
+		body += renderSpinPolicyTables(sm, spinCaption)
 	}
 	return writeDocBlock(docPath, docBlockName, body, check)
 }
@@ -1151,22 +1158,59 @@ func renderPlatform(b *strings.Builder, p platformData) {
 	// and it does not survive being measured. Generating the division means the
 	// doc cannot claim a per-thread cost the data disagrees with.
 	lo, hi := p.concs[0], p.concs[len(p.concs)-1]
-	var grew, extra, each []string
-	for _, a := range arms {
-		label := a.label
-		if a.name == "RawCgo" {
-			label = "blocking cgo"
+	growth := make([]threadGrowth, len(arms))
+	for i, a := range arms {
+		growth[i] = threadGrowth{
+			label:   a.label,
+			threads: mustMedian(a.m, bench(a, hi), "peakThreads") - mustMedian(a.m, bench(a, lo), "peakThreads"),
+			vszMiB:  mustMedian(a.m, bench(a, hi), "peakVSZmib") - mustMedian(a.m, bench(a, lo), "peakVSZmib"),
 		}
-		from, to := bench(a, lo), bench(a, hi)
-		grew = append(grew, fmt.Sprintf("**%s** for %s",
-			fmtMiB(mustMedian(a.m, to, "peakVSZmib")-mustMedian(a.m, from, "peakVSZmib")), label))
-		extra = append(extra, fmt.Sprintf("%.0f",
-			mustMedian(a.m, to, "peakThreads")-mustMedian(a.m, from, "peakThreads")))
-		each = append(each, fmt.Sprintf("%.0f MiB", perThread(a.m, from, to)))
+		if a.name == "RawCgo" {
+			growth[i].label = "blocking cgo"
+		}
 	}
-	fmt.Fprintf(b, "\nAcross that sweep (%d → %d in-flight calls) reserved *virtual* address space grew by "+
-		"%s, over %s extra OS threads — **%s per thread** respectively.\n",
-		lo, hi, andList(grew), andList(extra), andList(each))
+	b.WriteString("\n" + addressSpaceSentence(lo, hi, growth))
+}
+
+// threadGrowth is how far one transport's median peak OS threads and reserved
+// virtual address space rose across a concurrency sweep.
+type threadGrowth struct {
+	label           string
+	threads, vszMiB float64
+}
+
+// minThreadsToDivide is the smallest thread growth a per-thread figure is quoted
+// for. Below it the process's own address-space noise swamps the quotient: a
+// median growth of half a thread once published "0 extra OS threads" beside
+// "137 MiB per thread".
+const minThreadsToDivide = 3
+
+// addressSpaceSentence states the address space each transport reserved across
+// the sweep, and the per-thread cost for every transport that added enough
+// threads to divide by.
+func addressSpaceSentence(lo, hi int, arms []threadGrowth) string {
+	var grew, extra, each, eachLabels, few []string
+	for _, a := range arms {
+		grew = append(grew, fmt.Sprintf("**%s** for %s", fmtMiB(a.vszMiB), a.label))
+		// The median of an even sample count can fall on a half thread.
+		extra = append(extra, strconv.FormatFloat(a.threads, 'f', -1, 64))
+		if a.threads < minThreadsToDivide {
+			few = append(few, a.label)
+			continue
+		}
+		each = append(each, fmt.Sprintf("%.0f MiB", a.vszMiB/a.threads))
+		eachLabels = append(eachLabels, a.label)
+	}
+	s := fmt.Sprintf("Across that sweep (%d → %d in-flight calls) reserved *virtual* address space grew by "+
+		"%s, over %s extra OS threads", lo, hi, andList(grew), andList(extra))
+	if len(few) == 0 {
+		return s + fmt.Sprintf(" — **%s per thread** respectively.\n", andList(each))
+	}
+	s += " respectively"
+	if len(each) > 0 {
+		s += fmt.Sprintf(" — **%s per thread** for %s", andList(each), andList(eachLabels))
+	}
+	return s + fmt.Sprintf(". %s added too few threads to divide by.\n", andList(few))
 }
 
 // andList joins items as prose: "a and b", or "a, b, and c".
@@ -1175,15 +1219,6 @@ func andList(items []string) string {
 		return strings.Join(items, " and ")
 	}
 	return strings.Join(items[:len(items)-1], ", ") + ", and " + items[len(items)-1]
-}
-
-// perThread is the virtual address space one extra OS thread costs, in MiB.
-func perThread(m map[string][]benchfile.Sample, lo, hi string) float64 {
-	dThreads := mustMedian(m, hi, "peakThreads") - mustMedian(m, lo, "peakThreads")
-	if dThreads <= 0 {
-		return 0
-	}
-	return (mustMedian(m, hi, "peakVSZmib") - mustMedian(m, lo, "peakVSZmib")) / dThreads
 }
 
 func fmtMiB(mib float64) string {

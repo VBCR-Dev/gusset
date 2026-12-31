@@ -93,7 +93,7 @@ func TestExitCode0_CleanAndHelp(t *testing.T) {
 	), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stdout, stderr, code := runBenchgate(t, "allocs", "-max", "ChannelHop=0", allocFile)
+	stdout, stderr, code := runBenchgate(t, "allocs", "-max", "ChannelHop=0", "-max-bytes", "ChannelHop=0", allocFile)
 	if code != 0 {
 		t.Fatalf("clean allocs exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
 	}
@@ -150,6 +150,7 @@ func TestExitCode2_UsageErrors(t *testing.T) {
 		{"allocs_unknown_flag", []string{"allocs", "-nope", f}, "flag provided but not defined"},
 		{"allocs_missing_max", []string{"allocs", f}, "usage:"},
 		{"allocs_duplicate_max", []string{"allocs", "-max", "ChannelHop=0", "-max", "ChannelHop=1", f}, "duplicate bound"},
+		{"allocs_duplicate_max_bytes", []string{"allocs", "-max-bytes", "ChannelHop=0", "-max-bytes", "ChannelHop=1", f}, "duplicate bound"},
 		{"allocs_extra_arg", []string{"allocs", "-max", "ChannelHop=0", f, f}, "usage:"},
 		{"regress_unknown_flag", []string{"regress", "-nope", f}, "flag provided but not defined"},
 		{"regress_extra_arg", []string{"regress", f, f}, "usage:"},
@@ -185,6 +186,22 @@ func TestExitCode3_Findings(t *testing.T) {
 		}
 		if !strings.Contains(stderr, "exceeds the bound") {
 			t.Errorf("stderr = %q, want bound violation", stderr)
+		}
+	})
+
+	t.Run("allocs_over_bytes_bound", func(t *testing.T) {
+		over := filepath.Join(dir, "over_bytes.txt")
+		if err := os.WriteFile(over, []byte(
+			"BenchmarkChannelHop-8 1000 50 ns/op 16 B/op 0 allocs/op\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, code := runBenchgate(t, "allocs", "-max", "ChannelHop=0", "-max-bytes", "ChannelHop=8", over)
+		if code != 3 {
+			t.Fatalf("exit %d, want 3\nstderr: %s", code, stderr)
+		}
+		if !strings.Contains(stderr, "16 B/op exceeds the bound of 8") {
+			t.Errorf("stderr = %q, want B/op bound violation", stderr)
 		}
 	})
 

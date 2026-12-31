@@ -22,6 +22,9 @@ const (
 	ActionSubmitAndDiscard
 	// ActionSubmitOnly submits a fire-and-forget job without waiting (submit.go:L276-L292).
 	ActionSubmitOnly
+	// ActionAllocBuffer calls allocBuffer (buffer.go:L134-L176), checking poison
+	// guards and latching poison + signaling stopCh on Rust ErrPanic/ErrPoisoned.
+	ActionAllocBuffer
 )
 
 // HandleConfig configures a small-step exploration of concurrent Handle
@@ -37,6 +40,15 @@ type HandleConfig struct {
 	NeedsTake bool
 	// RunClose enables the concurrent Close actor (handle.go:L276-L338).
 	RunClose bool
+	// MaxUncollected enforces the uncollected completion ceiling in submitPrepared
+	// (submit.go:L351-L399). 0 disables the ceiling.
+	MaxUncollected int
+	// WorkerPanics causes worker execution to panic, poison the Rust handle, and
+	// emit a panic completion that drainPipe latches (drain.go:L162-L166).
+	WorkerPanics bool
+	// AllocBufferTriggersPanic causes ffi.BufAlloc to return ErrPanic/ErrPoisoned,
+	// exercising allocBuffer's poison latch (buffer.go:L167-L173).
+	AllocBufferTriggersPanic bool
 
 	// Fault-injection mutations (all false for the contracted production protocol):
 
@@ -55,6 +67,18 @@ type HandleConfig struct {
 	// DrainExitSkipPendingWake exits drainPipe without sending waiterErr to
 	// pending waiters (violates drain.go:L56-L62).
 	DrainExitSkipPendingWake bool
+	// SubmitSkipPoisonGuard skips checking s.poisoned before entering Rust in
+	// submitInput / allocBuffer (violates I2 / R10).
+	SubmitSkipPoisonGuard bool
+	// AllocBufferSkipPoisonLatch omits s.latchPoisoned() when ffi.BufAlloc
+	// returns ErrPanic/ErrPoisoned (violates buffer.go:L169-L171).
+	AllocBufferSkipPoisonLatch bool
+	// PoisonSkipStopSignal omits closing s.stopCh inside latchPoisoned()
+	// (violates handle.go:L599-L602).
+	PoisonSkipStopSignal bool
+	// UncollectedKeepPermitOnBlock parks at maxUncollected without releasing
+	// the s.sem permit (violates submit.go:L364-L366).
+	UncollectedKeepPermitOnBlock bool
 }
 
 type callerPC uint8
@@ -62,6 +86,8 @@ type callerPC uint8
 const (
 	cCheckClosed callerPC = iota
 	cAcquireSem
+	cCheckUncollected
+	cBlockUncollected
 	cEnterCgoSubmit
 	cFFISubmit
 	cRecordSemTicket
@@ -71,15 +97,20 @@ const (
 	cCancelDetach
 	cWaitConsumeTake
 	cDiscard
+	cAllocCheck
+	cAllocEnterCgo
+	cAllocFFI
 	cDone
 )
 
 type callerState struct {
-	action     CallerAction
-	pc         callerPC
-	ticket     uint64
-	takeID     uint64
-	holdingCgo bool
+	action              CallerAction
+	pc                  callerPC
+	ticket              uint64
+	takeID              uint64
+	holdingCgo          bool
+	holdingPermit       bool
+	bypassedPoisonGuard bool
 }
 
 type workerPC uint8
@@ -120,6 +151,7 @@ type pendingEntry struct {
 type pipeCompletion struct {
 	ticket    uint64
 	needsTake bool
+	isPanic   bool
 }
 
 // HandleModel implements Model for concurrent Gusset Handle lifecycle transitions.
@@ -127,14 +159,18 @@ type HandleModel struct {
 	cfg HandleConfig
 
 	// Shared handleState fields (handle.go:L33-L99)
-	semCount        int
-	closed          bool
-	drainExited     bool
-	drainDone       bool
-	ptrValid        bool
-	cgoReaders      int
-	cgoWriterLocked bool
-	pipeDeadlineSet bool
+	semCount            int
+	closed              bool
+	goPoisoned          bool
+	rustPoisoned        bool
+	stopSignaled        bool
+	uncollectedNotified bool
+	drainExited         bool
+	drainDone           bool
+	ptrValid            bool
+	cgoReaders          int
+	cgoWriterLocked     bool
+	pipeDeadlineSet     bool
 
 	nextTicket uint64
 	nextTakeID uint64
@@ -172,7 +208,11 @@ func NewHandleModel(cfg HandleConfig) *HandleModel {
 	}
 	callers := make([]callerState, len(cfg.Callers))
 	for i, act := range cfg.Callers {
-		callers[i] = callerState{action: act, pc: cCheckClosed}
+		pc := cCheckClosed
+		if act == ActionAllocBuffer {
+			pc = cAllocCheck
+		}
+		callers[i] = callerState{action: act, pc: pc}
 	}
 	clPC := clDone
 	if cfg.RunClose {
@@ -258,8 +298,9 @@ func writeSortedUint64Keys(b *strings.Builder, m map[uint64]bool) {
 func (m *HandleModel) CanonicalKey() string {
 	var b strings.Builder
 	b.Grow(192)
-	fmt.Fprintf(&b, "s%d|c%v%v%v%v|cg%d%v|pd%v|nt%d,%d|w%d,%d,%d|d%d,%d,%d,%v,%v|cl%d",
+	fmt.Fprintf(&b, "s%d|c%v%v%v%v|p%v%v%v%v|cg%d%v|pd%v|nt%d,%d|w%d,%d,%d|d%d,%d,%d,%v,%v|cl%d",
 		m.semCount, m.closed, m.drainExited, m.drainDone, m.ptrValid,
+		m.goPoisoned, m.rustPoisoned, m.stopSignaled, m.uncollectedNotified,
 		m.cgoReaders, m.cgoWriterLocked, m.pipeDeadlineSet,
 		m.nextTicket, m.nextTakeID,
 		m.workerPC, m.workerTicket, m.activeJobs,
@@ -308,14 +349,14 @@ func (m *HandleModel) CanonicalKey() string {
 	b.WriteString("|lt:")
 	writeSortedUint64Keys(&b, m.liveTakes)
 	for _, c := range m.callers {
-		fmt.Fprintf(&b, "|C%d,%d,%d,%v", c.pc, c.ticket, c.takeID, c.holdingCgo)
+		fmt.Fprintf(&b, "|C%d,%d,%d,%v,%v,%v", c.pc, c.ticket, c.takeID, c.holdingCgo, c.holdingPermit, c.bypassedPoisonGuard)
 	}
 	return b.String()
 }
 
 func (m *HandleModel) Snapshot() string {
-	return fmt.Sprintf("sem=%d/%d closed=%v ptr=%v cgoR=%d cgoW=%v q=%d pipe=%d pend=%d comp=%d semT=%d ab=%d liveTake=%d drainDone=%v",
-		m.semCount, m.cfg.PoolSize, m.closed, m.ptrValid, m.cgoReaders, m.cgoWriterLocked,
+	return fmt.Sprintf("sem=%d/%d closed=%v pois=%v/%v stop=%v ptr=%v cgoR=%d cgoW=%v q=%d pipe=%d pend=%d comp=%d semT=%d ab=%d liveTake=%d drainDone=%v",
+		m.semCount, m.cfg.PoolSize, m.closed, m.goPoisoned, m.rustPoisoned, m.stopSignaled, m.ptrValid, m.cgoReaders, m.cgoWriterLocked,
 		len(m.rustQueue), len(m.completionPipe), len(m.pending), len(m.completed),
 		len(m.semTickets), len(m.abandoned), len(m.liveTakes), m.drainDone)
 }
@@ -357,7 +398,9 @@ func (m *HandleModel) Enabled(id int) bool {
 		c := &m.callers[id]
 		switch c.pc {
 		case cAcquireSem:
-			return m.semCount < m.cfg.PoolSize || m.drainDone
+			return m.semCount < m.cfg.PoolSize || m.drainDone || m.stopSignaled
+		case cBlockUncollected:
+			return m.closed || m.drainExited || m.stopSignaled || m.uncollectedNotified || len(m.completed) < m.cfg.MaxUncollected
 		case cWaitBlock:
 			pe, ok := m.pending[c.ticket]
 			return ok && pe.delivered
@@ -389,6 +432,19 @@ func (m *HandleModel) Enabled(id int) bool {
 		default:
 			return true
 		}
+	}
+}
+
+// signalStop mirrors handleState.signalStop (handle.go:L589-L595).
+func (m *HandleModel) signalStop() {
+	m.stopSignaled = true
+}
+
+// latchPoisoned mirrors handleState.latchPoisoned (handle.go:L599-L602).
+func (m *HandleModel) latchPoisoned() {
+	m.goPoisoned = true
+	if !m.cfg.PoisonSkipStopSignal {
+		m.signalStop()
 	}
 }
 
@@ -441,6 +497,7 @@ func (m *HandleModel) takeUnclaimedLocked() []uint64 {
 		}
 	}
 	clear(m.completed)
+	m.uncollectedNotified = true
 	return ids
 }
 
@@ -461,21 +518,29 @@ func (m *HandleModel) stepCaller(id int) (string, []Fault) {
 	c := &m.callers[id]
 	switch c.pc {
 	case cCheckClosed:
-		// submit.go:L140-L142
+		// submit.go:L230-L235
 		if m.closed || m.drainExited {
 			c.pc = cDone
 			return "Submit: closed/drainExited -> ErrClosed", nil
+		}
+		if m.goPoisoned && !m.cfg.SubmitSkipPoisonGuard {
+			c.pc = cDone
+			return "Submit: poisoned -> ErrPoisoned", nil
 		}
 		c.pc = cAcquireSem
 		return "Submit: open check ok", nil
 
 	case cAcquireSem:
-		// submit.go:L203-L224
-		if m.drainDone {
+		// submit.go:L314-L353
+		if m.drainDone || m.stopSignaled {
 			c.pc = cDone
-			return "Submit: <-drainDone -> ErrClosed", nil
+			if m.closed || m.drainExited {
+				return "Submit: <-stopCh -> ErrClosed", nil
+			}
+			return "Submit: <-stopCh -> ErrPoisoned", nil
 		}
 		m.semCount++
+		c.holdingPermit = true
 		var faults []Fault
 		if m.semCount > m.cfg.PoolSize {
 			faults = append(faults, Fault{
@@ -485,31 +550,120 @@ func (m *HandleModel) stepCaller(id int) (string, []Fault) {
 		}
 		if m.closed || m.drainExited {
 			m.semCount--
+			c.holdingPermit = false
 			c.pc = cDone
 			return "Submit: acquired sem then saw closed -> release", faults
 		}
-		c.pc = cEnterCgoSubmit
+		if m.goPoisoned && !m.cfg.SubmitSkipPoisonGuard {
+			m.semCount--
+			c.holdingPermit = false
+			c.pc = cDone
+			return "Submit: acquired sem then saw poisoned -> release", faults
+		}
+		if m.cfg.MaxUncollected > 0 {
+			c.pc = cCheckUncollected
+		} else {
+			c.pc = cEnterCgoSubmit
+		}
 		return fmt.Sprintf("Submit: acquired sem (%d/%d)", m.semCount, m.cfg.PoolSize), faults
 
+	case cCheckUncollected:
+		// submit.go:L355-L366
+		if m.closed || m.drainExited {
+			m.semCount--
+			c.holdingPermit = false
+			c.pc = cDone
+			return "Submit: ceiling check saw closed -> release sem", nil
+		}
+		if m.goPoisoned && !m.cfg.SubmitSkipPoisonGuard {
+			m.semCount--
+			c.holdingPermit = false
+			c.pc = cDone
+			return "Submit: ceiling check saw poisoned -> release sem", nil
+		}
+		if len(m.completed) < m.cfg.MaxUncollected {
+			if len(m.completed)+1 < m.cfg.MaxUncollected {
+				m.uncollectedNotified = true
+			}
+			c.pc = cEnterCgoSubmit
+			return fmt.Sprintf("Submit: uncollected %d<%d ok", len(m.completed), m.cfg.MaxUncollected), nil
+		}
+		var faults []Fault
+		if m.cfg.UncollectedKeepPermitOnBlock {
+			c.pc = cBlockUncollected
+			faults = append(faults, Fault{
+				Kind:   FaultPermitLeak,
+				Detail: fmt.Sprintf("submitter blocked on maxUncollected (%d>=%d) while still holding semaphore permit", len(m.completed), m.cfg.MaxUncollected),
+			})
+			return "Submit: ceiling reached -> block [KEPT PERMIT]", faults
+		}
+		m.semCount--
+		c.holdingPermit = false
+		c.pc = cBlockUncollected
+		return fmt.Sprintf("Submit: ceiling %d>=%d -> release sem & block", len(m.completed), m.cfg.MaxUncollected), nil
+
+	case cBlockUncollected:
+		// submit.go:L368-L398
+		if m.closed || m.drainExited || m.stopSignaled || (m.goPoisoned && !m.cfg.SubmitSkipPoisonGuard) {
+			if c.holdingPermit {
+				m.semCount--
+				c.holdingPermit = false
+			}
+			c.pc = cDone
+			if m.closed || m.drainExited {
+				return "Submit: uncollected wait woke on stopCh -> ErrClosed", nil
+			}
+			return "Submit: uncollected wait woke on stopCh -> ErrPoisoned", nil
+		}
+		m.uncollectedNotified = false
+		c.pc = cAcquireSem
+		return "Submit: uncollected wait woke -> retry sem", nil
+
 	case cEnterCgoSubmit:
-		// submit.go:L257-L260
+		// submit.go:L406-L414
 		if !m.enterCgo() {
 			m.semCount--
+			c.holdingPermit = false
 			c.pc = cDone
 			return "Submit: enterCgo false -> release sem, ErrClosed", nil
+		}
+		if m.goPoisoned {
+			if !m.cfg.SubmitSkipPoisonGuard {
+				m.cgoReaders--
+				m.semCount--
+				c.holdingPermit = false
+				c.pc = cDone
+				return "Submit: poisoned under cgoMu -> release sem, ErrPoisoned", nil
+			}
+			c.bypassedPoisonGuard = true
 		}
 		c.holdingCgo = true
 		c.pc = cFFISubmit
 		return "Submit: enterCgo ok", nil
 
 	case cFFISubmit:
-		// submit.go:L266
+		// submit.go:L421-L432
 		var faults []Fault
 		if !m.ptrValid {
 			faults = append(faults, Fault{
 				Kind:   FaultUseAfterClose,
 				Detail: "ffi.Submit executed after HandleClose cleared s.ptr",
 			})
+		}
+		if c.bypassedPoisonGuard {
+			faults = append(faults, Fault{
+				Kind:   FaultWorkAfterPoison,
+				Detail: "ffi.Submit entered Rust after handle poison was already latched (I2/R10)",
+			})
+		}
+		if m.rustPoisoned {
+			m.cgoReaders--
+			c.holdingCgo = false
+			m.semCount--
+			c.holdingPermit = false
+			m.latchPoisoned()
+			c.pc = cDone
+			return "Submit: ffi.Submit -> ErrPoisoned (latched)", faults
 		}
 		t := m.nextTicket
 		m.nextTicket++
@@ -527,8 +681,9 @@ func (m *HandleModel) stepCaller(id int) (string, []Fault) {
 		return fmt.Sprintf("Submit: ffi.Submit t=%d", t), faults
 
 	case cRecordSemTicket:
-		// submit.go:L276-L292
+		// submit.go:L434-L472
 		t := c.ticket
+		c.holdingPermit = false
 		m.semTickets[t] = true
 		if m.completed[t] {
 			delete(m.semTickets, t)
@@ -553,6 +708,7 @@ func (m *HandleModel) stepCaller(id int) (string, []Fault) {
 		t := c.ticket
 		if m.completed[t] {
 			delete(m.completed, t)
+			m.uncollectedNotified = true
 			takeID, faults := m.collectLocked(t)
 			c.takeID = takeID
 			if takeID != 0 {
@@ -668,6 +824,7 @@ func (m *HandleModel) stepCaller(id int) (string, []Fault) {
 		}
 		if m.completed[t] {
 			delete(m.completed, t)
+			m.uncollectedNotified = true
 			takeID, faults := m.collectLocked(t)
 			m.discardTake(takeID)
 			c.pc = cDone
@@ -680,6 +837,65 @@ func (m *HandleModel) stepCaller(id int) (string, []Fault) {
 		}
 		c.pc = cDone
 		return fmt.Sprintf("Discard(t=%d): marked abandoned", t), nil
+
+	case cAllocCheck:
+		// buffer.go:L141-L146
+		if m.closed {
+			c.pc = cDone
+			return "AllocBuffer: closed -> ErrClosed", nil
+		}
+		if m.goPoisoned && !m.cfg.SubmitSkipPoisonGuard {
+			c.pc = cDone
+			return "AllocBuffer: poisoned -> ErrPoisoned", nil
+		}
+		c.pc = cAllocEnterCgo
+		return "AllocBuffer: open check ok", nil
+
+	case cAllocEnterCgo:
+		// buffer.go:L155-L163
+		if !m.enterCgo() {
+			c.pc = cDone
+			return "AllocBuffer: enterCgo false -> ErrClosed", nil
+		}
+		if m.goPoisoned {
+			if !m.cfg.SubmitSkipPoisonGuard {
+				m.cgoReaders--
+				c.pc = cDone
+				return "AllocBuffer: poisoned under cgoMu -> ErrPoisoned", nil
+			}
+			c.bypassedPoisonGuard = true
+		}
+		c.holdingCgo = true
+		c.pc = cAllocFFI
+		return "AllocBuffer: enterCgo ok", nil
+
+	case cAllocFFI:
+		// buffer.go:L164-L175
+		var faults []Fault
+		if !m.ptrValid {
+			faults = append(faults, Fault{
+				Kind:   FaultUseAfterClose,
+				Detail: "ffi.BufAlloc executed after HandleClose cleared s.ptr",
+			})
+		}
+		if c.bypassedPoisonGuard {
+			faults = append(faults, Fault{
+				Kind:   FaultWorkAfterPoison,
+				Detail: "ffi.BufAlloc entered Rust after handle poison was already latched (I2/R10)",
+			})
+		}
+		m.cgoReaders--
+		c.holdingCgo = false
+		c.pc = cDone
+		if m.rustPoisoned || m.cfg.AllocBufferTriggersPanic {
+			m.rustPoisoned = true
+			if !m.cfg.AllocBufferSkipPoisonLatch {
+				m.latchPoisoned()
+				return "AllocBuffer: ffi.BufAlloc ErrPanic/ErrPoisoned -> latchPoisoned", faults
+			}
+			return "AllocBuffer: ffi.BufAlloc ErrPanic/ErrPoisoned [SKIP LATCH]", faults
+		}
+		return "AllocBuffer: ffi.BufAlloc ok", faults
 	}
 
 	return "caller noop", nil
@@ -706,6 +922,15 @@ func (m *HandleModel) stepWorker() (string, []Fault) {
 	m.workerTicket = 0
 	m.workerPC = wIdle
 	m.activeJobs--
+	if m.cfg.WorkerPanics {
+		m.rustPoisoned = true
+		m.completionPipe = append(m.completionPipe, pipeCompletion{
+			ticket:    t,
+			needsTake: true,
+			isPanic:   true,
+		})
+		return fmt.Sprintf("worker panic t=%d -> rustPoisoned & pipe", t), nil
+	}
 	m.completionPipe = append(m.completionPipe, pipeCompletion{
 		ticket:    t,
 		needsTake: m.cfg.NeedsTake,
@@ -751,13 +976,21 @@ func (m *HandleModel) stepDrain() (string, []Fault) {
 		return fmt.Sprintf("drain enterCgo ok (t=%d)", m.drainCur.ticket), nil
 
 	case dFFITake:
-		// drain.go:L111-L139
+		// drain.go:L158-L186
 		var faults []Fault
 		if !m.ptrValid {
 			faults = append(faults, Fault{
 				Kind:   FaultUseAfterClose,
 				Detail: fmt.Sprintf("drainPipe ffi.Take(t=%d) executed after HandleClose cleared s.ptr", m.drainCur.ticket),
 			})
+		}
+		if m.drainCur.isPanic {
+			m.latchPoisoned()
+			m.drainTakeID = 0
+			m.cgoReaders--
+			m.drainHoldCgo = false
+			m.drainPC = dDeliver
+			return fmt.Sprintf("drain ffi.Take(t=%d) -> ErrPanic (latchPoisoned)", m.drainCur.ticket), faults
 		}
 		id := m.nextTakeID
 		m.nextTakeID++
@@ -831,6 +1064,7 @@ func (m *HandleModel) stepDrain() (string, []Fault) {
 		}
 		m.drainExited = true
 		clear(m.abandoned)
+		m.signalStop()
 		m.drainDone = true
 		m.drainPC = dDone
 		if m.cfg.DrainExitSkipPendingWake {
@@ -844,10 +1078,11 @@ func (m *HandleModel) stepDrain() (string, []Fault) {
 func (m *HandleModel) stepClose() (string, []Fault) {
 	switch m.closePC {
 	case clSetClosed:
-		// handle.go:L277
+		// handle.go:L386-L399 (closed.Swap(true) + beginStop -> signalStop)
 		m.closed = true
+		m.signalStop()
 		m.closePC = clLockCgo
-		return "Close: closed.Swap(true)", nil
+		return "Close: closed.Swap(true) + signalStop", nil
 
 	case clLockCgo:
 		// handle.go:L300

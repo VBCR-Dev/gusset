@@ -206,9 +206,7 @@ func newBufferCharged(s *handleState, id uint64, slice []byte, charge, resultByt
 
 	if id > 0 {
 		// AddCleanup backstop if caller forgets to explicitly Free.
-		buf.cleanup = runtime.AddCleanup(buf, func(info bufferCleanupInfo) {
-			releaseForgottenBuffer(info)
-		}, bufferCleanupInfo{state: s, id: id, budgeted: charge, resultBytes: resultBytes})
+		buf.cleanup = runtime.AddCleanup(buf, releaseForgottenBuffer, bufferCleanupInfo{state: s, id: id, budgeted: charge, resultBytes: resultBytes})
 	}
 
 	return buf
