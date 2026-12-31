@@ -79,6 +79,7 @@ type CallStats struct {
 	ExecDuration time.Duration
 	WorkerID uint32
 	OutcomeFlags uint32
+	SpillDuration time.Duration
 	SemWait time.Duration
 	TotalDuration time.Duration
 	InFlight    int
