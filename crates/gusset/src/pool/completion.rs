@@ -332,8 +332,7 @@ impl Handle {
         } else {
             // For non-inline JobResult::Ok of 81..=4096 bytes published to the
             // ring, carry the payload byte length in word 1 so the Go reader
-            // can allocate one exact-sized 64-byte-aligned slice for
-            // gusset_take copy-out. Always publish 16 bytes to the ring
+            // can allocate one exact-sized slice for gusset_take copy-out. Always publish 16 bytes to the ring
             // (word 1 = 0 otherwise) so reused slots never expose a stale hint,
             // while keeping pipe-only and overflow records as 8-byte tickets.
             let take_len = match &result {

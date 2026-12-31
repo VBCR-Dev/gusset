@@ -3,6 +3,7 @@ package gusset
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -410,4 +411,35 @@ func TestTelemetry_ResultBufBytesTracksLiveRustResultBuffersSeparatelyFromBufByt
 	if stFreed.BufBytes != resultSize {
 		t.Fatalf("BufBytes after resBuf.Free = %d, want %d", stFreed.BufBytes, resultSize)
 	}
+}
+
+// A result Buffer the caller forgets leaves the gauge when its cleanup runs.
+func TestTelemetry_ResultBufBytesReturnsWhenABufferIsForgotten(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	ctx := context.Background()
+	in, err := h.NewBuffer(MaxInlineBytes + 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Free()
+	copy(in.Bytes(), echoInput(MaxInlineBytes+1))
+
+	func() {
+		out, err := h.CallBuffer(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := h.state.resultBufBytes.Load(); got != MaxInlineBytes+1 {
+			t.Fatalf("gauge holds %d bytes, want %d", got, MaxInlineBytes+1)
+		}
+		runtime.KeepAlive(out)
+	}()
+	eventually(t, "the forgotten result to leave the gauge", func() bool {
+		runtime.GC()
+		return h.state.resultBufBytes.Load() == 0
+	})
 }

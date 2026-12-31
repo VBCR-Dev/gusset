@@ -47,12 +47,12 @@ type Buffer struct {
 	// released underneath a live slice. No cycle: the Handle's cleanup argument
 	// is its state, not the Handle.
 	owner *Handle
-	// budgeted is the bytes this buffer holds against WithBufferBudget,
-	// returned exactly once by Free or the cleanup backstop.
+	// budgeted is the bytes this buffer holds against WithBufferBudget, or,
+	// negative, the bytes a Rust-backed result holds in resultBufBytes. It is
+	// returned exactly once by Free or the cleanup backstop. A buffer is one or
+	// the other, and a second field would move Buffer out of the 96-byte size
+	// class.
 	budgeted int64
-	// resultBytes is the bytes this Rust-backed result buffer holds against
-	// handleState.resultBufBytes, returned exactly once by Free or cleanup.
-	resultBytes int64
 }
 
 // ErrBufferBudget is returned by NewBuffer when the handle's live
@@ -71,10 +71,8 @@ var ErrBufferInFlight = errors.New("gusset: buffer has an in-flight job")
 type bufferCleanupInfo struct {
 	state *handleState
 	id    uint64
-	// budgeted is the bytes this buffer holds against WithBufferBudget.
+	// budgeted is Buffer.budgeted.
 	budgeted int64
-	// resultBytes is the bytes this buffer holds against handleState.resultBufBytes.
-	resultBytes int64
 }
 
 // NewBuffer allocates a 64-byte aligned buffer in Rust-owned memory (R16).
@@ -127,10 +125,13 @@ func (s *handleState) releaseBudget(n int64) {
 	}
 }
 
-func (s *handleState) releaseResultBytes(n int64) {
-	if n > 0 {
-		s.resultBufBytes.Add(-n)
+// releaseCharge returns what a Buffer held (see Buffer.budgeted).
+func (s *handleState) releaseCharge(n int64) {
+	if n < 0 {
+		s.resultBufBytes.Add(n)
+		return
 	}
+	s.releaseBudget(n)
 }
 
 // allocBuffer allocates a caller-owned Rust buffer, counted against
@@ -183,30 +184,29 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		return nil, err
 	}
 
-	return newBufferCharged(s, id, slice, charge, 0), nil
+	return newBufferCharged(s, id, slice, charge), nil
 }
 
 func newBufferFromRaw(s *handleState, id uint64, slice []byte) *Buffer {
-	var resultBytes int64
-	if id > 0 && s != nil && len(slice) > 0 {
-		resultBytes = int64(len(slice))
-		s.resultBufBytes.Add(resultBytes)
+	var charge int64
+	if id > 0 {
+		s.resultBufBytes.Add(int64(len(slice)))
+		charge = -int64(len(slice))
 	}
-	return newBufferCharged(s, id, slice, 0, resultBytes)
+	return newBufferCharged(s, id, slice, charge)
 }
 
-func newBufferCharged(s *handleState, id uint64, slice []byte, charge, resultBytes int64) *Buffer {
+func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Buffer {
 	buf := &Buffer{
-		id:          id,
-		state:       s,
-		data:        slice,
-		budgeted:    charge,
-		resultBytes: resultBytes,
+		id:       id,
+		state:    s,
+		data:     slice,
+		budgeted: charge,
 	}
 
 	if id > 0 {
 		// AddCleanup backstop if caller forgets to explicitly Free.
-		buf.cleanup = runtime.AddCleanup(buf, releaseForgottenBuffer, bufferCleanupInfo{state: s, id: id, budgeted: charge, resultBytes: resultBytes})
+		buf.cleanup = runtime.AddCleanup(buf, releaseForgottenBuffer, bufferCleanupInfo{state: s, id: id, budgeted: charge})
 	}
 
 	return buf
@@ -216,7 +216,9 @@ func newBufferCharged(s *handleState, id uint64, slice []byte, charge, resultByt
 const heapBufferAlign = 64
 
 // allocAligned64 allocates an n-byte Go slice whose first byte is 64-byte
-// aligned and whose cap == len == n.
+// aligned and whose cap == len == n. Only a Buffer needs that: Call and Wait
+// return an exact-size slice, because the rounding below would make a 1-byte
+// result cost 64.
 //
 // Rounding the allocation request up to a 64-byte multiple lands in a
 // multiple-of-64 Go size class (64, 128, 192, 256, 320, 384, 448, 512, ...,
@@ -225,9 +227,6 @@ const heapBufferAlign = 64
 // alignment check verifies the address and falls back to an over-allocated
 // slice if a future runtime places it off-boundary.
 func allocAligned64(n int) []byte {
-	if n <= 0 {
-		return nil
-	}
 	allocSize := (n + heapBufferAlign - 1) &^ (heapBufferAlign - 1)
 	b := make([]byte, allocSize)
 	//gosree:unsafe inspect slice backing address for 64-byte alignment; pointer is never dereferenced or retained
@@ -249,13 +248,7 @@ func allocAligned64(n int) []byte {
 // reaches here only within the 4 KiB inline limit, which is also all Submit
 // accepts back from an id-0 Buffer.
 func newHeapBuffer(s *handleState, data []byte) *Buffer {
-	backing := make([]byte, len(data)+heapBufferAlign-1)
-	off := 0
-	//gosree:unsafe inspect slice backing address for 64-byte alignment; pointer is never dereferenced or retained
-	if rem := int(uintptr(unsafe.Pointer(unsafe.SliceData(backing))) % heapBufferAlign); rem != 0 {
-		off = heapBufferAlign - rem
-	}
-	view := backing[off : off+len(data) : off+len(data)]
+	view := allocAligned64(len(data))
 	copy(view, data)
 	return &Buffer{state: s, data: view}
 }
@@ -287,8 +280,7 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 // without an explicit Free.
 func releaseForgottenBuffer(info bufferCleanupInfo) {
 	_ = info.state.bufFreeCleanup(info.id)
-	info.state.releaseBudget(info.budgeted)
-	info.state.releaseResultBytes(info.resultBytes)
+	info.state.releaseCharge(info.budgeted)
 }
 
 func (s *handleState) bufFreeCleanup(id uint64) error {
@@ -544,7 +536,6 @@ func (b *Buffer) Free() error {
 	id := b.id
 	state := b.state
 	charge := b.budgeted
-	resultBytes := b.resultBytes
 	// Drop our own view before releasing the lock, so a Bytes that acquires it
 	// next sees freed and never copies this header out.
 	// An id-0 buffer's data is Go memory and is never written after
@@ -560,8 +551,7 @@ func (b *Buffer) Free() error {
 	var err error
 	if state != nil {
 		err = state.bufFree(id)
-		state.releaseBudget(charge)
-		state.releaseResultBytes(resultBytes)
+		state.releaseCharge(charge)
 	}
 	return err
 }
