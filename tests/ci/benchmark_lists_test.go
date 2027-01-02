@@ -94,16 +94,18 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/esc:BenchmarkNoEscape":            "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
 	"bench/seed/esc:BenchmarkPlain":               "escape-analysis demonstration; see BenchmarkNoEscape.",
 
-	"examples/uniffi_bindgen_go:BenchmarkYieldResumeStream":     "requires the gusset_uniffi_engine build tag and the compiled umbrella archive in examples/uniffi_bindgen_go/rust/target/release; run via make test-uniffi-link or go test -tags gusset_uniffi_engine.",
-	"examples/uniffi_bindgen_go:BenchmarkSingleShotCallBuffer":  "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
-	"examples/uniffi_bindgen_go:BenchmarkHostCallbackRoundTrip": "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
-	"bench/wasm:BenchmarkWasmSpin":                              "wazero Wasm sandbox comparison in its own module (bench/wasm/go.mod); recorded by `make bench-wasm`, not part of the product's CI regression gate.",
-	"bench/adversarial:BenchmarkAdversarialTailLatency":         "Tier 1 adversarial stress benchmark (oversubscribed tail latency up to 2048 callers); excluded from PR CI to bound latency and recorded via `make bench-adversarial`.",
-	"bench/adversarial:BenchmarkAdversarialDeadlineStorm":       "Tier 1 adversarial stress benchmark (concurrent cooperative and non-cooperative deadline storms); excluded from PR CI and recorded via `make bench-adversarial`.",
-	"bench/adversarial:BenchmarkAdversarialPanicFirewall":       "Tier 1 adversarial stress benchmark (concurrent Rust panic containment, poisoning, and fresh handle recovery); excluded from PR CI and recorded via `make bench-adversarial`.",
-	"bench/adversarial:BenchmarkAdversarialLargePayload":        "Tier 1 adversarial stress benchmark (1 MiB to 64 MiB round-trip, mode 16, and chunked streaming transfers); excluded from PR CI and recorded via `make bench-adversarial`.",
-	"bench/adversarial:BenchmarkAdversarialMemLimitGC":          "Tier 1 adversarial stress benchmark (GOMEMLIMIT and AdviseMemoryLimit pacing under concurrent Go+Rust churn); excluded from PR CI and recorded via `make bench-adversarial`.",
-	"internal/loadharness:BenchmarkSubprocessHelperProbe":       "unit-test subprocess probe invoked only by TestRunIsolatedBenchmark_DistinctPIDAndMetrics via RunIsolatedBenchmark; not a performance benchmark.",
+	"examples/uniffi_bindgen_go:BenchmarkYieldResumeStream":            "requires the gusset_uniffi_engine build tag and the compiled umbrella archive in examples/uniffi_bindgen_go/rust/target/release; run via make test-uniffi-link or go test -tags gusset_uniffi_engine.",
+	"examples/uniffi_bindgen_go:BenchmarkSingleShotCallBuffer":         "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"examples/uniffi_bindgen_go:BenchmarkHostCallbackRoundTrip":        "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"examples/uniffi_bindgen_go:BenchmarkCallFramed_ChunkCopy_16KiB":   "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"examples/uniffi_bindgen_go:BenchmarkCancelContinuation_DirectABI": "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"bench/wasm:BenchmarkWasmSpin":                                     "wazero Wasm sandbox comparison in its own module (bench/wasm/go.mod); recorded by `make bench-wasm`, not part of the product's CI regression gate.",
+	"bench/adversarial:BenchmarkAdversarialTailLatency":                "Tier 1 adversarial stress benchmark (oversubscribed tail latency up to 2048 callers); excluded from PR CI to bound latency and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialDeadlineStorm":              "Tier 1 adversarial stress benchmark (concurrent cooperative and non-cooperative deadline storms); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialPanicFirewall":              "Tier 1 adversarial stress benchmark (concurrent Rust panic containment, poisoning, and fresh handle recovery); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialLargePayload":               "Tier 1 adversarial stress benchmark (1 MiB to 64 MiB round-trip, mode 16, and chunked streaming transfers); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialMemLimitGC":                 "Tier 1 adversarial stress benchmark (GOMEMLIMIT and AdviseMemoryLimit pacing under concurrent Go+Rust churn); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"internal/loadharness:BenchmarkSubprocessHelperProbe":              "unit-test subprocess probe invoked only by TestRunIsolatedBenchmark_DistinctPIDAndMetrics via RunIsolatedBenchmark; not a performance benchmark.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a

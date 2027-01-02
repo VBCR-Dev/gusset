@@ -93,6 +93,9 @@ type AllocStats struct {
 	// UnifiedDeviceBytes is the part of DeviceLiveBytes that shares physical
 	// RAM with the host (Apple Silicon, integrated GPUs).
 	UnifiedDeviceBytes uint64
+	// LiveContinuations is the number of currently suspended yield-resume
+	// continuations across all open handles.
+	LiveContinuations uint64
 }
 
 // Stats returns the current memory statistics from Rust.

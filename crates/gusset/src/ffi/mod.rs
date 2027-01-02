@@ -48,12 +48,12 @@ assert_eq_align!(AbiLayout, u32);
 
 /// Current Gusset ABI version.
 ///
-/// Version 3 added `FfiStatus.kind` and `FfiStatus.domain_code` (in padding, so
-/// the struct is still 48 bytes), grew `AllocStats` from 24 to 40 bytes, widened
-/// `gusset_handle_open`'s descriptor to `uintptr_t` and moved a ring slot's
-/// record from byte 8 to byte 32. A Go binary built against version 2 refuses
-/// to start against this library rather than misreading any of them.
-pub const GUSSET_ABI_VERSION: u32 = 3;
+/// Version 4 grew `AllocStats` from 40 to 48 bytes (`live_continuations`) and
+/// added `gusset_handle_open_ex` and `gusset_continuation_cancel` for
+/// first-class continuation cancellation and per-handle limits. A Go binary
+/// built against version 3 refuses to start against this library rather than
+/// misreading `AllocStats`.
+pub const GUSSET_ABI_VERSION: u32 = 4;
 
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
@@ -642,7 +642,54 @@ pub unsafe extern "C" fn gusset_handle_open(
                     "wake_handle {wake_handle:#x} is not a file descriptor: it exceeds INT32_MAX"
                 ))
             })?;
-            let handle = Handle::open_classified(pool_size, pipe_write_fd)?;
+            let handle = Handle::open_classified(pool_size, pipe_write_fd, 0, 0)?;
+            let raw = Arc::into_raw(handle) as *mut Handle;
+            ptr::write(out_handle, raw);
+            Ok(())
+        })
+    };
+
+    match res {
+        Ok(()) => FFI_OK,
+        Err(code) => code,
+    }
+}
+
+/// 4a. Opens a handle with explicit per-handle continuation limits and TTL.
+///
+/// `max_continuations == 0` uses [`crate::continuation::DEFAULT_MAX_CONTINUATIONS`]
+/// (256) and `ttl_ms == 0` uses [`crate::continuation::DEFAULT_CONTINUATION_TTL`]
+/// (30,000 ms). All other arguments and refusal rules match [`gusset_handle_open`].
+///
+/// # Safety
+///
+/// `out_handle` must point to writable memory. `status` if non-null must point to writable `FfiStatus`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gusset_handle_open_ex(
+    pool_size: u32,
+    wake_handle: libc::uintptr_t,
+    max_continuations: u32,
+    ttl_ms: u64,
+    out_handle: *mut *mut Handle,
+    status: *mut FfiStatus,
+) -> i32 {
+    if out_handle.is_null() {
+        // SAFETY: FFI caller guarantees `status` is null or valid for writing an `FfiStatus`.
+        return unsafe { refuse_arg(status, "out_handle is null") };
+    }
+
+    // SAFETY: `status` is null or valid for writing an `FfiStatus`, and
+    // `out_handle` was checked non-null and is valid for writing a `*mut Handle`.
+    let res = unsafe {
+        ffi_guard_code(status, || {
+            let pipe_write_fd = i32::try_from(wake_handle).map_err(|_| FfiError {
+                code: FFI_BAD_ARG,
+                ..FfiError::from(format!(
+                    "wake_handle {wake_handle:#x} is not a file descriptor: it exceeds INT32_MAX"
+                ))
+            })?;
+            let handle =
+                Handle::open_classified(pool_size, pipe_write_fd, max_continuations, ttl_ms)?;
             let raw = Arc::into_raw(handle) as *mut Handle;
             ptr::write(out_handle, raw);
             Ok(())
@@ -925,6 +972,42 @@ pub unsafe extern "C" fn gusset_cancel(
             #[cfg(test)]
             fault::trip();
             h.cancel(ticket);
+            Ok(())
+        })
+    };
+
+    handle_outcome(h, res)
+}
+
+/// 8a. Cancels and drops a suspended yield-resume continuation directly in O(1).
+///
+/// Unlike submitting a framed cancel turn, this export never touches the worker
+/// pool and cannot stall behind saturated workers. Returns `FFI_OK` whether or
+/// not `token` was still live (idempotent).
+///
+/// # Safety
+///
+/// `handle` must be a valid handle pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gusset_continuation_cancel(
+    handle: *mut Handle,
+    token: u64,
+    status: *mut FfiStatus,
+) -> i32 {
+    if handle.is_null() {
+        // SAFETY: FFI caller guarantees `status` is null or valid for writing an `FfiStatus`.
+        return unsafe { refuse_arg(status, "handle is null") };
+    }
+
+    // SAFETY: `handle` is non-null and live for the duration of this call per
+    // the FFI contract.
+    let h = unsafe { &*handle };
+    // SAFETY: FFI caller guarantees `status` is null or valid for writing an `FfiStatus`.
+    let res = unsafe {
+        ffi_guard_code(status, || {
+            #[cfg(test)]
+            fault::trip();
+            let _ = h.cancel_continuation(token);
             Ok(())
         })
     };

@@ -475,15 +475,20 @@ impl Handle {
     /// failures (`sys::set_nonblocking`). On success Gusset owns it and has made
     /// it non-blocking (and NOSIGPIPE on Darwin).
     pub fn open(pool_size: u32, pipe_write_fd: i32) -> Result<Arc<Self>, String> {
-        Self::open_classified(pool_size, pipe_write_fd).map_err(PoolError::into_message)
+        Self::open_classified(pool_size, pipe_write_fd, 0, 0).map_err(PoolError::into_message)
     }
 
     /// [`Handle::open`] with the refusal classified: a pool size over the
-    /// ceiling, a negative descriptor and a descriptor that is not the write
-    /// end of a pipe are [`PoolError::BadArg`].
+    /// ceiling, an out-of-range continuation limit, a negative descriptor and a
+    /// descriptor that is not the write end of a pipe are [`PoolError::BadArg`].
+    ///
+    /// `max_continuations == 0` uses [`crate::continuation::DEFAULT_MAX_CONTINUATIONS`]
+    /// and `ttl_ms == 0` uses [`crate::continuation::DEFAULT_CONTINUATION_TTL`].
     pub(crate) fn open_classified(
         pool_size: u32,
         pipe_write_fd: i32,
+        max_continuations: u32,
+        ttl_ms: u64,
     ) -> Result<Arc<Self>, PoolError> {
         install_panic_hook();
 
@@ -493,6 +498,24 @@ impl Handle {
             DEFAULT_POOL_SIZE
         } else {
             raw_pool_size as usize
+        };
+
+        let max_continuations = if max_continuations == 0 {
+            crate::continuation::DEFAULT_MAX_CONTINUATIONS
+        } else {
+            max_continuations as usize
+        };
+        if max_continuations > crate::continuation::MAX_CONTINUATIONS_LIMIT {
+            return Err(PoolError::BadArg(format!(
+                "max_continuations {} exceeds maximum {}",
+                max_continuations,
+                crate::continuation::MAX_CONTINUATIONS_LIMIT
+            )));
+        }
+        let continuation_ttl = if ttl_ms == 0 {
+            crate::continuation::DEFAULT_CONTINUATION_TTL
+        } else {
+            std::time::Duration::from_millis(ttl_ms)
         };
 
         // Every argument is checked before anything changes. The descriptor is
@@ -568,7 +591,7 @@ impl Handle {
             respawn_lock: Mutex::new(()),
             inline_ok,
             ring: std::sync::OnceLock::new(),
-            continuations: Arc::new(ContinuationStore::default()),
+            continuations: Arc::new(ContinuationStore::new(max_continuations, continuation_ttl)),
         });
 
         // Store weak self reference for worker threads. If this were skipped the
@@ -752,14 +775,26 @@ impl Handle {
     /// unknown or already-completed ticket learns so instead of being told
     /// nothing; the C export `gusset_cancel` does not pass the answer on.
     pub fn cancel(&self, ticket: u64) -> bool {
-        let flags = lock_recover(&self.cancel_flags);
-        match flags.get(&ticket) {
-            Some(flag) => {
-                flag.store(true, Ordering::Release);
-                true
+        let found = {
+            let flags = lock_recover(&self.cancel_flags);
+            match flags.get(&ticket) {
+                Some(flag) => {
+                    flag.store(true, Ordering::Release);
+                    true
+                }
+                None => false,
             }
-            None => false,
-        }
+        };
+        // Drop any continuation already inserted by this ticket so a mid-turn
+        // cancel never orphans a slot in the store.
+        let _ = self.continuations.cancel_by_ticket(ticket);
+        found
+    }
+
+    /// Cancels and drops a suspended continuation directly in O(1) without
+    /// submitting a worker-pool turn.
+    pub fn cancel_continuation(&self, token: u64) -> bool {
+        self.continuations.cancel(token)
     }
 
     /// Cancels all currently pending jobs (I3).

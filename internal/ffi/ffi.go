@@ -47,6 +47,8 @@ package ffi
 #cgo nocallback gusset_shutdown
 #cgo noescape gusset_handle_open
 #cgo nocallback gusset_handle_open
+#cgo noescape gusset_handle_open_ex
+#cgo nocallback gusset_handle_open_ex
 #cgo noescape gusset_handle_close
 #cgo nocallback gusset_handle_close
 #cgo noescape gusset_submit
@@ -55,6 +57,8 @@ package ffi
 #cgo nocallback gusset_take
 #cgo noescape gusset_cancel
 #cgo nocallback gusset_cancel
+#cgo noescape gusset_continuation_cancel
+#cgo nocallback gusset_continuation_cancel
 #cgo noescape gusset_cancel_all
 #cgo nocallback gusset_cancel_all
 #cgo noescape gusset_status_free
@@ -274,7 +278,7 @@ const AbiTypeCount = 4
 // AllocStats, RingShared, Slot) and declaration order within each struct. It
 // has to match the count Rust returns from gusset_abi_fields; a mismatch is a
 // refused start.
-const AbiFieldCount = 31
+const AbiFieldCount = 32
 
 // AbiFieldNames labels AbiFieldCount for panic text. The index is the contract.
 var AbiFieldNames = [AbiFieldCount]string{
@@ -299,6 +303,7 @@ var AbiFieldNames = [AbiFieldCount]string{
 	"AllocStats.alloc_count",
 	"AllocStats.device_live_bytes",
 	"AllocStats.unified_device_bytes",
+	"AllocStats.live_continuations",
 	"RingShared.capacity",
 	"RingShared.slot_bytes",
 	"RingShared.waiting",
@@ -375,6 +380,7 @@ type AllocStats struct {
 	AllocCount         uint64
 	DeviceLiveBytes    uint64
 	UnifiedDeviceBytes uint64
+	LiveContinuations  uint64
 }
 
 // AbiLayout retrieves the runtime ABI layout from Rust.
@@ -441,6 +447,7 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Offsetof(stats.alloc_count)),
 		uint32(unsafe.Offsetof(stats.device_live_bytes)),
 		uint32(unsafe.Offsetof(stats.unified_device_bytes)),
+		uint32(unsafe.Offsetof(stats.live_continuations)),
 		uint32(RingOffCapacity),
 		uint32(RingOffSlotBytes),
 		uint32(RingOffWaiting),
@@ -474,6 +481,7 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Sizeof(stats.alloc_count)),
 		uint32(unsafe.Sizeof(stats.device_live_bytes)),
 		uint32(unsafe.Sizeof(stats.unified_device_bytes)),
+		uint32(unsafe.Sizeof(stats.live_continuations)),
 		uint32(unsafe.Sizeof(uint64(0))),
 		uint32(unsafe.Sizeof(uint64(0))),
 		uint32(unsafe.Sizeof(uint32(0))),
@@ -599,6 +607,25 @@ func HandleOpen(poolSize uint32, pipeWriteFD int) (Handle, error) {
 	var cHandle *C.GussetHandle
 	var st C.FfiStatus
 	code := C.gusset_handle_open(C.uint32_t(poolSize), C.uintptr_t(pipeWriteFD), &cHandle, &st)
+	if code != C.FFI_OK {
+		return Handle{}, statusToError(&st)
+	}
+	return Handle{ptr: unsafe.Pointer(cHandle)}, nil
+}
+
+// HandleOpenEx opens a new Rust handle with explicit per-handle continuation
+// limits and TTL (0 uses Gusset defaults).
+func HandleOpenEx(poolSize uint32, pipeWriteFD int, maxContinuations uint32, ttlMS uint64) (Handle, error) {
+	var cHandle *C.GussetHandle
+	var st C.FfiStatus
+	code := C.gusset_handle_open_ex(
+		C.uint32_t(poolSize),
+		C.uintptr_t(pipeWriteFD),
+		C.uint32_t(maxContinuations),
+		C.uint64_t(ttlMS),
+		&cHandle,
+		&st,
+	)
 	if code != C.FFI_OK {
 		return Handle{}, statusToError(&st)
 	}
@@ -1098,6 +1125,13 @@ func Cancel(h Handle, ticket uint64) error {
 	return checkStatus(C.gusset_cancel((*C.GussetHandle)(h.ptr), C.uint64_t(ticket), &st), &st)
 }
 
+// ContinuationCancel cancels and drops a suspended yield-resume continuation
+// directly in O(1) without submitting a worker-pool turn.
+func ContinuationCancel(h Handle, token uint64) error {
+	var st C.FfiStatus
+	return checkStatus(C.gusset_continuation_cancel((*C.GussetHandle)(h.ptr), C.uint64_t(token), &st), &st)
+}
+
 // CancelAll cancels all tasks on handle. How many it cancelled is not reported.
 func CancelAll(h Handle) error {
 	var st C.FfiStatus
@@ -1114,6 +1148,7 @@ func GetAllocStats() AllocStats {
 		AllocCount:         uint64(cStats.alloc_count),
 		DeviceLiveBytes:    uint64(cStats.device_live_bytes),
 		UnifiedDeviceBytes: uint64(cStats.unified_device_bytes),
+		LiveContinuations:  uint64(cStats.live_continuations),
 	}
 }
 

@@ -317,7 +317,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 
 	"github.com/bharathvbcr/gusset"
 )
@@ -503,26 +502,23 @@ func (g *GussetTransport) callTurnBuffer(ctx context.Context, req []byte) (*guss
 	return outBuf, nil
 }
 
-// cancelContinuation notifies Rust to deterministically drop a suspended continuation.
+// cancelContinuation notifies Rust to deterministically drop a suspended continuation
+// directly in O(1) without submitting a turn to the worker pool.
 func (g *GussetTransport) cancelContinuation(token uint64) {
 	if g.handle == nil || token == 0 {
 		return
 	}
-	var frame [9]byte
-	frame[0] = FrameReqCancel
-	binary.BigEndian.PutUint64(frame[1:9], token)
-	cancelCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, _ = g.handle.Call(cancelCtx, frame[:])
+	_ = g.handle.CancelContinuation(token)
 }
 
 // CallFramed executes a framed UniFFI call through the yield-resume trampoline.
 //
-// Each Chunk frame is delivered to onChunk and its backing *gusset.Buffer is freed
-// immediately before pulling the next turn. Each HostCall frame invokes the
-// registered Go callback interface on the caller's goroutine (never holding a Rust
-// worker thread) and submits a Resume frame with the serialized reply. Context
-// cancellation or callback errors send a Cancel frame to release Rust state.
+// Each Chunk frame is copied out of its *gusset.Buffer via Buffer.Read into a
+// reusable Go buffer and the Rust buffer is freed before invoking onChunk. Each
+// HostCall frame invokes the registered Go callback interface on the caller's
+// goroutine (never holding a Rust worker thread or buffer lock) and submits a
+// Resume frame with the serialized reply. Context cancellation or callback
+// errors cancel the continuation directly in O(1) via Handle.CancelContinuation.
 func (g *GussetTransport) CallFramed(ctx context.Context, fnID uint8, args []byte, onChunk func([]byte) error) ([]byte, error) {
 	if g.handle == nil {
 		return nil, ErrTransportClosed
@@ -536,6 +532,7 @@ func (g *GussetTransport) CallFramed(ctx context.Context, fnID uint8, args []byt
 	var pullFrame [13]byte
 	pullFrame[0] = FrameReqResume
 
+	var chunkBuf []byte
 	var activeToken uint64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -549,105 +546,124 @@ func (g *GussetTransport) CallFramed(ctx context.Context, fnID uint8, args []byt
 			return nil, err
 		}
 
-		//lint:ignore SA1019 onChunk receives this view; Buffer.Read would run it under the buffer locks and deadlock a callback that frees or closes.
-		raw := outBuf.Bytes()
-		if len(raw) < 1 {
-			_ = outBuf.Free()
-			g.cancelContinuation(activeToken)
-			return nil, ErrBufferUnderflow
+		var (
+			tag         uint8
+			parsedToken uint64
+			ifaceID     uint32
+			methodID    uint32
+			res         []byte
+			callArgs    []byte
+			chunkLen    int
+		)
+		readErr := outBuf.Read(func(raw []byte) error {
+			if len(raw) < 1 {
+				return ErrBufferUnderflow
+			}
+			tag = raw[0]
+			switch tag {
+			case FrameRespFinal:
+				if len(raw) < 5 {
+					return ErrBufferUnderflow
+				}
+				n := int(binary.BigEndian.Uint32(raw[1:5]))
+				if len(raw) < 5+n {
+					return ErrBufferUnderflow
+				}
+				res = make([]byte, n)
+				copy(res, raw[5:5+n])
+				return nil
+
+			case FrameRespChunk:
+				if len(raw) < 13 {
+					return ErrBufferUnderflow
+				}
+				parsedToken = binary.BigEndian.Uint64(raw[1:9])
+				n := int(binary.BigEndian.Uint32(raw[9:13]))
+				if len(raw) < 13+n {
+					return ErrBufferUnderflow
+				}
+				if cap(chunkBuf) < n {
+					chunkBuf = make([]byte, n)
+				} else {
+					chunkBuf = chunkBuf[:n]
+				}
+				copy(chunkBuf, raw[13:13+n])
+				chunkLen = n
+				return nil
+
+			case FrameRespHostCall:
+				if len(raw) < 21 {
+					return ErrBufferUnderflow
+				}
+				parsedToken = binary.BigEndian.Uint64(raw[1:9])
+				ifaceID = binary.BigEndian.Uint32(raw[9:13])
+				methodID = binary.BigEndian.Uint32(raw[13:17])
+				n := int(binary.BigEndian.Uint32(raw[17:21]))
+				if len(raw) < 21+n {
+					return ErrBufferUnderflow
+				}
+				callArgs = make([]byte, n)
+				copy(callArgs, raw[21:21+n])
+				return nil
+
+			default:
+				return fmt.Errorf("uniffi: unknown response frame tag 0x%%02x", tag)
+			}
+		})
+		_ = outBuf.Free()
+		if readErr != nil {
+			if parsedToken != 0 {
+				g.cancelContinuation(parsedToken)
+			} else {
+				g.cancelContinuation(activeToken)
+			}
+			return nil, mapGussetError(readErr)
 		}
 
-		tag := raw[0]
 		switch tag {
 		case FrameRespFinal:
-			if len(raw) < 5 {
-				_ = outBuf.Free()
-				return nil, ErrBufferUnderflow
-			}
-			n := int(binary.BigEndian.Uint32(raw[1:5]))
-			if len(raw) < 5+n {
-				_ = outBuf.Free()
-				return nil, ErrBufferUnderflow
-			}
-			res := make([]byte, n)
-			copy(res, raw[5:5+n])
-			_ = outBuf.Free()
 			return res, nil
 
 		case FrameRespChunk:
-			if len(raw) < 13 {
-				_ = outBuf.Free()
-				return nil, ErrBufferUnderflow
-			}
-			token := binary.BigEndian.Uint64(raw[1:9])
-			n := int(binary.BigEndian.Uint32(raw[9:13]))
-			if len(raw) < 13+n {
-				_ = outBuf.Free()
-				g.cancelContinuation(token)
-				return nil, ErrBufferUnderflow
-			}
-			activeToken = token
+			activeToken = parsedToken
 			var cbErr error
 			if onChunk != nil {
-				cbErr = onChunk(raw[13 : 13+n])
+				cbErr = onChunk(chunkBuf[:chunkLen])
 			}
-			_ = outBuf.Free()
 			if cbErr != nil {
-				g.cancelContinuation(token)
+				g.cancelContinuation(parsedToken)
 				return nil, cbErr
 			}
 			if err := ctx.Err(); err != nil {
-				g.cancelContinuation(token)
+				g.cancelContinuation(parsedToken)
 				return nil, err
 			}
-			binary.BigEndian.PutUint64(pullFrame[1:9], token)
+			binary.BigEndian.PutUint64(pullFrame[1:9], parsedToken)
 			binary.BigEndian.PutUint32(pullFrame[9:13], 0)
 			req = pullFrame[:]
 
 		case FrameRespHostCall:
-			if len(raw) < 21 {
-				_ = outBuf.Free()
-				return nil, ErrBufferUnderflow
-			}
-			token := binary.BigEndian.Uint64(raw[1:9])
-			ifaceID := binary.BigEndian.Uint32(raw[9:13])
-			methodID := binary.BigEndian.Uint32(raw[13:17])
-			n := int(binary.BigEndian.Uint32(raw[17:21]))
-			if len(raw) < 21+n {
-				_ = outBuf.Free()
-				g.cancelContinuation(token)
-				return nil, ErrBufferUnderflow
-			}
-			callArgs := make([]byte, n)
-			copy(callArgs, raw[21:21+n])
-			_ = outBuf.Free()
-
-			activeToken = token
+			activeToken = parsedToken
 			handler, ok := g.lookupCallback(ifaceID)
 			if !ok {
-				g.cancelContinuation(token)
+				g.cancelContinuation(parsedToken)
 				return nil, fmt.Errorf("%%w: iface_id=0x%%08x", ErrUnknownCallback, ifaceID)
 			}
 			reply, cbErr := handler(ctx, methodID, callArgs)
 			if cbErr != nil {
-				g.cancelContinuation(token)
+				g.cancelContinuation(parsedToken)
 				return nil, cbErr
 			}
 			if err := ctx.Err(); err != nil {
-				g.cancelContinuation(token)
+				g.cancelContinuation(parsedToken)
 				return nil, err
 			}
 			resume := make([]byte, 13+len(reply))
 			resume[0] = FrameReqResume
-			binary.BigEndian.PutUint64(resume[1:9], token)
+			binary.BigEndian.PutUint64(resume[1:9], parsedToken)
 			binary.BigEndian.PutUint32(resume[9:13], uint32(len(reply)))
 			copy(resume[13:], reply)
 			req = resume
-
-		default:
-			_ = outBuf.Free()
-			g.cancelContinuation(activeToken)
-			return nil, fmt.Errorf("uniffi: unknown response frame tag 0x%%02x", tag)
 		}
 	}
 }

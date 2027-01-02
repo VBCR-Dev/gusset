@@ -3,6 +3,7 @@ package gusset
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -24,18 +25,22 @@ type handleConfig struct {
 	callFlags   uint32
 	// pipeOnly skips the shared-memory completion ring, so every completion
 	// crosses the pipe. Unexported: it exists for tests and A/B benchmarks.
-	pipeOnly          bool
-	defaultOpcode     uint32
-	allowedOpcodes    []uint32
-	allowedOpcodesSet bool
-	bufferBudget      int64
-	maxUncollected    int
-	maxUncollectedSet bool
-	maxUncollectedErr error
-	traceExtractor    func(context.Context) ([16]byte, [8]byte, bool)
-	spinPolicy        SpinPolicy
-	spinPolicyErr     error
-	observer          func(CallStats)
+	pipeOnly            bool
+	defaultOpcode       uint32
+	allowedOpcodes      []uint32
+	allowedOpcodesSet   bool
+	bufferBudget        int64
+	maxUncollected      int
+	maxUncollectedSet   bool
+	maxUncollectedErr   error
+	traceExtractor      func(context.Context) ([16]byte, [8]byte, bool)
+	spinPolicy          SpinPolicy
+	spinPolicyErr       error
+	observer            func(CallStats)
+	maxContinuations    uint32
+	maxContinuationsErr error
+	continuationTTLMS   uint64
+	continuationTTLErr  error
 }
 
 // SpinPolicy selects how aggressively Gusset's Go handoff and Rust worker pool
@@ -240,5 +245,70 @@ func WithTraceExtractor(fn func(context.Context) ([16]byte, [8]byte, bool)) Opti
 func WithCallObserver(fn func(CallStats)) Option {
 	return func(c *handleConfig) {
 		c.observer = fn
+	}
+}
+
+// DefaultMaxContinuations is the default per-handle cap on simultaneously
+// suspended yield-resume continuations.
+const DefaultMaxContinuations = 256
+
+// MaxContinuations mirrors gusset::continuation::MAX_CONTINUATIONS_LIMIT.
+const MaxContinuations = 1 << 20
+
+// DefaultContinuationTTL is the default time-to-live for a suspended
+// yield-resume continuation before automatic eviction.
+const DefaultContinuationTTL = 30 * time.Second
+
+// WithMaxContinuations sets the maximum number of simultaneously suspended
+// yield-resume continuations permitted on this handle.
+//
+// Passing 0 uses [DefaultMaxContinuations] (256). Negative values or values
+// above [MaxContinuations] are refused by Open with an error matching
+// [ErrBadArg].
+func WithMaxContinuations(n int) Option {
+	return func(c *handleConfig) {
+		switch {
+		case n < 0:
+			c.maxContinuationsErr = &Error{
+				Code: ErrBadArg.Code,
+				Msg:  fmt.Sprintf("max continuations must not be negative (got %d); 0 uses default (%d)", n, DefaultMaxContinuations),
+			}
+		case n > MaxContinuations:
+			c.maxContinuationsErr = &Error{
+				Code: ErrBadArg.Code,
+				Msg:  fmt.Sprintf("max continuations %d exceeds maximum %d", n, MaxContinuations),
+			}
+		default:
+			c.maxContinuationsErr = nil
+			c.maxContinuations = uint32(n)
+		}
+	}
+}
+
+// WithContinuationTTL sets the time-to-live for suspended yield-resume
+// continuations on this handle before automatic eviction.
+//
+// Passing 0 uses [DefaultContinuationTTL] (30s). Positive sub-millisecond
+// durations are rounded up to 1ms. Negative durations are refused by Open with
+// an error matching [ErrBadArg].
+func WithContinuationTTL(d time.Duration) Option {
+	return func(c *handleConfig) {
+		if d < 0 {
+			c.continuationTTLErr = &Error{
+				Code: ErrBadArg.Code,
+				Msg:  fmt.Sprintf("continuation TTL must not be negative (got %v); 0 uses default (%v)", d, DefaultContinuationTTL),
+			}
+			return
+		}
+		c.continuationTTLErr = nil
+		if d == 0 {
+			c.continuationTTLMS = 0
+			return
+		}
+		ms := uint64(d / time.Millisecond)
+		if ms == 0 {
+			ms = 1
+		}
+		c.continuationTTLMS = ms
 	}
 }

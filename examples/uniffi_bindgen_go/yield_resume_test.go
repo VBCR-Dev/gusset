@@ -455,3 +455,285 @@ func BenchmarkHostCallbackRoundTrip(b *testing.B) {
 	nsPerCb := float64(b.Elapsed().Nanoseconds()) / (float64(b.N) * batch)
 	b.ReportMetric(nsPerCb, "ns/callback")
 }
+
+// Experiment 1a: 1,000 timed-out StreamWithRetainedState calls must neither
+// exhaust the per-handle continuation limit nor leak Rust memory or live
+// continuations.
+func TestYieldResume_Experiment1a_1000TimedOutStreamsZeroLeak(t *testing.T) {
+	ensureDefaultEngineRegistered(t)
+
+	h, err := gusset.Open(
+		gusset.WithPoolSize(2),
+		gusset.WithOpcode(uniffi.DefaultOpcode),
+		gusset.WithMaxContinuations(16),
+		gusset.WithContinuationTTL(5*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	client := uniffi.NewClient(uniffi.NewGussetTransport(h))
+
+	// Warm up one call so any one-time lazy allocations are in baseline.
+	if _, err := client.Calculate(context.Background(), uniffi.CalculateRequest{Op: uniffi.OpAdd, A: 1, B: 2}); err != nil {
+		t.Fatalf("warmup Calculate: %v", err)
+	}
+	baselineBytes := gusset.Stats().LiveBytes
+	baselineCont := gusset.Stats().LiveContinuations
+
+	const iterations = 1000
+	for i := range iterations {
+		// Alternate very tight deadlines (triggering mid-turn cancellation in Rust)
+		// with immediate chunk-1 cancellations (triggering Go direct cancel).
+		if i%2 == 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Microsecond)
+			err = client.StreamWithRetainedState(ctx, 256*1024, 16*1024, 32*1024, func(_ []byte) error {
+				return nil
+			})
+			cancel()
+		} else {
+			ctx, cancel := context.WithCancel(context.Background())
+			err = client.StreamWithRetainedState(ctx, 256*1024, 16*1024, 32*1024, func(_ []byte) error {
+				cancel()
+				return nil
+			})
+			cancel()
+		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			t.Fatalf("iteration %d: unexpected error (possible continuation exhaustion): %v", i, err)
+		}
+	}
+
+	// Wait for any abandoned worker turns to drain before asserting baseline.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := gusset.Stats()
+		if st.LiveContinuations == baselineCont && st.LiveBytes == baselineBytes {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	st := gusset.Stats()
+	if st.LiveContinuations != baselineCont {
+		t.Fatalf("LiveContinuations after %d timed-out streams = %d, want %d",
+			iterations, st.LiveContinuations, baselineCont)
+	}
+	if st.LiveBytes != baselineBytes {
+		t.Fatalf("LiveBytes after %d timed-out streams = %d, want baseline %d (delta %d)",
+			iterations, st.LiveBytes, baselineBytes, int64(st.LiveBytes)-int64(baselineBytes))
+	}
+}
+
+// Experiment 1b: Saturating a 2-worker pool with 300ms ExecuteSlowJob calls
+// must not stall Handle.CancelContinuation or CallFramed cancellation.
+func TestYieldResume_Experiment1b_DirectCancelUnderSaturatedPool(t *testing.T) {
+	ensureDefaultEngineRegistered(t)
+
+	h, err := gusset.Open(
+		gusset.WithPoolSize(2),
+		gusset.WithOpcode(uniffi.DefaultOpcode),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	client := uniffi.NewClient(uniffi.NewGussetTransport(h))
+	baselineCont := gusset.Stats().LiveContinuations
+	baselineBytes := gusset.Stats().LiveBytes
+
+	// Hold one stream suspended at chunk 1 (its worker is immediately returned to the pool).
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+
+	chunkSeen := make(chan struct{})
+	releaseChunk := make(chan struct{})
+	streamDone := make(chan error, 1)
+	go func() {
+		streamDone <- client.StreamWithRetainedState(streamCtx, 512*1024, 16*1024, 128*1024, func(_ []byte) error {
+			close(chunkSeen)
+			<-releaseChunk
+			return nil
+		})
+	}()
+
+	<-chunkSeen
+	if got := gusset.Stats().LiveContinuations; got != baselineCont+1 {
+		t.Fatalf("LiveContinuations while suspended = %d, want %d", got, baselineCont+1)
+	}
+
+	// Saturate both workers of the 2-worker pool with 300ms ExecuteSlowJob calls.
+	var slowWG sync.WaitGroup
+	slowErrs := make(chan error, 2)
+	for range 2 {
+		slowWG.Add(1)
+		go func() {
+			defer slowWG.Done()
+			_, slowErr := client.ExecuteSlowJob(context.Background(), 300*time.Millisecond)
+			if slowErr != nil {
+				slowErrs <- slowErr
+			}
+		}()
+	}
+	// Give both slow jobs a moment to occupy both worker threads.
+	time.Sleep(30 * time.Millisecond)
+
+	// Measure direct Handle.CancelContinuation latency while pool is saturated.
+	directStart := time.Now()
+	if err := h.CancelContinuation(0); err != nil {
+		t.Fatalf("direct Handle.CancelContinuation(0): %v", err)
+	}
+	directElapsed := time.Since(directStart)
+	if directElapsed >= time.Millisecond {
+		t.Fatalf("direct Handle.CancelContinuation under saturated pool took %v, want < 1ms", directElapsed)
+	}
+
+	// Now cancel the suspended stream while both workers remain saturated.
+	streamCancel()
+	cancelStart := time.Now()
+	close(releaseChunk)
+	streamErr := <-streamDone
+	cancelElapsed := time.Since(cancelStart)
+
+	if !errors.Is(streamErr, context.Canceled) {
+		t.Fatalf("cancelled stream err = %v, want context.Canceled", streamErr)
+	}
+	if cancelElapsed >= 50*time.Millisecond {
+		t.Fatalf("stream cancel under 300ms saturated pool took %v, want < 50ms", cancelElapsed)
+	}
+	if got := gusset.Stats().LiveContinuations; got != baselineCont {
+		t.Fatalf("LiveContinuations immediately after cancel = %d, want %d", got, baselineCont)
+	}
+
+	slowWG.Wait()
+	close(slowErrs)
+	for slowErr := range slowErrs {
+		t.Fatalf("ExecuteSlowJob failed: %v", slowErr)
+	}
+
+	if got := gusset.Stats().LiveBytes; got != baselineBytes {
+		t.Fatalf("LiveBytes after drain = %d, want baseline %d", got, baselineBytes)
+	}
+}
+
+// Experiment 1c: Concurrent Handle.Close() while onChunk is running must never
+// cause a use-after-free or deadlock (verified under go test -race).
+func TestYieldResume_Experiment1c_ConcurrentCloseDuringOnChunk(t *testing.T) {
+	ensureDefaultEngineRegistered(t)
+
+	for iter := range 20 {
+		h, err := gusset.Open(
+			gusset.WithPoolSize(2),
+			gusset.WithOpcode(uniffi.DefaultOpcode),
+		)
+		if err != nil {
+			t.Fatalf("iter %d: Open: %v", iter, err)
+		}
+		client := uniffi.NewClient(uniffi.NewGussetTransport(h))
+
+		closeStarted := make(chan struct{})
+		closeDone := make(chan error, 1)
+		streamDone := make(chan error, 1)
+		var closeOnce sync.Once
+
+		go func() {
+			streamDone <- client.StreamBytes(context.Background(), 512*1024, 16*1024, func(chunk []byte) error {
+				closeOnce.Do(func() {
+					close(closeStarted)
+					go func() {
+						closeDone <- h.Close()
+					}()
+				})
+				// Hold and read every byte of chunk while Handle.Close() runs concurrently.
+				time.Sleep(2 * time.Millisecond)
+				var checksum byte
+				for _, b := range chunk {
+					checksum ^= b
+				}
+				_ = checksum
+				return nil
+			})
+		}()
+
+		select {
+		case <-closeStarted:
+		case <-time.After(5 * time.Second):
+			_ = h.Close()
+			t.Fatalf("iter %d: timed out waiting for onChunk", iter)
+		}
+
+		select {
+		case closeErr := <-closeDone:
+			if closeErr != nil {
+				t.Fatalf("iter %d: Handle.Close returned %v", iter, closeErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d: deadlock waiting for Handle.Close during onChunk", iter)
+		}
+
+		select {
+		case streamErr := <-streamDone:
+			if streamErr != nil && !errors.Is(streamErr, uniffi.ErrTransportClosed) && !errors.Is(streamErr, gusset.ErrClosed) {
+				t.Fatalf("iter %d: unexpected stream error: %v", iter, streamErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d: deadlock waiting for StreamBytes after Handle.Close", iter)
+		}
+	}
+}
+
+func BenchmarkCallFramed_ChunkCopy_16KiB(b *testing.B) {
+	ensureDefaultEngineRegistered(b)
+
+	h, err := gusset.Open(
+		gusset.WithPoolSize(2),
+		gusset.WithOpcode(uniffi.DefaultOpcode),
+	)
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	client := uniffi.NewClient(uniffi.NewGussetTransport(h))
+	ctx := context.Background()
+	const totalBytes = 256 * 1024
+	const chunkSize = 16 * 1024
+	const chunksPerCall = totalBytes / chunkSize
+
+	b.ReportAllocs()
+	b.SetBytes(totalBytes)
+	b.ResetTimer()
+	for b.Loop() {
+		if err := client.StreamBytes(ctx, totalBytes, chunkSize, func(_ []byte) error {
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	nsPerChunk := float64(b.Elapsed().Nanoseconds()) / (float64(b.N) * chunksPerCall)
+	b.ReportMetric(nsPerChunk, "ns/chunk")
+}
+
+func BenchmarkCancelContinuation_DirectABI(b *testing.B) {
+	ensureDefaultEngineRegistered(b)
+
+	h, err := gusset.Open(
+		gusset.WithPoolSize(2),
+		gusset.WithOpcode(uniffi.DefaultOpcode),
+	)
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := h.CancelContinuation(1); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
