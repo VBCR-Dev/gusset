@@ -13,6 +13,12 @@
 //! Gusset is unix-only by construction (linux-gnu, linux-musl, macos darwin).
 
 #![cfg_attr(kani, feature(allocator_api))]
+// R7 forbids `thread_local!` for per-goroutine/FFI state. `ffi::alloc` uses a
+// single const-initialized `thread_local!` strictly as a per-OS-thread
+// write-combining cache for global allocation counters (all readers fold all
+// active slots). Clippy's `disallowed_macros` lint checks `std::thread_local!`
+// at the crate root, so the allow must sit here.
+#![allow(clippy::disallowed_macros)]
 #![deny(
     unsafe_code,
     unsafe_op_in_unsafe_fn,

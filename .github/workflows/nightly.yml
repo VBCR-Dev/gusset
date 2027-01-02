@@ -140,7 +140,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p gusset --target ${{ matrix.target }} \
             --test rust_allocator_api --test rust_allocator_counting --test rust_sigpipe \
-            --test rust_unwind_reclaim
+            --test rust_unwind_reclaim --test alloc_slot_batching
 
       # R4's deliberate cross-free, which this job named and did not have. Without
       # a violation ASan is supposed to catch, a green ASan run only shows the code
@@ -340,7 +340,7 @@ jobs:
             --test ffi_null_status --test engine_error_bounded \
             --test drain_logs_boundaries --test counting_global_buffers \
             --test rust_allocator_api --test rust_allocator_counting \
-            --test rust_sigpipe --test rust_unwind_reclaim \
+            --test rust_sigpipe --test rust_unwind_reclaim --test alloc_slot_batching \
             --test rust_deadline --test rust_counting_flip \
             --test engine_registry_recovery --test boundary_props \
             --test log_ring_props --test log_ring_contention \

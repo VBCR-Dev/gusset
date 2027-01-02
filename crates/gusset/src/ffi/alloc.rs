@@ -3,7 +3,8 @@
 
 use static_assertions::{assert_eq_align, assert_eq_size, const_assert_eq};
 use std::alloc::{GlobalAlloc, Layout};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use std::alloc::{AllocError, Allocator, Global, System};
 use std::ptr::NonNull;
@@ -135,8 +136,6 @@ struct Hot {
     count: AtomicUsize,
 }
 
-static COUNTERS: Counters = Counters::new();
-
 /// Counters stop counting here: a stored value at or above this reads as
 /// `usize::MAX` (see [`reported`]), and a saturating add never writes a value
 /// above it. `usize::MAX / 2` is `i64::MAX` on 64-bit, the same bound
@@ -238,10 +237,40 @@ impl Counters {
         next
     }
 
+    /// Advances the allocation count by `n`, saturating.
+    #[inline]
+    fn add_count_n(&self, n: usize) {
+        if n != 0 {
+            add_saturating(&self.hot.count, n);
+        }
+    }
+
     /// Advances the allocation count, saturating.
     #[inline]
     fn add_count(&self) {
-        add_saturating(&self.hot.count, 1);
+        self.add_count_n(1);
+    }
+
+    /// Takes `size` off the live total, flooring at zero, and returns any
+    /// remainder that could not be subtracted because the counter hit zero.
+    #[inline]
+    fn dec_live_remainder(&self, size: usize) -> usize {
+        if size == 0 {
+            return 0;
+        }
+        let mut current = self.hot.live.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_sub(size);
+            match self.hot.live.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return size.saturating_sub(current),
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Takes `size` off the live total, flooring at zero.
@@ -252,20 +281,10 @@ impl Counters {
     /// block's length, and `count_buffer_dealloc` takes any size). A `fetch_sub`
     /// past zero would wrap to nearly `usize::MAX`, and `AdviseMemoryLimit` would
     /// pin the Go limit at its floor.
+    #[cfg(test)]
     #[inline]
     fn dec_live(&self, size: usize) {
-        if size == 0 {
-            return;
-        }
-        let mut current = self.hot.live.load(Ordering::Relaxed);
-        while let Err(actual) = self.hot.live.compare_exchange_weak(
-            current,
-            current.saturating_sub(size),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            current = actual;
-        }
+        let _ = self.dec_live_remainder(size);
     }
 
     /// Raises the peak to `live` if it is higher. Read-only in the common case,
@@ -277,9 +296,10 @@ impl Counters {
         }
     }
 
-    /// Three independent loads (see the type's docs on what that does and does
-    /// not promise), each reported as [`reported`] does. External device fields
-    /// are populated by [`get_alloc_stats`].
+    /// Reads live, peak, and count (see the type's docs on what that does and
+    /// does not promise), each reported as [`reported`] does. External device
+    /// fields are populated by [`get_alloc_stats`].
+    #[cfg(test)]
     #[inline]
     fn snapshot(&self) -> AllocStats {
         AllocStats {
@@ -323,23 +343,415 @@ pub fn counting_is_active() -> bool {
     COUNTING_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Adds `size` to the live counter without wrapping (see [`Counters`] and
-/// [`add_saturating`]).
-#[inline]
-fn add_live_bytes(size: usize) -> usize {
-    COUNTERS.add_live(size)
+/// Number of per-thread batching slots in the static registry.
+/// Threads beyond this count fall back directly to global [`BATCHED`] counters.
+const MAX_THREAD_SLOTS: usize = 64;
+
+const _: () = assert!(MAX_THREAD_SLOTS <= u64::BITS as usize);
+
+/// Flush threshold for pending live-byte delta (positive or negative) in a
+/// thread-local slot.
+const LIVE_FLUSH_THRESHOLD: usize = 4096;
+
+/// Flush threshold for pending allocation-count delta in a thread-local slot.
+const COUNT_FLUSH_THRESHOLD: usize = 64;
+
+/// Sentinel values for [`SlotGuard::index`].
+const SLOT_UNCLAIMED: usize = usize::MAX;
+const SLOT_FALLBACK: usize = usize::MAX - 1;
+
+/// Per-OS-thread write-combining slot for [`BatchedCounters`].
+///
+/// The owning thread updates `live_delta` via atomic `fetch_add`/`fetch_sub` on
+/// its own cache line (no cross-core contention in the common case) and
+/// `count_delta` via relaxed load/store (single-writer, monotonic). When a
+/// negative flush hits zero on global `counters`, the cold underflow path may
+/// atomically drain positive bytes from active slots so cross-thread alloc/free
+/// pairs never lose pending allocations to premature zero-saturation.
+/// Readers (`host_live_bytes`, `get_alloc_stats`) fold only the slots whose bit
+/// is set in [`BatchedCounters::active_mask`] so snapshots scale with active
+/// threads instead of scanning all 64 padded cache lines.
+struct ThreadSlot {
+    live_delta: AtomicIsize,
+    count_delta: AtomicUsize,
 }
 
-/// Advances the allocation count, saturating.
+impl ThreadSlot {
+    const fn new() -> Self {
+        Self {
+            live_delta: AtomicIsize::new(0),
+            count_delta: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Process-wide counters paired with a fixed static array of padded per-thread
+/// batching slots. Encapsulated as a struct so unit tests can instantiate
+/// private registries without colliding with parallel crate tests.
+struct BatchedCounters {
+    counters: Counters,
+    /// Bit `i` is set while `slots[i]` is claimed by a live thread.
+    /// Padded onto its own cache line so readers (`snapshot`, `host_live_bytes`)
+    /// stay read-only in L1 during steady state and only touch occupied slots.
+    active_mask: Padded<AtomicU64>,
+    slots: [Padded<ThreadSlot>; MAX_THREAD_SLOTS],
+}
+
+impl BatchedCounters {
+    const fn new() -> Self {
+        Self {
+            counters: Counters::new(),
+            active_mask: Padded::new(AtomicU64::new(0)),
+            slots: [const { Padded::new(ThreadSlot::new()) }; MAX_THREAD_SLOTS],
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn claim_slot(&self) -> Option<usize> {
+        let mut mask = self.active_mask.load(Ordering::Relaxed);
+        loop {
+            let free = !mask;
+            if free == 0 {
+                return None;
+            }
+            let idx = free.trailing_zeros() as usize;
+            let bit = 1u64 << idx;
+            match self.active_mask.compare_exchange_weak(
+                mask,
+                mask | bit,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(idx),
+                Err(actual) => mask = actual,
+            }
+        }
+    }
+
+    fn release_slot(&self, idx: usize) {
+        let slot = &self.slots[idx];
+        self.flush_slot(slot);
+        self.active_mask
+            .fetch_and(!(1u64 << idx), Ordering::Release);
+    }
+
+    /// Subtracts `size` from `self.counters`. If global `live` hits zero with
+    /// a remainder (for example because another thread holds un-flushed positive
+    /// allocations in its slot), drains positive deltas from active slots before
+    /// saturating any true over-release at zero.
+    #[inline]
+    fn dec_global_live_with_slot_drain(&self, size: usize) {
+        if size == 0 {
+            return;
+        }
+        let remainder = self.counters.dec_live_remainder(size);
+        if remainder != 0 {
+            self.drain_slots_for_deficit(remainder);
+        }
+    }
+
+    /// Cold path when a global decrement hits zero with `remainder` still unpaid.
+    /// Drains positive `live_delta` from active slots, then retries global
+    /// `counters` once in case a slot flushed concurrently during the scan.
+    #[cold]
+    #[inline(never)]
+    fn drain_slots_for_deficit(&self, mut remainder: usize) {
+        let mut mask = self.active_mask.load(Ordering::Acquire);
+        while mask != 0 && remainder != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot = &self.slots[idx];
+            let mut current = slot.live_delta.load(Ordering::Relaxed);
+            while current > 0 && remainder > 0 {
+                let take = (current as usize).min(remainder);
+                let next = current - (take as isize);
+                match slot.live_delta.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        remainder -= take;
+                        break;
+                    }
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+        if remainder != 0 {
+            let _ = self.counters.dec_live_remainder(remainder);
+        }
+    }
+
+    /// Flushes pending `live_delta` from `slot` into `self.counters`.
+    ///
+    /// Positive deltas are published to `counters` *before* being subtracted from
+    /// `slot.live_delta` so another thread's cold underflow drain can never observe
+    /// those bytes missing from both `counters` and `slot`.
+    #[cold]
+    #[inline(never)]
+    fn flush_slot_live(&self, slot: &ThreadSlot) {
+        loop {
+            let live = slot.live_delta.load(Ordering::Relaxed);
+            if live == 0 {
+                return;
+            }
+            if live > 0 {
+                self.counters.add_live(live as usize);
+                let prev = slot.live_delta.fetch_sub(live, Ordering::Release);
+                // If no concurrent drain touched `slot`, `prev == live` and the
+                // slot is now 0. If a drain raced and made `slot` negative, loop
+                // once to flush that negative delta.
+                if prev == live {
+                    return;
+                }
+            } else {
+                let taken = slot.live_delta.swap(0, Ordering::AcqRel);
+                if taken < 0 {
+                    self.dec_global_live_with_slot_drain(taken.unsigned_abs());
+                } else if taken > 0 {
+                    self.counters.add_live(taken as usize);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Flushes all pending `live_delta` and `count_delta` from `slot` into
+    /// `self.counters`. Must only be called by the thread owning `slot`.
+    #[inline]
+    fn flush_slot(&self, slot: &ThreadSlot) {
+        self.flush_slot_live(slot);
+        let count = slot.count_delta.load(Ordering::Relaxed);
+        if count != 0 {
+            slot.count_delta.store(0, Ordering::Relaxed);
+            self.counters.add_count_n(count);
+        }
+    }
+
+    /// Sums pending `(live_delta, count_delta)` across all currently active
+    /// thread slots.
+    #[inline]
+    fn fold_slot_deltas(&self) -> (i128, usize) {
+        let mut mask = self.active_mask.load(Ordering::Acquire);
+        let mut live_delta: i128 = 0;
+        let mut count_delta: usize = 0;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot = &self.slots[idx];
+            live_delta += slot.live_delta.load(Ordering::Relaxed) as i128;
+            count_delta = count_delta.saturating_add(slot.count_delta.load(Ordering::Relaxed));
+        }
+        (live_delta, count_delta)
+    }
+
+    /// Reads `self.counters` folded with all active thread-local slots.
+    #[inline]
+    fn snapshot(&self) -> AllocStats {
+        let global_live = self.counters.hot.live.load(Ordering::Relaxed);
+        let global_count = self.counters.hot.count.load(Ordering::Relaxed);
+        let (live_delta, count_delta) = self.fold_slot_deltas();
+        let live = combine_live(global_live, live_delta);
+        self.counters.raise_peak(live);
+        let peak = self.counters.peak.load(Ordering::Relaxed).max(live);
+        let count = if global_count >= SATURATED {
+            global_count
+        } else {
+            global_count.saturating_add(count_delta)
+        };
+        AllocStats {
+            live_bytes: reported(live),
+            peak_bytes: reported(peak),
+            alloc_count: reported(count),
+            device_live_bytes: 0,
+            unified_device_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn host_live_bytes(&self) -> usize {
+        let global_live = self.counters.hot.live.load(Ordering::Relaxed);
+        let (live_delta, _) = self.fold_slot_deltas();
+        reported(combine_live(global_live, live_delta))
+    }
+
+    #[inline]
+    fn add_live_in_slot(&self, slot: &ThreadSlot, size: usize) {
+        if size > FAST_ADD_MAX {
+            self.flush_slot_live(slot);
+            self.counters.add_live(size);
+            return;
+        }
+        let prev = slot.live_delta.fetch_add(size as isize, Ordering::Relaxed);
+        let next = prev.saturating_add(size as isize);
+        if next.unsigned_abs() >= LIVE_FLUSH_THRESHOLD {
+            self.flush_slot_live(slot);
+        } else if self.counters.peak.load(Ordering::Relaxed) == 0 {
+            self.counters.raise_peak(size);
+        }
+    }
+
+    #[inline]
+    fn add_count_in_slot(&self, slot: &ThreadSlot) {
+        let next = slot.count_delta.load(Ordering::Relaxed) + 1;
+        if next >= COUNT_FLUSH_THRESHOLD {
+            slot.count_delta.store(0, Ordering::Relaxed);
+            self.counters.add_count_n(next);
+        } else {
+            slot.count_delta.store(next, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn dec_live_in_slot(&self, slot: &ThreadSlot, size: usize) {
+        if size > FAST_ADD_MAX {
+            self.flush_slot_live(slot);
+            self.dec_global_live_with_slot_drain(size);
+            return;
+        }
+        let prev = slot.live_delta.fetch_sub(size as isize, Ordering::Relaxed);
+        let next = prev.saturating_sub(size as isize);
+        if next.unsigned_abs() >= LIVE_FLUSH_THRESHOLD {
+            self.flush_slot_live(slot);
+        }
+    }
+}
+
+static BATCHED: BatchedCounters = BatchedCounters::new();
+
+/// Thread-local guard that claims one entry in [`BATCHED`] on first use
+/// and flushes/releases it when the OS thread exits.
+struct SlotGuard {
+    index: Cell<usize>,
+}
+
+impl SlotGuard {
+    const fn unclaimed() -> Self {
+        Self {
+            index: Cell::new(SLOT_UNCLAIMED),
+        }
+    }
+
+    #[inline]
+    fn get_or_claim(&self) -> Option<&'static ThreadSlot> {
+        let idx = self.index.get();
+        if idx < MAX_THREAD_SLOTS {
+            return Some(&BATCHED.slots[idx]);
+        }
+        if idx == SLOT_FALLBACK {
+            return None;
+        }
+        self.claim_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn claim_slow(&self) -> Option<&'static ThreadSlot> {
+        if let Some(idx) = BATCHED.claim_slot() {
+            self.index.set(idx);
+            return Some(&BATCHED.slots[idx]);
+        }
+        self.index.set(SLOT_FALLBACK);
+        None
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        let idx = self.index.get();
+        if idx < MAX_THREAD_SLOTS {
+            BATCHED.release_slot(idx);
+            self.index.set(SLOT_UNCLAIMED);
+        }
+    }
+}
+
+// R7 forbids `thread_local!` for per-goroutine or per-call FFI state because
+// goroutines migrate between OS threads. This slot is strictly a per-OS-thread
+// write-combining cache for the process-wide allocation counters: it holds no
+// goroutine identity, every reader (`host_live_bytes`, `get_alloc_stats`) folds
+// all active slots into the global total, and `Drop` flushes on OS thread exit.
+thread_local! {
+    static THREAD_SLOT: SlotGuard = const { SlotGuard::unclaimed() };
+}
+
+/// Combines a global live total with a signed sum of per-thread slot deltas,
+/// preserving saturation at [`SATURATED`] and flooring at zero.
+#[inline]
+fn combine_live(global_live: usize, delta: i128) -> usize {
+    if global_live >= SATURATED {
+        return global_live;
+    }
+    if delta >= 0 {
+        let add = usize::try_from(delta).unwrap_or(usize::MAX);
+        global_live.saturating_add(add)
+    } else {
+        let sub = usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX);
+        global_live.saturating_sub(sub)
+    }
+}
+
+/// Adds `size` to the live counter without wrapping, batching in the calling
+/// thread's slot when available (see [`Counters`] and [`add_saturating`]).
+#[inline]
+fn add_live_bytes(size: usize) {
+    if size == 0 {
+        return;
+    }
+    let handled = THREAD_SLOT
+        .try_with(|guard| {
+            let Some(slot) = guard.get_or_claim() else {
+                return false;
+            };
+            BATCHED.add_live_in_slot(slot, size);
+            true
+        })
+        .unwrap_or(false);
+    if !handled {
+        BATCHED.counters.add_live(size);
+    }
+}
+
+/// Advances the allocation count, batching in the calling thread's slot when
+/// available.
 #[inline]
 fn add_alloc_count() {
-    COUNTERS.add_count();
+    let handled = THREAD_SLOT
+        .try_with(|guard| {
+            let Some(slot) = guard.get_or_claim() else {
+                return false;
+            };
+            BATCHED.add_count_in_slot(slot);
+            true
+        })
+        .unwrap_or(false);
+    if !handled {
+        BATCHED.counters.add_count();
+    }
 }
 
-/// Takes `size` off the live counter, flooring at zero.
+/// Takes `size` off the live counter, flooring at zero and batching in the
+/// calling thread's slot when available.
 #[inline]
 fn dec_live_bytes(size: usize) {
-    COUNTERS.dec_live(size);
+    if size == 0 {
+        return;
+    }
+    let handled = THREAD_SLOT
+        .try_with(|guard| {
+            let Some(slot) = guard.get_or_claim() else {
+                return false;
+            };
+            BATCHED.dec_live_in_slot(slot, size);
+            true
+        })
+        .unwrap_or(false);
+    if !handled {
+        BATCHED.dec_global_live_with_slot_drain(size);
+    }
 }
 
 /// Records `size` freshly allocated bytes that bypassed the global allocator.
@@ -729,11 +1141,12 @@ fn call_external_memory_hook(ptr: *mut ()) -> ExternalMemoryStats {
     }
 }
 
-/// Live bytes on the Rust host heap: one atomic load, no hook and no
-/// allocation, so a `GlobalAlloc` wrapper may call it.
+/// Live bytes on the Rust host heap: global counter folded with all active
+/// thread-local slots, no hook and no allocation, so a `GlobalAlloc` wrapper
+/// may call it.
 #[inline]
 pub fn host_live_bytes() -> usize {
-    reported(COUNTERS.hot.live.load(Ordering::Relaxed))
+    BATCHED.host_live_bytes()
 }
 
 /// Returns current allocator statistics. Gusset itself allocates nothing here,
@@ -746,7 +1159,7 @@ pub fn host_live_bytes() -> usize {
 /// set by [`set_external_memory_hook`] returned, or zero without one.
 #[inline]
 pub fn get_alloc_stats() -> AllocStats {
-    let mut stats = COUNTERS.snapshot();
+    let mut stats = BATCHED.snapshot();
     let hook = EXTERNAL_MEMORY_HOOK.load(Ordering::Acquire);
     if !hook.is_null() {
         let ext = call_external_memory_hook(hook);
@@ -894,16 +1307,29 @@ mod tests {
         // as nearly empty and raises the Go limit. Saturation must stick at
         // the top, and this probe must restore the globals before it returns:
         // they are process-wide and a later test reads the delta.
-        let saved_live = COUNTERS.hot.live.swap(usize::MAX - 8, Ordering::Relaxed);
-        let saved_peak = COUNTERS.peak.swap(0, Ordering::Relaxed);
-        let saved_count = COUNTERS.hot.count.load(Ordering::Relaxed);
+        let saved_live = BATCHED
+            .counters
+            .hot
+            .live
+            .swap(usize::MAX - 8, Ordering::Relaxed);
+        let saved_peak = BATCHED.counters.peak.swap(0, Ordering::Relaxed);
+        let saved_count = BATCHED.counters.hot.count.load(Ordering::Relaxed);
         count_buffer_alloc(64);
         let saturated = get_alloc_stats().live_bytes;
-        COUNTERS.hot.live.store(saved_live, Ordering::Relaxed);
-        COUNTERS
+        BATCHED
+            .counters
+            .hot
+            .live
+            .store(saved_live, Ordering::Relaxed);
+        BATCHED
+            .counters
             .peak
             .store(saved_peak.max(saved_live), Ordering::Relaxed);
-        COUNTERS.hot.count.store(saved_count, Ordering::Relaxed);
+        BATCHED
+            .counters
+            .hot
+            .count
+            .store(saved_count, Ordering::Relaxed);
         assert_eq!(
             saturated,
             usize::MAX,
@@ -960,7 +1386,9 @@ mod tests {
     fn counters_do_not_share_a_cache_line() {
         assert_eq!(align_of::<Counters>(), 128);
         assert_eq!(align_of::<Padded<AtomicBool>>(), 128);
+        assert_eq!(align_of::<Padded<ThreadSlot>>(), 128);
         assert!(size_of::<Hot>() <= 128);
+        assert!(size_of::<ThreadSlot>() <= 128);
         assert!(
             std::mem::offset_of!(Counters, peak) - std::mem::offset_of!(Counters, hot) >= 128,
             "peak is read on every allocation and must not sit on the line the \
@@ -1016,6 +1444,9 @@ mod tests {
 
     #[test]
     fn external_memory_hook_panic_is_contained_and_keeps_the_host_counters() {
+        let _guard = GLOBAL_ALLOC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = HOOK_TURN.lock().unwrap_or_else(|e| e.into_inner());
         // Peak never falls, so a nonzero one here must survive the panic. A
         // guard around the whole read would return zeroed stats instead.
@@ -1433,5 +1864,301 @@ mod tests {
             counting.deallocate(cnt_grown.cast(), new_layout);
         }
         assert_eq!(get_alloc_stats().live_bytes, before_cnt.live_bytes);
+    }
+
+    /// Test helper that binds a thread's operations to a private
+    /// [`BatchedCounters`] instance and flushes/releases its slot on `Drop`.
+    /// Using private instances ensures these unit tests never collide with
+    /// parallel lib tests that allocate buffers against global [`BATCHED`].
+    struct ScopedSlot<'a> {
+        reg: &'a BatchedCounters,
+        index: usize,
+    }
+
+    impl<'a> ScopedSlot<'a> {
+        fn claim(reg: &'a BatchedCounters) -> Self {
+            let index = reg.claim_slot().unwrap_or(SLOT_FALLBACK);
+            Self { reg, index }
+        }
+
+        fn alloc(&self, size: usize) {
+            if size == 0 {
+                return;
+            }
+            if self.index < MAX_THREAD_SLOTS {
+                let slot = &self.reg.slots[self.index];
+                self.reg.add_live_in_slot(slot, size);
+                self.reg.add_count_in_slot(slot);
+            } else {
+                self.reg.counters.add_live(size);
+                self.reg.counters.add_count();
+            }
+        }
+
+        fn dealloc(&self, size: usize) {
+            if size == 0 {
+                return;
+            }
+            if self.index < MAX_THREAD_SLOTS {
+                self.reg.dec_live_in_slot(&self.reg.slots[self.index], size);
+            } else {
+                self.reg.dec_global_live_with_slot_drain(size);
+            }
+        }
+    }
+
+    impl Drop for ScopedSlot<'_> {
+        fn drop(&mut self) {
+            if self.index < MAX_THREAD_SLOTS {
+                self.reg.release_slot(self.index);
+                self.index = SLOT_UNCLAIMED;
+            }
+        }
+    }
+
+    #[test]
+    fn small_updates_batch_in_thread_slot_until_threshold() {
+        let reg = Box::new(BatchedCounters::new());
+        let guard = ScopedSlot::claim(&reg);
+        let slot_idx = guard.index;
+        assert!(
+            slot_idx < MAX_THREAD_SLOTS,
+            "fresh worker must claim a thread-local batching slot"
+        );
+
+        // A small allocation below LIVE_FLUSH_THRESHOLD stays in the thread slot.
+        guard.alloc(64);
+        assert_eq!(
+            reg.slots[slot_idx].live_delta.load(Ordering::Relaxed),
+            64,
+            "small allocation must accumulate in the thread slot"
+        );
+        assert_eq!(
+            reg.slots[slot_idx].count_delta.load(Ordering::Relaxed),
+            1,
+            "small allocation count must accumulate in the thread slot"
+        );
+        assert_eq!(
+            reg.counters.hot.live.load(Ordering::Relaxed),
+            0,
+            "small allocation must not flush to global counters.hot.live"
+        );
+        assert_eq!(
+            reg.counters.hot.count.load(Ordering::Relaxed),
+            0,
+            "small allocation must not flush to global counters.hot.count"
+        );
+
+        // Readers fold active slots so small allocations are immediately visible.
+        let after_small = reg.snapshot();
+        assert_eq!(after_small.live_bytes, 64);
+        assert_eq!(after_small.alloc_count, 1);
+        assert_eq!(reg.host_live_bytes(), 64);
+
+        // Crossing LIVE_FLUSH_THRESHOLD (4096) flushes live_delta to global counters.
+        guard.alloc(LIVE_FLUSH_THRESHOLD);
+        assert_eq!(
+            reg.slots[slot_idx].live_delta.load(Ordering::Relaxed),
+            0,
+            "crossing LIVE_FLUSH_THRESHOLD must flush and reset slot live_delta"
+        );
+        assert_eq!(
+            reg.counters.hot.live.load(Ordering::Relaxed),
+            64 + LIVE_FLUSH_THRESHOLD
+        );
+
+        // Clean up live bytes (4096 + 64 >= LIVE_FLUSH_THRESHOLD, so flushes immediately).
+        guard.dealloc(64 + LIVE_FLUSH_THRESHOLD);
+        assert_eq!(reg.counters.hot.live.load(Ordering::Relaxed), 0);
+
+        // Two allocations so far are in count_delta. Run balanced small pairs up
+        // to COUNT_FLUSH_THRESHOLD - 1 and verify count stays batched until the
+        // 64th operation flushes it.
+        let remaining = COUNT_FLUSH_THRESHOLD - 2;
+        for _ in 0..(remaining - 1) {
+            guard.alloc(64);
+            guard.dealloc(64);
+        }
+        assert_eq!(
+            reg.slots[slot_idx].count_delta.load(Ordering::Relaxed),
+            COUNT_FLUSH_THRESHOLD - 1
+        );
+        assert_eq!(reg.counters.hot.count.load(Ordering::Relaxed), 0);
+
+        // The 64th allocation flushes count_delta to global counters.
+        guard.alloc(64);
+        guard.dealloc(64);
+        assert_eq!(
+            reg.slots[slot_idx].count_delta.load(Ordering::Relaxed),
+            0,
+            "reaching COUNT_FLUSH_THRESHOLD must flush and reset slot count_delta"
+        );
+        assert_eq!(
+            reg.counters.hot.count.load(Ordering::Relaxed),
+            COUNT_FLUSH_THRESHOLD
+        );
+    }
+
+    #[test]
+    fn thread_exit_flushes_pending_slot_deltas_to_global_counters() {
+        let reg = Box::new(BatchedCounters::new());
+
+        // Positive delta below threshold must flush to global counters on slot drop.
+        let slot_idx = std::thread::scope(|scope| {
+            match scope
+                .spawn(|| {
+                    let guard = ScopedSlot::claim(&reg);
+                    let idx = guard.index;
+                    guard.alloc(128);
+                    assert!(idx < MAX_THREAD_SLOTS);
+                    assert_eq!(reg.slots[idx].live_delta.load(Ordering::Relaxed), 128);
+                    assert_eq!(reg.slots[idx].count_delta.load(Ordering::Relaxed), 1);
+                    idx
+                })
+                .join()
+            {
+                Ok(idx) => idx,
+                Err(_) => panic!("producer thread panicked"),
+            }
+        });
+
+        assert_eq!(
+            reg.active_mask.load(Ordering::Acquire) & (1u64 << slot_idx),
+            0,
+            "exiting thread must release its slot"
+        );
+        assert_eq!(
+            reg.counters.hot.live.load(Ordering::Relaxed),
+            128,
+            "exiting thread must flush pending positive live_delta to global counters"
+        );
+        assert_eq!(
+            reg.counters.hot.count.load(Ordering::Relaxed),
+            1,
+            "exiting thread must flush pending count_delta to global counters"
+        );
+
+        // Negative delta below threshold must also flush on slot drop and restore live.
+        let dec_ok = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let guard = ScopedSlot::claim(&reg);
+                    let idx = guard.index;
+                    guard.dealloc(128);
+                    assert!(idx < MAX_THREAD_SLOTS);
+                    assert_eq!(reg.slots[idx].live_delta.load(Ordering::Relaxed), -128);
+                })
+                .join()
+                .is_ok()
+        });
+        assert!(dec_ok, "consumer thread panicked");
+        assert_eq!(
+            reg.counters.hot.live.load(Ordering::Relaxed),
+            0,
+            "exiting thread must flush pending negative live_delta to global counters"
+        );
+    }
+
+    #[test]
+    fn slot_exhaustion_falls_back_directly_to_global_counters() {
+        let reg = Box::new(BatchedCounters::new());
+
+        // Claim every slot so a newly spawned worker sees a full registry.
+        let holders: Vec<ScopedSlot<'_>> = (0..MAX_THREAD_SLOTS)
+            .map(|_| ScopedSlot::claim(&reg))
+            .collect();
+        assert!(holders.iter().all(|g| g.index < MAX_THREAD_SLOTS));
+
+        let fallback = ScopedSlot::claim(&reg);
+        assert_eq!(
+            fallback.index, SLOT_FALLBACK,
+            "thread must enter SLOT_FALLBACK when all slots are in use"
+        );
+
+        fallback.alloc(64);
+        assert_eq!(
+            reg.counters.hot.live.load(Ordering::Relaxed),
+            64,
+            "fallback alloc must update global counters.hot.live directly"
+        );
+        assert_eq!(
+            reg.counters.hot.count.load(Ordering::Relaxed),
+            1,
+            "fallback alloc must update global counters.hot.count directly"
+        );
+
+        fallback.dealloc(64);
+        assert_eq!(
+            reg.counters.hot.live.load(Ordering::Relaxed),
+            0,
+            "fallback dealloc must update global counters.hot.live directly"
+        );
+    }
+
+    #[test]
+    fn batched_alloc_and_free_balance_under_concurrent_readers() {
+        let reg = Box::new(BatchedCounters::new());
+        let seen = race(
+            |_| {
+                let guard = ScopedSlot::claim(&reg);
+                for _ in 0..ITERS {
+                    guard.alloc(64);
+                    guard.dealloc(64);
+                }
+            },
+            || (reg.snapshot(), reg.host_live_bytes()),
+        );
+        // Every worker exited and flushed its slot before `race` returned.
+        let after = reg.snapshot();
+        assert_eq!(
+            after.live_bytes, 0,
+            "batched alloc and free must balance to zero net delta after threads exit"
+        );
+        assert_eq!(
+            after.alloc_count,
+            THREADS * ITERS,
+            "every batched allocation must be accounted for after threads exit"
+        );
+        assert!(
+            seen.iter()
+                .all(|(st, host)| st.live_bytes < SATURATED && *host < SATURATED),
+            "concurrent readers must never observe wrapped live bytes"
+        );
+    }
+
+    #[test]
+    fn cross_thread_deficit_flush_drains_pending_allocations_without_leak() {
+        let reg = Box::new(BatchedCounters::new());
+        let alloc_done = std::sync::Barrier::new(2);
+        let free_done = std::sync::Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(|| {
+                let guard = ScopedSlot::claim(&reg);
+                // 1024 < LIVE_FLUSH_THRESHOLD: stays un-flushed in producer's slot.
+                guard.alloc(1024);
+                alloc_done.wait();
+                // Stay alive while consumer flushes its -1024 deficit on exit.
+                free_done.wait();
+            });
+
+            alloc_done.wait();
+            // Consumer frees the 1024 bytes on a different thread and exits,
+            // flushing -1024 against global counters (which is 0).
+            let consumer = scope.spawn(|| {
+                let guard = ScopedSlot::claim(&reg);
+                guard.dealloc(1024);
+            });
+            assert!(consumer.join().is_ok(), "consumer thread panicked");
+
+            free_done.wait();
+            assert!(producer.join().is_ok(), "producer thread panicked");
+        });
+
+        assert_eq!(
+            reg.snapshot().live_bytes,
+            0,
+            "cross-thread negative flush must drain pending positive slots instead of saturating and leaking"
+        );
     }
 }

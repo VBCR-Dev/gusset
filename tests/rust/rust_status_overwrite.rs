@@ -42,9 +42,12 @@ fn live() -> usize {
 #[test]
 fn overwriting_an_error_status_releases_its_message() {
     // Control: the pre-fix pattern leaks, and the counter can see it.
+    // `black_box` keeps LLVM's `allockind("alloc")` pass from eliding the
+    // dead `guard_style_error()` allocation when `ptr::write` immediately
+    // overwrites `st` under release LTO.
     let before = live();
     for _ in 0..ROUNDS {
-        let mut st = guard_style_error();
+        let mut st = std::hint::black_box(guard_style_error());
         // SAFETY: `&mut st` is a valid writable `FfiStatus`; intentionally overwriting
         // without freeing the prior message is the control case for leak detection.
         unsafe {
@@ -64,7 +67,7 @@ fn overwriting_an_error_status_releases_its_message() {
 
     // Fixed: overwrite frees the guard's message first. One round outside the
     // window first, so anything the path allocates once is not counted.
-    let mut warm = guard_style_error();
+    let mut warm = std::hint::black_box(guard_style_error());
     // SAFETY: `warm` is an initialized `FfiStatus` whose previous message is freed
     // by `overwrite`, then the replacement message is freed once by `free_msg`.
     unsafe {
@@ -73,7 +76,7 @@ fn overwriting_an_error_status_releases_its_message() {
     }
     let before = live();
     for _ in 0..ROUNDS {
-        let mut st = guard_style_error();
+        let mut st = std::hint::black_box(guard_style_error());
         // SAFETY: `st` is an initialized `FfiStatus` whose owned message is freed
         // before writing the replacement status.
         unsafe {
