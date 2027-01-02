@@ -31,7 +31,7 @@ func TestWireError_CarriesRuntimeKind(t *testing.T) {
 		{"engine copying the text", &gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: Explicit"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := encodeError(tc.err).decode()
+			got := encodeError(tc.err).Decode()
 			if !errors.Is(got, gusset.ErrGeneric) {
 				t.Errorf("lost the ErrGeneric match: %v", got)
 			}
@@ -48,7 +48,7 @@ func TestWireError_CarriesRuntimeKind(t *testing.T) {
 func TestWireError_CarriesDomainCode(t *testing.T) {
 	for _, code := range []uint32{0, 1, math.MaxUint32} {
 		in := &gusset.Error{Code: gusset.ErrGeneric.Code, DomainCode: code, Msg: "engine"}
-		got, ok := errors.AsType[*gusset.Error](encodeError(in).decode())
+		got, ok := errors.AsType[*gusset.Error](encodeError(in).Decode())
 		if !ok || got.DomainCode != code {
 			t.Errorf("DomainCode %d became %+v", code, got)
 		}
@@ -66,7 +66,7 @@ func hop(t *testing.T, err error) error {
 	if rerr := readFrame(bufio.NewReader(&buf), maxResponseFrame, &got); rerr != nil {
 		t.Fatal(rerr)
 	}
-	return got.Err.decode()
+	return got.Err.Decode()
 }
 
 // A caller of Proc has to match the same sentinels a caller of Handle does. The
@@ -89,11 +89,11 @@ func TestWireError_KeepsEngineErrorBesideSentinel(t *testing.T) {
 // A worker built before Sentinels existed sends only the kind, and a newer one
 // may send a tag this host does not know.
 func TestWireError_DecodesOtherRevisions(t *testing.T) {
-	old := (&wireError{Msg: "old worker closed", Kind: kindClosed}).decode()
+	old := (&wireError{Msg: "old worker closed", Kind: kindClosed}).Decode()
 	if !errors.Is(old, gusset.ErrClosed) || old.Error() != "old worker closed" {
 		t.Errorf("kind without tags decoded as %v", old)
 	}
-	newer := (&wireError{Msg: "closed", Kind: kindClosed, Sentinels: []string{"from_the_future"}}).decode()
+	newer := (&wireError{Msg: "closed", Kind: kindClosed, Sentinels: []string{"from_the_future"}}).Decode()
 	if !errors.Is(newer, gusset.ErrClosed) || newer.Error() != "closed" {
 		t.Errorf("unknown tag decoded as %v", newer)
 	}
@@ -105,7 +105,7 @@ func TestLocalBusyIgnoresAWorkersTicketBusy(t *testing.T) {
 	if !localBusy(gusset.ErrTicketBusy) {
 		t.Error("Proc's own refusal was not recognised")
 	}
-	sent := encodeError(gusset.ErrTicketBusy).decode()
+	sent := encodeError(gusset.ErrTicketBusy).Decode()
 	if !errors.Is(sent, gusset.ErrTicketBusy) || localBusy(sent) {
 		t.Errorf("a worker's %v was taken for Proc's own refusal", sent)
 	}

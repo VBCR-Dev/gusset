@@ -69,7 +69,7 @@ func scripted(mode string, out *os.File) int {
 func latched(t *testing.T, p *Proc) {
 	t.Helper()
 	select {
-	case <-p.readerDone:
+	case <-p.ReaderDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("the host never latched the worker dead")
 	}
@@ -92,7 +92,7 @@ func poisonedNaming(t *testing.T, p *Proc, err error, cause string) {
 		t.Fatalf("Call = %v; want it to name %q or the worker's exit", err, cause)
 	}
 	latched(t, p)
-	if refusal := p.refusal(); refusal == nil || !strings.Contains(refusal.Error(), cause) {
+	if refusal := p.Refusal(); refusal == nil || !strings.Contains(refusal.Error(), cause) {
 		t.Fatalf("latched refusal = %v; want it to name %q", refusal, cause)
 	}
 }

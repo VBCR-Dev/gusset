@@ -17,6 +17,7 @@ import (
 
 	"github.com/bharathvbcr/gusset"
 	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/gusset/internal/ipccore"
 )
 
 // TestLargeByteSliceInputsSucceed verifies that 64 KiB, 256 KiB, and 1 MiB
@@ -118,9 +119,9 @@ func TestHeartbeat_WedgedEngineThreadWithFreePermitsIsRetired(t *testing.T) {
 	h := newHarness(t, Policy{MaxRestarts: 2, Window: time.Minute, StallTimeout: stall}, nil)
 	oldPID := h.echo()
 
-	h.s.mu.Lock()
-	oldProc := h.s.live.proc
-	h.s.mu.Unlock()
+	h.s.Mu.Lock()
+	oldProc := h.s.Live.Proc
+	h.s.Mu.Unlock()
 
 	// Submit ONE non-cooperative 2.55s job (mode 9) on a 2-permit pool, then
 	// cancel it quickly via a 30ms caller deadline. One permit stays FREE.
@@ -130,22 +131,22 @@ func TestHeartbeat_WedgedEngineThreadWithFreePermitsIsRetired(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("hung Call = %v; want DeadlineExceeded", err)
 	}
-	if len(oldProc.sem) >= cap(oldProc.sem) {
-		t.Fatalf("permits %d/%d; test requires at least one free permit", len(oldProc.sem), cap(oldProc.sem))
+	if len(oldProc.Sem) >= cap(oldProc.Sem) {
+		t.Fatalf("permits %d/%d; test requires at least one free permit", len(oldProc.Sem), cap(oldProc.Sem))
 	}
 
 	// Supervisor's control-pipe heartbeat must retire the worker promptly
 	// (near StallTimeout, well before the 2.55s mode-9 sleep finishes).
 	start := time.Now()
 	deadline := time.After(1500 * time.Millisecond)
-	for !oldProc.exited() {
+	for !oldProc.Exited() {
 		select {
 		case <-deadline:
 			t.Fatalf("worker still alive %v after engine thread hung with free permits (stall=%v)", time.Since(start), stall)
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	if got := oldProc.retireReason(); got != "unresponsive" {
+	if got := oldProc.RetireReason(); got != "unresponsive" {
 		t.Fatalf("retire cause = %q; want unresponsive", got)
 	}
 
@@ -167,9 +168,9 @@ func TestHeartbeat_FrozenIdleWorkerWithAllPermitsFreeIsRetired(t *testing.T) {
 	h := newHarness(t, Policy{MaxRestarts: 2, Window: time.Minute, StallTimeout: stall}, nil)
 	oldPID := h.echo()
 
-	h.s.mu.Lock()
-	oldProc := h.s.live.proc
-	h.s.mu.Unlock()
+	h.s.Mu.Lock()
+	oldProc := h.s.Live.Proc
+	h.s.Mu.Unlock()
 
 	if err := syscall.Kill(oldPID, syscall.SIGSTOP); err != nil {
 		t.Fatalf("SIGSTOP(%d): %v", oldPID, err)
@@ -180,14 +181,14 @@ func TestHeartbeat_FrozenIdleWorkerWithAllPermitsFreeIsRetired(t *testing.T) {
 
 	start := time.Now()
 	deadline := time.After(2 * time.Second)
-	for !oldProc.exited() {
+	for !oldProc.Exited() {
 		select {
 		case <-deadline:
 			t.Fatalf("SIGSTOPped idle worker still alive after %v (stall=%v)", time.Since(start), stall)
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	if got := oldProc.retireReason(); got != "unresponsive" {
+	if got := oldProc.RetireReason(); got != "unresponsive" {
 		t.Fatalf("retire cause = %q; want unresponsive", got)
 	}
 	newPID := h.echo()
@@ -225,9 +226,9 @@ func TestMemoryAccounting_WorkerAllocStatsAndAdviseMemoryLimit(t *testing.T) {
 	}
 
 	supStats := h.s.AllocStats()
-	h.s.mu.Lock()
-	procStats := h.s.live.proc.AllocStats()
-	h.s.mu.Unlock()
+	h.s.Mu.Lock()
+	procStats := h.s.Live.Proc.AllocStats()
+	h.s.Mu.Unlock()
 
 	for name, st := range map[string]gusset.AllocStats{"Supervisor": supStats, "Proc": procStats} {
 		if st.LiveBytes < baseStats.LiveBytes+allocSize {
@@ -343,22 +344,22 @@ func TestTransportSeam_ProcWorksOverMockTransport(t *testing.T) {
 		sent:    make(chan request, 4),
 		replies: make(chan response, 4),
 	}
-	p := &Proc{
-		transport:  mt,
-		maxInput:   defaultMaxInlineInput,
-		sem:        make(chan struct{}, 2),
-		tickets:    make(map[uint64]*ticketState),
-		readerDone: make(chan struct{}),
-		procExited: make(chan struct{}),
-		closeDone:  make(chan struct{}),
-		ctrlStop:   make(chan struct{}),
-		ctrlDone:   make(chan struct{}),
-	}
-	close(p.ctrlDone)
+	p := &Proc{Proc: &ipccore.Proc{
+		Transport:  mt,
+		MaxInput:   defaultMaxInlineInput,
+		Sem:        make(chan struct{}, 2),
+		Tickets:    make(map[uint64]*ticketState),
+		ReaderDone: make(chan struct{}),
+		ProcExited: make(chan struct{}),
+		CloseDone:  make(chan struct{}),
+		CtrlStop:   make(chan struct{}),
+		CtrlDone:   make(chan struct{}),
+	}}
+	close(p.CtrlDone)
 
 	// Fake worker echoing requests over mockTransport.
 	go func() {
-		defer close(p.procExited)
+		defer close(p.ProcExited)
 		defer close(mt.replies)
 		for req := range mt.sent {
 			if req.Op == opSubmit {
@@ -366,7 +367,7 @@ func TestTransportSeam_ProcWorksOverMockTransport(t *testing.T) {
 			}
 		}
 	}()
-	go p.read()
+	go p.ReadLoop()
 
 	payload := []byte("hello over Transport seam")
 	out, err := p.Call(bg(t), payload)
@@ -393,7 +394,7 @@ func TestBinaryWire_PreservesErrorSentinels(t *testing.T) {
 	if err := readResponse(bufio.NewReader(&buf), maxResponseFrame, &got); err != nil {
 		t.Fatalf("readResponse: %v", err)
 	}
-	decoded := got.Err.decode()
+	decoded := got.Err.Decode()
 	gotFE, ok := errors.AsType[*gusset.Error](decoded)
 	if !ok || gotFE.Code != ffiErr.Code || gotFE.DomainCode != ffiErr.DomainCode || ffi.ErrorKind(gotFE) != ffi.FFI_KIND_SHUTDOWN_INCOMPLETE || gotFE.Msg != ffiErr.Msg || gotFE.File != ffiErr.File || gotFE.Line != ffiErr.Line {
 		t.Fatalf("decoded *gusset.Error = %+v (kind=%d); want %+v (kind=%d)", gotFE, ffi.ErrorKind(gotFE), ffiErr, ffi.FFI_KIND_SHUTDOWN_INCOMPLETE)

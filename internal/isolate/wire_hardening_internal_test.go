@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ipccore"
 	"github.com/bharathvbcr/gusset/internal/wirecheck"
 )
 
@@ -158,7 +159,7 @@ func TestWireError_PreservesFFIErrorAndOuterSentinels(t *testing.T) {
 	if err := json.Unmarshal(raw, &decodedWire); err != nil {
 		t.Fatalf("json.Unmarshal: %v", err)
 	}
-	got := decodedWire.decode()
+	got := decodedWire.Decode()
 
 	var gotFE *gusset.Error
 	if !errors.As(got, &gotFE) {
@@ -210,7 +211,7 @@ func TestWireError_PreservesAllMappedSentinels(t *testing.T) {
 			if err := json.Unmarshal(raw, &decodedWire); err != nil {
 				t.Fatalf("json.Unmarshal: %v", err)
 			}
-			got := decodedWire.decode()
+			got := decodedWire.Decode()
 			if !errors.Is(got, tc.err) {
 				t.Fatalf("round-tripped %q does not match %s", got, tc.name)
 			}
@@ -222,7 +223,7 @@ func TestWireError_PreservesAllMappedSentinels(t *testing.T) {
 
 	t.Run("multiple joined sentinels", func(t *testing.T) {
 		joined := errors.Join(gusset.ErrShutdown, gusset.ErrInputTooLarge)
-		got := encodeError(joined).decode()
+		got := encodeError(joined).Decode()
 		if !errors.Is(got, gusset.ErrShutdown) || !errors.Is(got, gusset.ErrInputTooLarge) {
 			t.Fatalf("joined round-trip %v lost a sentinel", got)
 		}
@@ -230,7 +231,7 @@ func TestWireError_PreservesAllMappedSentinels(t *testing.T) {
 
 	t.Run("legacy v1 wireError without sentinels", func(t *testing.T) {
 		legacy := wireError{Msg: "old worker closed", Kind: kindClosed}
-		got := legacy.decode()
+		got := legacy.Decode()
 		if !errors.Is(got, gusset.ErrClosed) {
 			t.Fatalf("legacy kindClosed %v does not match ErrClosed", got)
 		}
@@ -243,13 +244,13 @@ func TestWireError_PreservesAllMappedSentinels(t *testing.T) {
 func TestProc_SubmitCountedRefusesIDAtOrAboveCeiling(t *testing.T) {
 	for _, startNext := range []uint64{supervisorIDCeiling - 1, supervisorIDCeiling, math.MaxUint64} {
 		t.Run(fmt.Sprintf("next=%d", startNext), func(t *testing.T) {
-			p := &Proc{
-				sem:        make(chan struct{}, 1),
-				tickets:    make(map[uint64]*ticketState),
-				readerDone: make(chan struct{}),
-				procExited: make(chan struct{}),
-				next:       startNext,
-			}
+			p := &Proc{Proc: &ipccore.Proc{
+				Sem:        make(chan struct{}, 1),
+				Tickets:    make(map[uint64]*ticketState),
+				ReaderDone: make(chan struct{}),
+				ProcExited: make(chan struct{}),
+				Next:       startNext,
+			}}
 
 			id, unsent, err := p.submitCounted(context.Background(), []byte{0})
 			if !errors.Is(err, errTicketSpace) {
@@ -261,11 +262,11 @@ func TestProc_SubmitCountedRefusesIDAtOrAboveCeiling(t *testing.T) {
 			if id != 0 {
 				t.Fatalf("submitCounted id = %d; want 0", id)
 			}
-			if p.next != startNext {
-				t.Fatalf("p.next advanced from %d to %d", startNext, p.next)
+			if p.Next != startNext {
+				t.Fatalf("p.Next advanced from %d to %d", startNext, p.Next)
 			}
-			if got := len(p.sem); got != 0 {
-				t.Fatalf("semaphore permit leaked: len(p.sem) = %d; want 0", got)
+			if got := len(p.Sem); got != 0 {
+				t.Fatalf("semaphore permit leaked: len(p.Sem) = %d; want 0", got)
 			}
 		})
 	}
@@ -366,7 +367,7 @@ func TestWireError_CarriesEverySentinel(t *testing.T) {
 		if rerr := readFrame(bufio.NewReader(&buf), maxResponseFrame, &got); rerr != nil {
 			t.Fatal(rerr)
 		}
-		return got.Err.decode()
+		return got.Err.Decode()
 	})
 	// ErrBufferUnsupported is Submit refusing a Buffer before anything is sent.
 	wirecheck.HostOnly(t, "ErrBudgetExhausted", "ErrBufferUnsupported", "ErrControlUnsupported")
@@ -378,7 +379,7 @@ func TestLocalBusyIgnoresAWorkersTicketBusy(t *testing.T) {
 	if !localBusy(gusset.ErrTicketBusy) {
 		t.Error("Proc's own refusal was not recognised")
 	}
-	sent := encodeError(gusset.ErrTicketBusy).decode()
+	sent := encodeError(gusset.ErrTicketBusy).Decode()
 	if !errors.Is(sent, gusset.ErrTicketBusy) || localBusy(sent) {
 		t.Errorf("a worker's %v was taken for Proc's own refusal", sent)
 	}

@@ -10,289 +10,31 @@
 // enabling memory admission control and proactive worker recycling.
 package ipc
 
-import (
-	"bufio"
-	"context"
-	"encoding/binary"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"math"
-	"slices"
-
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/internal/ffi"
-)
-
-// protocolVersion is checked in the worker's hello frame. Host and worker built
-// from incompatible revisions refuse each other instead of misreading frames.
-const protocolVersion = 3
+import "github.com/bharathvbcr/gusset/internal/ipccore"
 
 const (
-	opHello     = "hello"
-	opSubmit    = "submit"
-	opCancel    = "cancel"
-	opTelemetry = "telemetry"
+	protocolVersion  = 3
+	maxInlineInput   = ipccore.InProcInlineLimit
+	maxRequestFrame  = ipccore.MaxJSONRequestFrame
+	maxResponseFrame = ipccore.MaxJSONResponseFrame
+	maxControlFrame  = ipccore.MaxJSONControlFrame
 )
-
-// maxInlineInput is the in-process copy limit (R16). Payloads up to this size
-// travel inline; larger payloads and *Buffer inputs/outputs travel over POSIX
-// shared-memory segments without base64 JSON copying.
-const maxInlineInput = 4096
-
-// Frame bounds for control/metadata JSON frames. Large payloads travel via
-// shared memory (shmRef), so control frames remain small; maxResponseFrame
-// still allows fallback inline responses when no shm directory is configured.
-const (
-	maxRequestFrame  = 64 << 10
-	maxResponseFrame = gusset.MaxBufferBytes/3*4 + 64<<10
-	maxControlFrame  = 64 << 10
-)
-
-// shmRef names a shared-memory payload file relative to the host-owned shm
-// directory (EnvShmDir). Base filenames only; path separators are refused.
-type shmRef struct {
-	File string `json:"file"`
-	Len  int    `json:"len"`
-}
-
-type request struct {
-	Op        string    `json:"op"`
-	ID        uint64    `json:"id,omitempty"`
-	In        []byte    `json:"in,omitempty"`
-	Shm       *shmRef   `json:"shm,omitempty"`
-	TimeoutNS uint64    `json:"timeout_ns,omitempty"`
-	Opcode    *uint32   `json:"opcode,omitempty"`
-	Trace     *[24]byte `json:"trace,omitempty"`
-}
-
-type response struct {
-	Op       string     `json:"op,omitempty"`
-	ID       uint64     `json:"id,omitempty"`
-	Out      []byte     `json:"out,omitempty"`
-	Shm      *shmRef    `json:"shm,omitempty"`
-	Err      *wireError `json:"err,omitempty"`
-	Version  int        `json:"version,omitempty"`
-	PoolSize int        `json:"pool_size,omitempty"`
-}
 
 // Telemetry is one periodic memory and liveness snapshot streamed from the
 // worker over the dedicated control pipe (EnvControlFD).
-type Telemetry struct {
-	Op                string `json:"op,omitempty"`
-	Generation        uint64 `json:"generation,omitempty"`
-	TimestampUnixNano int64  `json:"ts_ns,omitempty"`
+type Telemetry = ipccore.Telemetry
 
-	// Host heap accounting from gusset::Counting (gusset.Stats()).
-	HostHeapLiveBytes uint64 `json:"host_heap_live_bytes,omitempty"`
-	HostHeapPeakBytes uint64 `json:"host_heap_peak_bytes,omitempty"`
-
-	// Metal device memory from ojas_metal::MetalMemory.
-	MetalAllocatedBytes             uint64 `json:"metal_allocated_bytes,omitempty"`
-	MetalPeakAllocatedBytes         uint64 `json:"metal_peak_allocated_bytes,omitempty"`
-	MetalRecommendedWorkingSetBytes uint64 `json:"metal_recommended_working_set_bytes,omitempty"`
-	MetalPoolCacheBytes             uint64 `json:"metal_pool_cache_bytes,omitempty"`
-
-	// wgpu device residency and parked drop threads from ojas_wgpu::WgpuMemory
-	// and ojas_wgpu::DropStats.
-	WgpuReservedBytes  uint64 `json:"wgpu_reserved_bytes,omitempty"`
-	WgpuPoolCacheBytes uint64 `json:"wgpu_pool_cache_bytes,omitempty"`
-	WgpuDropsParked    uint64 `json:"wgpu_drops_parked,omitempty"`
-	WgpuDropsTimedOut  uint64 `json:"wgpu_drops_timed_out,omitempty"`
-
-	// ActiveSessions is the number of live engine sessions inside the worker.
-	ActiveSessions uint32 `json:"active_sessions,omitempty"`
-}
-
-// VRAMBytes returns combined observed GPU device residency (Metal allocated +
-// wgpu reserved), saturating on overflow.
-func (t Telemetry) VRAMBytes() uint64 {
-	return satAddU64(t.MetalAllocatedBytes, t.WgpuReservedBytes)
-}
-
-// CombinedBytes returns combined host heap live bytes plus observed GPU device
-// residency (Metal allocated + wgpu reserved), saturating on overflow.
-func (t Telemetry) CombinedBytes() uint64 {
-	return satAddU64(t.HostHeapLiveBytes, t.VRAMBytes())
-}
-
-func satAddU64(a, b uint64) uint64 {
-	if a > math.MaxUint64-b {
-		return math.MaxUint64
-	}
-	return a + b
-}
-
-// wireError carries a worker-side error across the process boundary while
-// preserving its errors.Is targets. FFIKind is the runtime kind Rust stamped on
-// a *gusset.Error; without it a cancelled job would stop matching
-// context.Canceled here. Sentinels names every wireSentinels entry the error
-// matched on the worker, so one that wraps several causes keeps them all.
-// Of several *gusset.Error values only the first crosses.
-type wireError struct {
-	Code       int    `json:"code,omitempty"`
-	FFIKind    uint32 `json:"ffi_kind,omitempty"`
-	DomainCode uint32 `json:"domain_code,omitempty"`
-	Msg        string `json:"msg"`
-	File       string `json:"file,omitempty"`
-	Line       int    `json:"line,omitempty"`
-	Kind       string `json:"kind,omitempty"`
-	// Sentinels is additive: an older peer ignores it and still reads Kind.
-	Sentinels []string `json:"sentinels,omitempty"`
-}
-
-const (
-	kindFFI      = ""
-	kindClosed   = "closed"
-	kindShutdown = "shutdown"
-	kindDeadline = "deadline"
-	kindCanceled = "canceled"
-	kindOther    = "other"
+// Internal wire aliases backed by internal/ipccore.
+type (
+	response  = ipccore.Response
+	wireError = ipccore.WireError
 )
 
-// wireSentinels is every exported gusset and context sentinel, by the tag it
-// crosses the wire under. The *gusset.Error values (ErrPanic, ErrPoisoned and
-// so on) are not here: they match by Code.
-var wireSentinels = []struct {
-	tag string
-	err error
-}{
-	{kindClosed, gusset.ErrClosed},
-	{kindShutdown, gusset.ErrShutdown},
-	{"shutdown_incomplete", gusset.ErrShutdownIncomplete},
-	{"nil_handle", gusset.ErrNilHandle},
-	{"nil_context", gusset.ErrNilContext},
-	{"nil_buffer", gusset.ErrNilBuffer},
-	{"input_too_large", gusset.ErrInputTooLarge},
-	{"unknown_ticket", gusset.ErrUnknownTicket},
-	{"ticket_busy", gusset.ErrTicketBusy},
-	{"too_many_uncollected", gusset.ErrTooManyUncollected},
-	{"buffer_budget", gusset.ErrBufferBudget},
-	{"buffer_sealed", gusset.ErrBufferSealed},
-	{"buffer_in_flight", gusset.ErrBufferInFlight},
-	{"opcode_not_allowed", gusset.ErrOpcodeNotAllowed},
-	{kindDeadline, context.DeadlineExceeded},
-	{kindCanceled, context.Canceled},
-}
+const kindClosed = ipccore.KindClosed
 
-func encodeError(err error) *wireError {
-	if err == nil {
-		return nil
-	}
-	var tags []string
-	for _, s := range wireSentinels {
-		if errors.Is(err, s.err) {
-			tags = append(tags, s.tag)
-		}
-	}
-	if fe, ok := errors.AsType[*gusset.Error](err); ok {
-		return &wireError{Code: fe.Code, FFIKind: ffi.ErrorKind(fe), DomainCode: fe.DomainCode, Msg: fe.Msg, File: fe.File, Line: fe.Line, Kind: kindFFI, Sentinels: tags}
-	}
-	kind := kindOther
-	switch {
-	case errors.Is(err, gusset.ErrClosed):
-		kind = kindClosed
-	case errors.Is(err, gusset.ErrShutdown):
-		kind = kindShutdown
-	case errors.Is(err, context.DeadlineExceeded):
-		kind = kindDeadline
-	case errors.Is(err, context.Canceled):
-		kind = kindCanceled
-	}
-	return &wireError{Msg: err.Error(), Kind: kind, Sentinels: tags}
-}
-
-func (w *wireError) decode() error {
-	// An older worker sends only Kind, which is itself a tag.
-	var causes []error
-	for _, s := range wireSentinels {
-		if s.tag == w.Kind || slices.Contains(w.Sentinels, s.tag) {
-			causes = append(causes, s.err)
-		}
-	}
-	if w.Kind != kindFFI {
-		return &remoteMultiError{msg: w.Msg, errs: causes}
-	}
-	fe := ffi.NewError(w.Code, w.FFIKind, w.Msg, w.File, w.Line)
-	fe.DomainCode = w.DomainCode
-	// FFIKind already matches a cancelled job's sentinel; only an outer cause
-	// needs the wrapper.
-	causes = slices.DeleteFunc(causes, func(s error) bool { return errors.Is(fe, s) })
-	if len(causes) == 0 {
-		return fe
-	}
-	return &remoteMultiError{msg: fe.Error(), errs: append(causes, fe)}
-}
-
-// remoteError is a host-side error with its own text and one cause.
-type remoteError struct {
-	msg  string
-	base error
-}
-
-func (e *remoteError) Error() string { return e.msg }
-func (e *remoteError) Unwrap() error { return e.base }
-
-// remoteMultiError keeps the worker's text and every cause it matched there.
-type remoteMultiError struct {
-	msg  string
-	errs []error
-}
-
-func (e *remoteMultiError) Error() string   { return e.msg }
-func (e *remoteMultiError) Unwrap() []error { return e.errs }
-
-// writeFrame writes v as a 4-byte big-endian length followed by a JSON body.
-func writeFrame(w io.Writer, v any, limit int) error {
-	body, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	if len(body) > limit {
-		return fmt.Errorf("ipc: frame of %d bytes exceeds the %d-byte limit", len(body), limit)
-	}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(body)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	_, err = w.Write(body)
-	return err
-}
-
-// frameError is an incomplete frame read before an error/deadline.
-type frameError struct {
-	err      error
-	consumed []byte
-}
-
-func (e *frameError) Error() string { return e.err.Error() }
-func (e *frameError) Unwrap() error { return e.err }
-
-// readFrame reads one length-prefixed JSON frame into v.
-func readFrame(r *bufio.Reader, limit int, v any) error {
-	var hdr [4]byte
-	n, err := io.ReadFull(r, hdr[:])
-	if err != nil {
-		if n > 0 {
-			return &frameError{err: err, consumed: append([]byte(nil), hdr[:n]...)}
-		}
-		return err
-	}
-	length := binary.BigEndian.Uint32(hdr[:])
-	if uint64(length) > uint64(limit) {
-		return fmt.Errorf("ipc: frame of %d bytes exceeds the %d-byte limit", length, limit)
-	}
-	body, err := io.ReadAll(io.LimitReader(r, int64(length)))
-	if len(body) == int(length) {
-		return json.Unmarshal(body, v)
-	}
-	consumed := make([]byte, 4+len(body))
-	copy(consumed, hdr[:])
-	copy(consumed[4:], body)
-	if err == nil {
-		err = io.ErrUnexpectedEOF
-	}
-	return &frameError{err: err, consumed: consumed}
-}
+var (
+	encodeError = ipccore.EncodeError
+	writeFrame  = ipccore.WriteJSONFrame
+	readFrame   = ipccore.ReadJSONFrame
+	localBusy   = ipccore.LocalBusy
+)

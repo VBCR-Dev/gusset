@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ipccore"
 )
 
 // EnvShmDir names the environment variable Start sets for the worker: the
@@ -32,7 +33,11 @@ func ShmDir() string {
 //
 // Ownership rules:
 //   - The host owns the backing file lifecycle and buffer budget.
-//   - Bytes() returns nil once Freed or closed, preventing use-after-unmap.
+//   - Read and Write hold the buffer lock across the callback, preventing a
+//     concurrent Free from unmapping the backing memory mid-access.
+//   - Write returns gusset.ErrBufferInFlight while the buffer is submitted to
+//     a worker and in flight.
+//   - Bytes() returns nil once Freed, kept for backward compatibility.
 //   - Free() unmaps the segment, removes any backing file, and returns budget.
 //   - A runtime.AddCleanup backstop unmaps and unlinks forgotten buffers.
 type Buffer struct {
@@ -43,6 +48,7 @@ type Buffer struct {
 	data     []byte
 	mapped   bool // true when data is syscall.Mmap-backed
 	freed    atomic.Bool
+	inFlight atomic.Int64
 	budgeted int64
 	cleanup  runtime.Cleanup
 }
@@ -57,6 +63,7 @@ type bufferCleanupInfo struct {
 }
 
 // Bytes returns the slice view of the buffer's memory, or nil if freed.
+// Prefer Read and Write for lock-guarded access safe against concurrent Free.
 func (b *Buffer) Bytes() []byte {
 	if b == nil {
 		return nil
@@ -67,6 +74,55 @@ func (b *Buffer) Bytes() []byte {
 		return nil
 	}
 	return b.data
+}
+
+// Read invokes fn with a read-only view of the buffer's bytes while holding
+// the buffer lock and keeping b reachable, preventing a concurrent Free from
+// unmapping the backing segment mid-read. Concurrent Read calls are allowed
+// while a job submitted with this buffer is in flight.
+//
+// Callbacks must not retain the slice after returning and must not call
+// b.Free(), b.Read(), or b.Write() on the same buffer.
+func (b *Buffer) Read(fn func([]byte) error) error {
+	if b == nil {
+		return gusset.ErrNilBuffer
+	}
+	if fn == nil {
+		return &gusset.Error{Code: gusset.ErrBadArg.Code, Msg: "buffer callback is nil"}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.freed.Load() {
+		return errors.New("ipc: buffer is freed")
+	}
+	defer runtime.KeepAlive(b)
+	return fn(b.data)
+}
+
+// Write invokes fn with a mutable view of the buffer's bytes while holding
+// the buffer lock and keeping b reachable, preventing a concurrent Free from
+// unmapping the backing segment mid-write. Returns gusset.ErrBufferInFlight
+// while any job submitted with this buffer is still in flight.
+//
+// Callbacks must not retain the slice after returning and must not call
+// b.Free(), b.Read(), or b.Write() on the same buffer.
+func (b *Buffer) Write(fn func([]byte) error) error {
+	if b == nil {
+		return gusset.ErrNilBuffer
+	}
+	if fn == nil {
+		return &gusset.Error{Code: gusset.ErrBadArg.Code, Msg: "buffer callback is nil"}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.freed.Load() {
+		return errors.New("ipc: buffer is freed")
+	}
+	if b.inFlight.Load() > 0 {
+		return gusset.ErrBufferInFlight
+	}
+	defer runtime.KeepAlive(b)
+	return fn(b.data)
 }
 
 // ID returns the buffer's shared-memory id, or 0 for a heap-backed buffer.
@@ -84,10 +140,15 @@ func (b *Buffer) Free() error {
 		return nil
 	}
 	b.mu.Lock()
-	if b.freed.Swap(true) {
+	if b.freed.Load() {
 		b.mu.Unlock()
 		return nil
 	}
+	if b.inFlight.Load() > 0 {
+		b.mu.Unlock()
+		return gusset.ErrBufferInFlight
+	}
+	b.freed.Store(true)
 	if b.mapped {
 		b.cleanup.Stop()
 	}
@@ -134,6 +195,8 @@ type shmPool struct {
 	segments map[uint64]string // id -> relative filename
 }
 
+var _ ipccore.ShmCleaner = (*shmPool)(nil)
+
 func newShmPool(budget int64) (*shmPool, error) {
 	dir, err := os.MkdirTemp("", "gusset-ipc-shm-*")
 	if err != nil {
@@ -148,6 +211,20 @@ func newShmPool(budget int64) (*shmPool, error) {
 		budget:   budget,
 		segments: make(map[uint64]string),
 	}, nil
+}
+
+func (p *shmPool) Dir() string {
+	if p == nil {
+		return ""
+	}
+	return p.dir
+}
+
+func (p *shmPool) RemoveFile(name string) {
+	if p == nil || p.dir == "" || validateShmName(name) != nil {
+		return
+	}
+	_ = os.Remove(filepath.Join(p.dir, name))
 }
 
 func (p *shmPool) reserveBudget(n int64) bool {
@@ -246,22 +323,19 @@ func (p *shmPool) allocBuffer(n int) (*Buffer, error) {
 	return buf, nil
 }
 
-// adoptBytes writes raw bytes into a new host-owned shm segment (used when
-// bridging an in-process *gusset.Buffer or oversized slice onto IPC).
 func (p *shmPool) adoptBytes(src []byte) (*Buffer, error) {
 	buf, err := p.allocBuffer(len(src))
 	if err != nil {
 		return nil, err
 	}
-	copy(buf.Bytes(), src)
+	_ = buf.Write(func(dst []byte) error {
+		copy(dst, src)
+		return nil
+	})
 	return buf, nil
 }
 
-// openWorkerShm validates a worker-created shmRef, maps its contents into a
-// host *Buffer (not charged against NewBuffer budget, matching gusset's
-// WaitBuffer rule), and immediately unlinks the file so no orphaned file can
-// survive on disk.
-func (p *shmPool) openWorkerShm(ref *shmRef) (*Buffer, error) {
+func (p *shmPool) openWorkerShm(ref *ipccore.ShmRef) (*Buffer, error) {
 	if ref == nil {
 		return nil, errors.New("ipc: nil shm reference")
 	}
@@ -311,17 +385,20 @@ func (p *shmPool) openWorkerShm(ref *shmRef) (*Buffer, error) {
 	return buf, nil
 }
 
-// readWorkerShmBytes reads a worker-created shmRef into a Go []byte slice and
-// unlinks the segment file immediately.
-func (p *shmPool) readWorkerShmBytes(ref *shmRef) ([]byte, error) {
+func (p *shmPool) readWorkerShmBytes(ref *ipccore.ShmRef) ([]byte, error) {
 	buf, err := p.openWorkerShm(ref)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = buf.Free() }()
-	view := buf.Bytes()
-	out := make([]byte, len(view))
-	copy(out, view)
+	var out []byte
+	if err := buf.Read(func(view []byte) error {
+		out = make([]byte, len(view))
+		copy(out, view)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -338,9 +415,10 @@ func (p *shmPool) releaseSegment(id uint64, file string, charge int64) {
 	p.releaseBudget(charge)
 }
 
-// cleanupWorkerFiles removes any leftover worker-created shm files (prefixed
-// "w-<pid>-") without disturbing caller-held host buffers.
-func (p *shmPool) cleanupWorkerFiles(prefix string) {
+// CleanupWorkerFiles removes leftover worker-created shm files (prefixed
+// "w-<pid>-") while skipping any filenames still referenced by uncollected
+// completed tickets in keep.
+func (p *shmPool) CleanupWorkerFiles(prefix string, keep map[string]struct{}) {
 	if p == nil || p.dir == "" || prefix == "" {
 		return
 	}
@@ -349,16 +427,19 @@ func (p *shmPool) cleanupWorkerFiles(prefix string) {
 		return
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), prefix) {
-			_ = os.Remove(filepath.Join(p.dir, e.Name()))
+		name := e.Name()
+		if !strings.HasPrefix(name, prefix) {
+			continue
 		}
+		if _, retained := keep[name]; retained {
+			continue
+		}
+		_ = os.Remove(filepath.Join(p.dir, name))
 	}
 }
 
-// close removes the entire shm directory and marks the pool closed. Any
-// already-mmap'd Buffer keeps valid pages until Munmap (POSIX unlink semantics)
-// while zero files remain on disk.
-func (p *shmPool) close() {
+// Close removes the entire shm directory and marks the pool closed.
+func (p *shmPool) Close() {
 	if p == nil {
 		return
 	}
@@ -380,8 +461,7 @@ func validateShmName(name string) error {
 	return nil
 }
 
-// workerReadShm reads a host-created shm segment inside shmDir.
-func workerReadShm(shmDir string, ref *shmRef) ([]byte, error) {
+func workerReadShm(shmDir string, ref *ipccore.ShmRef) ([]byte, error) {
 	if shmDir == "" {
 		return nil, errors.New("ipc: worker received shm request without GUSSET_IPC_SHM_DIR")
 	}
@@ -417,9 +497,7 @@ func workerReadShm(shmDir string, ref *shmRef) ([]byte, error) {
 	return out, nil
 }
 
-// workerWriteShm writes a large response payload into a new file inside shmDir
-// and returns its shmRef. The host unlinks the file upon reading or worker exit.
-func workerWriteShm(shmDir string, pid int, seq uint64, payload []byte) (*shmRef, error) {
+func workerWriteShm(shmDir string, pid int, seq uint64, payload []byte) (*ipccore.ShmRef, error) {
 	name := fmt.Sprintf("w-%d-%d.shm", pid, seq)
 	fullPath := filepath.Join(shmDir, name)
 	f, err := os.OpenFile(fullPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -445,10 +523,9 @@ func workerWriteShm(shmDir string, pid int, seq uint64, payload []byte) (*shmRef
 		_ = os.Remove(fullPath)
 		return nil, err
 	}
-	return &shmRef{File: name, Len: len(payload)}, nil
+	return &ipccore.ShmRef{File: name, Len: len(payload)}, nil
 }
 
-// newHeapBuffer wraps small Go-heap bytes into a *Buffer with ID 0.
 func newHeapBuffer(data []byte) *Buffer {
 	cp := make([]byte, len(data))
 	copy(cp, data)
