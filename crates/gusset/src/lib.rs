@@ -12,6 +12,13 @@
 //!
 //! Gusset is unix-only by construction (linux-gnu, linux-musl, macos darwin).
 
+// Clippy emits `disallowed_macros` for `std::thread_local!` at `CRATE_HIR_ID`,
+// so a module-scoped allow on `ffi::guard` cannot suppress it. The sole
+// permitted `thread_local!` in production code is `HAS_PANIC_LOCATION` in
+// `ffi::guard`: an intra-thread panic-hook presence hint reset on every FFI
+// entry and worker job start, never carrying state across FFI calls or
+// goroutine migrations (R7).
+#![allow(clippy::disallowed_macros)]
 #![cfg_attr(kani, feature(allocator_api))]
 #![deny(
     unsafe_code,

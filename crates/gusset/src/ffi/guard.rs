@@ -5,7 +5,7 @@ use super::status::{
     FFI_BAD_ARG, FFI_ERR, FFI_KIND_ENGINE, FFI_KIND_SHUTDOWN, FFI_OK, FFI_PANIC, FfiStatus,
 };
 use crate::pool::{JobError, PoolError};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 use std::ptr;
@@ -355,6 +355,8 @@ impl<K: Copy + Eq + Hash, const N: usize> PanicLocationTable<K, N> {
         }
         let tag = key_tag(&key);
         for slot in &self.slots[..used] {
+            #[cfg(test)]
+            let _ = TAKE_RAW_PROBES.try_with(|c| c.set(c.get() + 1));
             if slot.state.load(Ordering::Acquire) != SLOT_READY {
                 continue;
             }
@@ -406,17 +408,47 @@ impl<K: Copy + Eq + Hash, const N: usize> PanicLocationTable<K, N> {
 static PANIC_LOCATIONS: PanicLocationTable<ThreadId, MAX_PANIC_LOCATIONS> =
     PanicLocationTable::new();
 
+// Intra-thread presence hint set by `install_panic_hook` and
+// `restore_panic_location` right after recording into `PANIC_LOCATIONS`, and
+// cleared by `clear_panic_location` / `take_panic_location`. Never carries
+// state across FFI calls or goroutine migrations (R7): it is reset on every FFI
+// entry and worker job start, and `try_with` falls back to scanning
+// `PANIC_LOCATIONS` during TLS teardown.
+thread_local! {
+    static HAS_PANIC_LOCATION: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static TAKE_RAW_PROBES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record_current_thread(file: &str, line: u32) {
+    PANIC_LOCATIONS.record(thread::current().id(), file, line);
+    let _ = HAS_PANIC_LOCATION.try_with(|flag| flag.set(true));
+}
+
+fn take_raw_current_thread() -> Option<([u8; MAX_PANIC_FILE_BYTES], usize, u32)> {
+    if matches!(
+        HAS_PANIC_LOCATION.try_with(|flag| flag.replace(false)),
+        Ok(false)
+    ) {
+        return None;
+    }
+    PANIC_LOCATIONS.take_raw(thread::current().id())
+}
+
 /// Clears any recorded panic location for the current thread without interning
 /// or allocating.
 pub(crate) fn clear_panic_location() {
-    let _ = PANIC_LOCATIONS.take_raw(thread::current().id());
+    let _ = take_raw_current_thread();
 }
 
 /// Puts back a location taken with [`take_panic_location`], replacing any that
 /// is recorded now, for a panic about to be re-raised with `resume_unwind`
 /// (which runs no hook) or still in flight.
 pub(crate) fn restore_panic_location(location: PanicLocation) {
-    PANIC_LOCATIONS.record(thread::current().id(), location.file, location.line);
+    record_current_thread(location.file, location.line);
 }
 
 fn intern_file_string_guarded(file: &str) -> &'static str {
@@ -432,7 +464,7 @@ fn intern_file_string_guarded(file: &str) -> &'static str {
 
 /// Takes the last recorded panic location on the current thread.
 pub fn take_panic_location() -> Option<PanicLocation> {
-    let (file_buf, file_len, line) = PANIC_LOCATIONS.take_raw(thread::current().id())?;
+    let (file_buf, file_len, line) = take_raw_current_thread()?;
     let file = match std::str::from_utf8(&file_buf[..file_len]) {
         Ok(s) => intern_file_string_guarded(s),
         Err(_) => "unknown_file",
@@ -464,7 +496,7 @@ pub fn install_panic_hook() {
         let previous = take_hook();
         set_hook(Box::new(move |info| {
             if let Some(l) = info.location() {
-                PANIC_LOCATIONS.record(thread::current().id(), l.file(), l.line());
+                record_current_thread(l.file(), l.line());
             }
             if !thread::current()
                 .name()
@@ -553,11 +585,11 @@ pub fn extract_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
 ///
 /// On normal completion, the closure's `i32` return value is forwarded unchanged.
 pub fn guard_ffi_init<F: FnOnce() -> i32>(f: F) -> i32 {
-    let _ = take_panic_location();
+    clear_panic_location();
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(code) => code,
         Err(payload) => {
-            let _ = take_panic_location();
+            clear_panic_location();
             let msg = extract_panic_payload(payload);
             super::log_event(&format!("gusset: ffi init panicked: {}", msg));
             FFI_PANIC
@@ -575,9 +607,9 @@ pub fn guard_ffi_init<F: FnOnce() -> i32>(f: F) -> i32 {
 /// (preventing a second abort if the payload's `Drop` implementation itself panics)
 /// and recorded to the Gusset diagnostic log ring.
 pub fn guard_ffi_void<F: FnOnce()>(f: F) {
-    let _ = take_panic_location();
+    clear_panic_location();
     if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
-        let _ = take_panic_location();
+        clear_panic_location();
         let msg = extract_panic_payload(payload);
         super::log_event(&format!("gusset: ffi void entry point panicked: {}", msg));
     }
@@ -1428,5 +1460,77 @@ mod tests {
         assert_eq!(run(|| Err(PoolError::BadArg("bad".into()).into())).1, 0);
         let panicked = run(|| panic!("boom"));
         assert_eq!((panicked.0, panicked.1), (FFI_PANIC, 0));
+    }
+
+    #[test]
+    fn healthy_thread_bypasses_saturated_panic_location_table() {
+        install_panic_hook();
+        // Saturate the global table's high-water mark to MAX_PANIC_LOCATIONS,
+        // matching a process where earlier panics raised `used` to capacity.
+        PANIC_LOCATIONS
+            .used
+            .fetch_max(MAX_PANIC_LOCATIONS, Ordering::Relaxed);
+        assert_eq!(
+            PANIC_LOCATIONS.used.load(Ordering::Relaxed),
+            MAX_PANIC_LOCATIONS
+        );
+
+        // Drain any prior state on this test thread, then verify zero probes.
+        clear_panic_location();
+        TAKE_RAW_PROBES.with(|c| c.set(0));
+
+        clear_panic_location();
+        assert!(take_panic_location().is_none());
+        // SAFETY: `ffi_guard_code` explicitly accepts a null `status` pointer.
+        let ok = unsafe { ffi_guard_code(ptr::null_mut(), || Ok(42u32)) };
+        assert_eq!(ok, Ok(42));
+        assert_eq!(
+            TAKE_RAW_PROBES.with(Cell::get),
+            0,
+            "healthy thread must not probe PANIC_LOCATIONS when used == MAX_PANIC_LOCATIONS"
+        );
+
+        // A panicking thread still captures its location through the table.
+        let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
+        let panicked: Result<(), i32> = unsafe {
+            ffi_guard_code(&mut st, || -> Result<(), FfiError> {
+                panic!("located after saturation")
+            })
+        };
+        assert_eq!(panicked, Err(FFI_PANIC));
+        assert!(!st.file.is_null(), "caught panic must still capture file");
+        // SAFETY: `st.file` was asserted non-null and points to a `'static`
+        // interned UTF-8 string of length `st.file_len`.
+        let file = unsafe { std::slice::from_raw_parts(st.file, st.file_len) };
+        let file = String::from_utf8_lossy(file);
+        assert!(file.ends_with("ffi/guard.rs"), "panic location: {file}");
+        assert!(st.line > 0);
+        assert!(
+            TAKE_RAW_PROBES.with(Cell::get) > 0,
+            "panicking thread must probe PANIC_LOCATIONS to retrieve its location"
+        );
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
+        unsafe { gusset_status_free(&mut st) };
+
+        // Once consumed, the thread returns to zero probes on subsequent healthy calls.
+        TAKE_RAW_PROBES.with(|c| c.set(0));
+        clear_panic_location();
+        assert!(take_panic_location().is_none());
+        // SAFETY: `ffi_guard_code` explicitly accepts a null `status` pointer.
+        let ok = unsafe { ffi_guard_code(ptr::null_mut(), || Ok(99u32)) };
+        assert_eq!(ok, Ok(99));
+        assert_eq!(
+            TAKE_RAW_PROBES.with(Cell::get),
+            0,
+            "thread must return to zero probes after panic location is consumed"
+        );
+
+        // Discarding a panic via `clear_panic_location` also resets the TLS flag.
+        let _ = catch_unwind(AssertUnwindSafe(|| panic!("discarded")));
+        clear_panic_location();
+        TAKE_RAW_PROBES.with(|c| c.set(0));
+        assert!(take_panic_location().is_none());
+        assert_eq!(TAKE_RAW_PROBES.with(Cell::get), 0);
     }
 }
