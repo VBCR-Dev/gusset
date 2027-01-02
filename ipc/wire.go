@@ -1,13 +1,14 @@
 // Package ipc is Gusset's Phase 4 out-of-process crash-isolation runtime
 // (docs/ipc.md). It serves the same Handle contract (Call, Submit, Wait,
-// Discard, Close, plus NewBuffer, CallBuffer, WaitBuffer over POSIX
-// shared-memory segments) from a supervised child worker process so uncatchable
-// faults (GPU driver resets, OOM SIGKILL, SIGABRT, wedged GPU kernels, or
-// parked drop threads) terminate only the worker process and never the Go host.
+// Discard, Close, plus NewBuffer, CallBuffer, WaitBuffer over pre-mapped POSIX
+// shared-memory rings and payload slabs) from a supervised child worker process
+// so uncatchable faults (GPU driver resets, OOM SIGKILL, SIGABRT, wedged GPU
+// kernels, or parked drop threads) terminate only the worker process and never
+// the Go host.
 //
 // Control telemetry (host heap, Metal VRAM, wgpu residency, parked drop counts)
-// streams on a dedicated control pipe independent of the blocking data pipe,
-// enabling memory admission control and proactive worker recycling.
+// streams on a dedicated control pipe independent of the shared-memory data
+// rings, enabling memory admission control and proactive worker recycling.
 package ipc
 
 import (
@@ -27,7 +28,7 @@ import (
 
 // protocolVersion is checked in the worker's hello frame. Host and worker built
 // from incompatible revisions refuse each other instead of misreading frames.
-const protocolVersion = 3
+const protocolVersion = 4
 
 const (
 	opHello     = "hello"
