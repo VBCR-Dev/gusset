@@ -8,7 +8,9 @@ use super::{
     Handle, JobError, JobOutput, JobResult, TaskPayload, WorkUnit, join_ignoring_panic,
     lock_recover, sys,
 };
-use crate::ffi::guard::{extract_panic_payload, take_panic_location};
+use crate::ffi::guard::{
+    PanicGuardScope, clear_panic_location, extract_panic_payload, take_panic_location,
+};
 use crate::ffi::{LogContext, LogLevel, log_structured};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -83,29 +85,32 @@ fn run_unit(weak: &Weak<Handle>, unit: &WorkUnit) -> JobResult {
     };
 
     // Discard any location a previous, already-handled panic left for this
-    // thread. Entries are keyed by thread id only, and a panic propagated with
-    // `resume_unwind` (rayon, cross-thread joins) never runs the hook, so the
-    // stale entry was reported as this job's panic site.
-    let _ = take_panic_location();
-    let dispatch_res = catch_unwind(AssertUnwindSafe(|| {
-        #[cfg(feature = "tracing")]
-        let _span = {
-            let trace_id_buf = encode_hex::<16, 32>(&unit.ctx.trace_id());
-            let span_id_buf = encode_hex::<8, 16>(&unit.ctx.span_id());
-            let trace_id = std::str::from_utf8(&trace_id_buf).unwrap_or("");
-            let span_id = std::str::from_utf8(&span_id_buf).unwrap_or("");
-            tracing::info_span!(
-                "gusset.job",
-                opcode = unit.ctx.opcode(),
-                trace_id = trace_id,
-                span_id = span_id,
-                trace_flags = unit.ctx.trace_flags(),
-                sampled = unit.ctx.is_sampled(),
-            )
-            .entered()
-        };
-        default_dispatch(&unit.ctx, slice)
-    }));
+    // thread. A panic propagated with `resume_unwind` (rayon, cross-thread
+    // joins) never runs the hook, so a stale entry could otherwise be reported
+    // as this job's panic site.
+    clear_panic_location();
+    let dispatch_res = {
+        let _guard = PanicGuardScope::enter();
+        catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(feature = "tracing")]
+            let _span = {
+                let trace_id_buf = encode_hex::<16, 32>(&unit.ctx.trace_id());
+                let span_id_buf = encode_hex::<8, 16>(&unit.ctx.span_id());
+                let trace_id = std::str::from_utf8(&trace_id_buf).unwrap_or("");
+                let span_id = std::str::from_utf8(&span_id_buf).unwrap_or("");
+                tracing::info_span!(
+                    "gusset.job",
+                    opcode = unit.ctx.opcode(),
+                    trace_id = trace_id,
+                    span_id = span_id,
+                    trace_flags = unit.ctx.trace_flags(),
+                    sampled = unit.ctx.is_sampled(),
+                )
+                .entered()
+            };
+            default_dispatch(&unit.ctx, slice)
+        }))
+    };
 
     match dispatch_res {
         Ok(Ok(JobOutput::Bytes(out))) => JobResult::Ok(out),
@@ -223,26 +228,35 @@ fn deliver(
     if trace == super::tests::DELIVER_PRE_COMPLETE_PANIC_TRACE {
         panic!("injected pre-complete deliver panic (test)");
     }
-    let stored = catch_unwind(AssertUnwindSafe(|| {
-        #[cfg(test)]
-        if trace == super::tests::POST_ENGINE_PANIC_TRACE {
-            panic!("injected post-engine panic (test)");
-        }
-        materialize_result(&h, result)
-    }));
+    clear_panic_location();
+    let stored = {
+        let _guard = PanicGuardScope::enter();
+        catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if trace == super::tests::POST_ENGINE_PANIC_TRACE {
+                panic!("injected post-engine panic (test)");
+            }
+            materialize_result(&h, result)
+        }))
+    };
     let result = match stored {
         Ok(r) => r,
         Err(payload) => caught_panic(weak, payload, |msg| {
             format!("worker fault storing the result: {}", msg)
         }),
     };
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-        #[cfg(test)]
-        if trace == super::tests::COMPLETE_PANIC_TRACE {
-            panic!("injected complete panic (test)");
-        }
-        h.complete_tracked(ticket, result, wants, telemetry, log_ctx, published)
-    })) {
+    clear_panic_location();
+    let completed = {
+        let _guard = PanicGuardScope::enter();
+        catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if trace == super::tests::COMPLETE_PANIC_TRACE {
+                panic!("injected complete panic (test)");
+            }
+            h.complete_tracked(ticket, result, wants, telemetry, log_ctx, published)
+        }))
+    };
+    if let Err(payload) = completed {
         let panic_res = caught_panic(weak, payload, |msg| {
             format!("worker fault publishing completion: {}", msg)
         });
@@ -554,9 +568,14 @@ impl Handle {
                         // a panic while publishing is not retried (it could
                         // duplicate the ticket), so that ticket may stay
                         // uncompleted until Close or its deadline.
-                        let result = match catch_unwind(AssertUnwindSafe(|| {
-                            execute_unit(&weak_clone, unit, telemetry.as_mut())
-                        })) {
+                        clear_panic_location();
+                        let exec_res = {
+                            let _guard = PanicGuardScope::enter();
+                            catch_unwind(AssertUnwindSafe(|| {
+                                execute_unit(&weak_clone, unit, telemetry.as_mut())
+                            }))
+                        };
+                        let result = match exec_res {
                             Ok(r) => r,
                             Err(payload) => caught_panic(&weak_clone, payload, |msg| {
                                 format!("worker fault outside the engine call: {}", msg)
@@ -571,19 +590,23 @@ impl Handle {
                         // catches poisons the handle, is logged, and still takes
                         // the unit out of flight.
                         let published = AtomicBool::new(false);
-                        let delivered = catch_unwind(AssertUnwindSafe(|| {
-                            deliver(
-                                &weak_clone,
-                                ticket,
-                                result,
-                                wants,
-                                telemetry,
-                                &job_log_ctx,
-                                &published,
-                                #[cfg(test)]
-                                trace,
-                            )
-                        }));
+                        clear_panic_location();
+                        let delivered = {
+                            let _guard = PanicGuardScope::enter();
+                            catch_unwind(AssertUnwindSafe(|| {
+                                deliver(
+                                    &weak_clone,
+                                    ticket,
+                                    result,
+                                    wants,
+                                    telemetry,
+                                    &job_log_ctx,
+                                    &published,
+                                    #[cfg(test)]
+                                    trace,
+                                )
+                            }))
+                        };
                         if let Err(payload) = delivered {
                             let panic_res = caught_panic(&weak_clone, payload, |msg| {
                                 format!("worker fault delivering completion: {}", msg)
